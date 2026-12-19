@@ -1,19 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""AgentRunner's background thread: start and stop."""
+"""The runners on a real runtime: an agent's own loop, and AgentRunner as a service."""
 
 from typing import Any
-from unittest.mock import MagicMock, patch
 
 import pytest
-from appinfra.runtime import Correlator, Latest, Runtime, StopSignal, Target, this_task
+from appinfra.runtime import (
+    Correlator,
+    Latest,
+    Runtime,
+    StopSignal,
+    Target,
+    TaskState,
+    this_task,
+)
+from appinfra.service import Config as ServicesConfig
+from appinfra.service import RestartPolicy, Services
 
 from llm_gent.bus.protocol import FeedbackRequest, Message
 from llm_gent.bus.transport import WorkerBusConfig
 from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner
 
 from ..unit.test_runner import MockHandler
+from ._ports import start_on_free_ports, worker_config
+from .test_hub import _start_hub
 
 
 pytestmark = pytest.mark.integration
@@ -77,44 +88,49 @@ class TestManagedAgentLoop:
         assert task.wait(timeout=30.0) == (["hello"], ["FeedbackResponse"])
 
 
-@pytest.fixture
-def ext_runner() -> AgentRunner:
-    """AgentRunner for an external agent (not connected to a bus)."""
-    return AgentRunner(
-        lg=MagicMock(), handler=MockHandler(), agent_id="ext-agent", bus_config=WorkerBusConfig()
-    )
+class TestAgentRunnerService:
+    """An external agent's runner, spawned on its own Services, joins and leaves a real hub."""
 
+    @pytest.fixture
+    def hub(self, test_logger):
+        hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
+        yield hub, ports
+        hub.stop()
 
-class TestExtStartStop:
-    """Tests for AgentRunner start/stop (background thread)."""
+    @pytest.fixture
+    def services(self, test_logger):
+        rt = Runtime(test_logger)
+        rt.start()
+        services = Services.start(rt, ServicesConfig(target=Target.ISOLATED))
+        yield services
+        services.cancel().join()
+        rt.shutdown()
 
-    def _blocking_run(self, runner: AgentRunner) -> None:
-        """Replacement for run() that blocks until stop is requested."""
-        runner._stop.wait()
+    def test_ready_once_registered_and_unregistered_once_removed(self, hub, services, test_logger):
+        """It runs where its default_target says, LOCAL, whatever the Services' default."""
+        hub, ports = hub
+        runner = AgentRunner(test_logger, MockHandler(), "ext-agent", worker_config(ports))
 
-    def test_start_creates_thread(self, ext_runner):
-        """start() creates a background thread."""
-        with patch.object(ext_runner, "run", lambda: self._blocking_run(ext_runner)):
-            ext_runner.start()
-            assert ext_runner._bg_thread is not None
-            assert ext_runner._bg_thread.is_alive()
-            ext_runner.stop()
+        task = services.spawn(runner)
+        task.wait_ready()
 
-    def test_start_raises_if_already_running(self, ext_runner):
-        """start() raises if already started."""
-        with patch.object(ext_runner, "run", lambda: self._blocking_run(ext_runner)):
-            ext_runner.start()
-            with pytest.raises(RuntimeError, match="already started"):
-                ext_runner.start()
-            ext_runner.stop()
+        assert task.process is None  # on a thread of this process
+        assert hub.registry.get("ext-agent") is not None
 
-    def test_stop_clears_thread(self, ext_runner):
-        """stop() joins and clears the background thread."""
-        with patch.object(ext_runner, "run", lambda: self._blocking_run(ext_runner)):
-            ext_runner.start()
-            ext_runner.stop()
-            assert ext_runner._bg_thread is None
+        services.remove("ext-agent").join()
 
-    def test_stop_without_start_is_noop(self, ext_runner):
-        """stop() when not started is safe."""
-        ext_runner.stop()  # Should not raise
+        assert task.state is TaskState.STOPPED
+        assert hub.registry.get("ext-agent") is None
+
+    def test_request_shutdown_ends_the_service_without_a_restart(self, hub, services, test_logger):
+        """The run sets its own stop and returns: told stopped, even "always" does not restart it."""
+        hub, ports = hub
+        runner = AgentRunner(test_logger, MockHandler(), "ext-agent", worker_config(ports))
+        task = services.spawn(runner, restart=RestartPolicy(on="always", max_restarts=3))
+        task.wait_ready()
+
+        runner.request_shutdown()
+
+        assert services.current("ext-agent", after=task, timeout=10.0) is None
+        assert task.state is TaskState.SUCCEEDED  # its run returned
+        assert hub.registry.get("ext-agent") is None

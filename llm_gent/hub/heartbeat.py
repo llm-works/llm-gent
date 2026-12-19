@@ -26,6 +26,7 @@ class HeartbeatService(ScheduledService):
 
     @property
     def name(self) -> str:
+        """The service's name in the hub's Services."""
         return self.NAME
 
     def tick(self) -> None:

@@ -8,6 +8,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from appinfra.runtime import ChanClosedError, StoppedError, StopSignal, Target
+from appinfra.service import Service
 
 from llm_gent.agents.default import ChatAgent
 from llm_gent.bus.protocol import (
@@ -104,9 +105,9 @@ def handler():
 
 @pytest.fixture
 def ext_runner(handler, bus_config):
-    """Create AgentRunner for external agents (not connected to bus)."""
+    """Create AgentRunner for external agents (not connected to bus), as its run begins."""
     lg = MagicMock()
-    return AgentRunner(
+    runner = AgentRunner(
         lg=lg,
         handler=handler,
         agent_id="ext-agent",
@@ -114,6 +115,8 @@ def ext_runner(handler, bus_config):
         capabilities=["search", "summarize"],
         metadata={"version": "1.0"},
     )
+    runner.stopping = StopSignal()  # appinfra sets it as a run begins
+    return runner
 
 
 # =============================================================================
@@ -1127,12 +1130,36 @@ class TestAgentRunner:
         assert runner._metadata == {}
 
 
-class TestAgentRunnerRunLoop:
-    """Tests for AgentRunner._run_loop."""
+class TestAgentRunnerService:
+    """AgentRunner is a Service: setup() joins the bus, run() serves, finalize() leaves."""
 
-    def test_waits_for_requests_until_stopped(self, ext_runner):
-        """Each wait has no bound but the runner's signal."""
-        stop = ext_runner._stop
+    def test_is_a_local_service_named_after_the_agent(self, ext_runner):
+        assert isinstance(ext_runner, Service)
+        assert ext_runner.name == "ext-agent"
+        assert ext_runner.default_target is Target.LOCAL
+
+    def test_its_signal_is_the_services(self, ext_runner):
+        ext_runner.request_shutdown()
+        assert ext_runner.stopping.is_set()
+
+    def test_setup_connects_and_registers(self, ext_runner):
+        with patch.object(ext_runner, "_connect_bus") as connect:
+            ext_runner.setup()
+        connect.assert_called_once_with()
+
+    def test_a_failed_setup_disconnects_what_it_connected(self, ext_runner):
+        """No finalize() follows a failed setup(): it cleans up itself."""
+        with (
+            patch.object(ext_runner, "_connect_bus", side_effect=TimeoutError("no hub")),
+            patch.object(ext_runner, "_disconnect_bus") as disconnect,
+            pytest.raises(TimeoutError),
+        ):
+            ext_runner.setup()
+        disconnect.assert_called_once_with()
+
+    def test_run_waits_for_requests_until_stopped(self, ext_runner):
+        """Each wait has no bound but the service's signal."""
+        stop = ext_runner.stopping
         calls = 0
 
         def poll(timeout, signal):
@@ -1143,23 +1170,15 @@ class TestAgentRunnerRunLoop:
                 stop.set()
 
         with patch.object(ext_runner, "_poll_requests", side_effect=poll):
-            ext_runner._run_loop()
+            ext_runner.run()
 
         assert calls == 3
 
-    def test_a_stopped_runner_runs_again_on_a_fresh_signal(self, ext_runner):
-        ext_runner.request_shutdown()
-        running_in_loop = []
-
-        with (
-            patch.object(ext_runner, "_connect_bus"),
-            patch.object(ext_runner, "_run_loop") as loop,
-            patch.object(ext_runner, "_disconnect_bus"),
-        ):
-            loop.side_effect = lambda: running_in_loop.append(ext_runner._running)
-            ext_runner.run()
-
-        assert running_in_loop == [True]
+    def test_finalize_unregisters_and_disconnects(self, ext_runner):
+        with patch.object(ext_runner, "_disconnect_bus") as disconnect:
+            ext_runner.finalize()
+        disconnect.assert_called_once_with()
+        ext_runner._lg.info.assert_called_with("runner stopped", extra={"agent": "ext-agent"})
 
 
 class TestAgentRunnerConnect:

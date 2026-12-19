@@ -87,6 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   heartbeat runs as a service on its `Services`.
 - Agent runners wait on their bus channel instead of polling it, so a request is handled as it
   arrives; a runner whose channel closes ends its run as failed.
+- Breaking: `AgentRunner` is an appinfra `Service`, spawned on the external agent's `Services`
+  (`services.spawn(runner).wait_ready()` returns once it is registered); `start()` and `stop()`
+  are removed, and `remove()` or `request_shutdown()` stops it.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;

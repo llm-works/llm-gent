@@ -8,19 +8,18 @@ Three classes:
         broadcast handling, channel polling, relay. Not exported.
     ManagedAgentRunner: Internal runner for hub-managed agents. Wraps an Agent
         instance, adds scheduling (Ticker) and agent.run() delegation.
-    AgentRunner: External runner for standalone agents joining the swarm.
-        Takes a Handler, supports blocking run() and background start()/stop().
-        Use connect() classmethod to discover bus config from the hub's HTTP API.
+    AgentRunner: External runner for standalone agents joining the swarm, as
+        an appinfra Service. Takes a Handler. Use connect() classmethod to
+        discover bus config from the hub's HTTP API.
 """
 
 from __future__ import annotations
 
-import threading
-import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
 from appinfra.runtime import Correlator, StoppedError, StopSignal, Target, this_task
+from appinfra.service import Service
 from appinfra.time import Ticker, TickerMode
 
 from ..bus.protocol import (
@@ -64,7 +63,7 @@ class BaseAgentRunner(ABC):
 
     Handles all bus plumbing: ZMQ connect/disconnect, registration,
     heartbeat responses, broadcast handling, and channel polling.
-    Subclasses define the run loop and request dispatch behavior.
+    Subclasses run it, until the signal ``_stop`` gives is set.
     """
 
     def __init__(
@@ -73,7 +72,6 @@ class BaseAgentRunner(ABC):
         agent_id: str,
         handler: Handler,
         bus_config: WorkerBusConfig,
-        stop: StopSignal,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
@@ -83,7 +81,6 @@ class BaseAgentRunner(ABC):
         self._bus_config = bus_config
         self._capabilities = capabilities or []
         self._metadata = metadata or {}
-        self._stop = stop  # set to end the run loop
         self._bus: ZMQWorkerBus | None = None
         self._channel: Correlator[Any] | None = None
 
@@ -92,37 +89,18 @@ class BaseAgentRunner(ABC):
         return self._agent_id
 
     @property
+    @abstractmethod
+    def _stop(self) -> StopSignal:
+        """The signal that ends the run: the service's ``stopping``."""
+
+    @property
     def _running(self) -> bool:
         """False once the runner is to stop."""
         return not self._stop.is_set()
 
     def request_shutdown(self) -> None:
-        """Request the runner to stop (thread-safe)."""
+        """Request the running runner to stop (thread-safe)."""
         self._stop.set()
-
-    # -------------------------------------------------------------------------
-    # Main entry point
-    # -------------------------------------------------------------------------
-
-    def run(self) -> None:
-        """Main loop (blocking). Connect to bus, run loop, disconnect.
-
-        Exceptions propagate to the caller so restart policies can trigger.
-        """
-        self._lg.debug("starting runner...", extra={"agent": self._agent_id})
-
-        try:
-            self._connect_bus()
-            self._run_loop()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            self._disconnect_bus()
-            self._on_stopped()
-
-    @abstractmethod
-    def _run_loop(self) -> None:
-        """Main execution loop. Subclasses define their loop behavior."""
 
     def _on_stopped(self) -> None:
         """Hook called after the runner stops. Override for cleanup."""
@@ -138,12 +116,9 @@ class BaseAgentRunner(ABC):
 
         self._bus = ZMQWorkerBus(self._lg, self._agent_id, self._bus_config)
         self._bus.start()
-        # ZMQ async connect needs time to complete TCP handshake before
-        # messages can be sent reliably. 200ms is typically sufficient.
-        # TODO: Replace with ZMQ socket monitor events for deterministic connect.
-        time.sleep(0.2)
 
-        # Request and reply go through the DEALER transport's correlator
+        # Request and reply go through the DEALER transport's correlator; the
+        # DEALER queues the registration until its connection is up
         if self._bus.transport is None:
             raise RuntimeError("bus transport not available after start")
         self._channel = self._bus.transport.correlator
@@ -388,7 +363,7 @@ class ManagedAgentRunner(BaseAgentRunner):
     agent-controlled loops via agent.run(). ``stopping`` is the signal of the
     service the runner runs in: its loops end once it is set, and a shutdown
     notice, a shutdown request or :meth:`request_shutdown` sets it, which
-    ends the service's run as stopped.
+    ends the service without a restart.
     """
 
     def __init__(
@@ -404,9 +379,9 @@ class ManagedAgentRunner(BaseAgentRunner):
             agent_id=agent.name,
             handler=_AgentHandler(agent),
             bus_config=bus_config,
-            stop=stopping,
         )
         self._agent = agent
+        self._stopping = stopping
         self._schedule_interval = schedule_interval
 
         if schedule_interval is not None and schedule_interval > 0:
@@ -418,6 +393,24 @@ class ManagedAgentRunner(BaseAgentRunner):
             )
         else:
             self._ticker = None
+
+    @property
+    def _stop(self) -> StopSignal:
+        """The service's ``stopping``, given at construction."""
+        return self._stopping
+
+    def run(self) -> None:
+        """Connect to the bus, run until stopped, disconnect (blocking).
+
+        Exceptions propagate to the caller so restart policies can trigger.
+        """
+        self._lg.debug("starting runner...", extra={"agent": self._agent_id})
+        try:
+            self._connect_bus()
+            self._run_loop()
+        finally:
+            self._disconnect_bus()
+            self._on_stopped()
 
     def _get_stats(self) -> dict[str, Any]:
         """Report agent's cycle count in heartbeat stats."""
@@ -518,27 +511,19 @@ class ManagedAgentRunner(BaseAgentRunner):
 # =============================================================================
 
 
-class AgentRunner(BaseAgentRunner):
-    """Runner for external agents joining the swarm.
+class AgentRunner(BaseAgentRunner, Service):
+    """An external agent's gateway to the swarm, as an appinfra Service.
 
-    Takes a Handler implementation and manages bus connectivity.
-    External agents use this as their gateway to the swarm without
-    inheriting from Agent or knowing bus protocol details.
+    Takes a Handler and keeps the agent on the bus: ready once registered
+    with the hub, it serves requests until stopped, then unregisters. The
+    agent spawns it on its own Services, and stops it with ``remove()``.
+    ``connect()`` discovers the bus config from the hub's HTTP API::
 
-    Supports two execution modes:
-    - ``run()``: Blocking event loop (simple agents).
-    - ``start()``/``stop()``: Background thread (agents with own main loop).
-
-    Use ``connect()`` to discover bus config from the hub's HTTP API::
-
-        runner = AgentRunner.connect(
-            lg=lg,
-            handler=MyHandler(),
-            agent_id="my-agent",
-            hub_url="http://hub:8080",
-        )
-        runner.run()
+        runner = AgentRunner.connect(lg, MyHandler(), "my-agent", "http://hub:8080")
+        services.spawn(runner).wait_ready()
     """
+
+    default_target = Target.LOCAL  # the handler lives in this process
 
     def __init__(
         self,
@@ -554,11 +539,19 @@ class AgentRunner(BaseAgentRunner):
             agent_id=agent_id,
             handler=handler,
             bus_config=bus_config,
-            stop=StopSignal(),
             capabilities=capabilities,
             metadata=metadata,
         )
-        self._bg_thread: threading.Thread | None = None
+
+    @property
+    def name(self) -> str:
+        """The service's name: the agent's id."""
+        return self._agent_id
+
+    @property
+    def _stop(self) -> StopSignal:
+        """The service's ``stopping``, set by appinfra as a run begins."""
+        return self.stopping
 
     @classmethod
     def connect(
@@ -630,53 +623,24 @@ class AgentRunner(BaseAgentRunner):
             raise ConnectionError(f"invalid bus config from {url}: {e}") from e
 
     # -------------------------------------------------------------------------
-    # Background execution
+    # Service
     # -------------------------------------------------------------------------
 
-    def start(self) -> None:
-        """Start the runner in a background thread.
-
-        Use this when the external agent has its own main loop and
-        wants bus connectivity on the side. Call stop() to shut down.
-
-        Raises:
-            RuntimeError: If already running.
-        """
-        if self._bg_thread is not None and self._bg_thread.is_alive():
-            raise RuntimeError("runner is already started")
-
-        self._bg_thread = threading.Thread(
-            target=self.run, daemon=True, name=f"agent-runner-{self._agent_id}"
-        )
-        self._bg_thread.start()
-
-    def stop(self, timeout: float = 5.0) -> None:
-        """Stop the background runner.
-
-        Args:
-            timeout: Seconds to wait for the background thread to finish.
-        """
-        self._stop.set()
-        if self._bg_thread is not None:
-            self._bg_thread.join(timeout=timeout)
-            if not self._bg_thread.is_alive():
-                self._bg_thread = None
-
-    # -------------------------------------------------------------------------
-    # Run loop
-    # -------------------------------------------------------------------------
+    def setup(self) -> None:
+        """Connect to the bus and register with the hub."""
+        try:
+            self._connect_bus()
+        except Exception:
+            self._disconnect_bus()  # no finalize() follows a failed setup()
+            raise
 
     def run(self) -> None:
-        """As BaseAgentRunner.run(); a runner stopped before runs on a fresh signal."""
-        if self._stop.is_set():
-            self._stop = StopSignal()
-        super().run()
-
-    def _run_loop(self) -> None:
-        """Serve requests until stopped."""
-        self._lg.trace(
-            "entering external agent run loop",
-            extra={"agent": self._agent_id},
-        )
+        """Serve requests until ``stopping`` is set."""
+        self._lg.trace("entering external agent run loop", extra={"agent": self._agent_id})
         while self._running:
             self._poll_requests(None, self._stop)
+
+    def finalize(self) -> None:
+        """Unregister and disconnect."""
+        self._disconnect_bus()
+        self._on_stopped()
