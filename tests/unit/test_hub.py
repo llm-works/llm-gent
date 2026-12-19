@@ -687,8 +687,9 @@ class TestHubSpawnService:
         task.wait_ready.assert_called_once()
         assert task is hub._services.spawn.return_value
 
-    def test_restarts_are_counted_within_the_configured_window(self, lg):
-        """Failures count toward max_restarts within restart_window, a run ready or not."""
+    def test_configured_restart_settings_reach_the_policy(self, lg):
+        """The hub's max_restarts and restart_window, as configured, make the RestartPolicy;
+        appinfra counts the restarts."""
         from appinfra import DotDict
 
         hub = Hub(lg, HubConfig(max_restarts=2, restart_window=60.0), bus_config=WorkerBusConfig())
