@@ -83,6 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is llm-gent's own enum, with the same status strings; the `AgentState` alias is removed.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
+- `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
+  heartbeat runs as a service on its `Services`.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;

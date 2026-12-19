@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Generic, TypeVar
 
+from appinfra.runtime import Latest
+
 
 class AgentHealth(StrEnum):
     """Agent health states derived from heartbeat recency."""
@@ -78,11 +80,27 @@ class HeartbeatRegistry(Generic[E]):
         self._agents: dict[str, E] = {}
         self._lock = threading.RLock()
         self._dead_timeout = dead_timeout
+        self._size = Latest(0)  # len(self._agents), set under the lock
+
+    def _put(self, entry: E) -> None:
+        """Store *entry* under its id; the caller holds the lock."""
+        self._agents[entry.id] = entry
+        self._size.set(len(self._agents))
 
     def unregister(self, agent_id: str) -> bool:
         """Remove an agent. Returns True if it was registered."""
         with self._lock:
-            return self._agents.pop(agent_id, None) is not None
+            removed = self._agents.pop(agent_id, None) is not None
+            self._size.set(len(self._agents))
+            return removed
+
+    def wait_empty(self, timeout: float) -> bool:
+        """Wait up to *timeout* seconds until no agent is registered; True if none is."""
+        try:
+            self._size.wait(lambda size: size == 0, timeout)
+        except TimeoutError:
+            return False
+        return True
 
     def get_healthy(self) -> list[E]:
         """Get agents with recent heartbeats."""
@@ -105,6 +123,7 @@ class HeartbeatRegistry(Generic[E]):
             dead = [a.id for a in self._agents.values() if a.health == AgentHealth.DEAD]
             for agent_id in dead:
                 del self._agents[agent_id]
+            self._size.set(len(self._agents))
             return dead
 
     def increment_restart(self, agent_id: str) -> int:

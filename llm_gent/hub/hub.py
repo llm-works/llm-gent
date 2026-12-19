@@ -14,18 +14,14 @@ All agent operations go through the Hub: start, stop, ask, feedback.
 
 from __future__ import annotations
 
-import threading
-import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 from appinfra import DotDict
 from appinfra.runtime import Correlator, Runtime, Target
 from appinfra.service import Config as ServicesConfig
 from appinfra.service import RestartPolicy, Services, ServiceTask
-from appinfra.time import Ticker, TickerMode
 
 from ..bus.protocol import (
     AgentJoined,
@@ -52,6 +48,7 @@ from ..bus.transport import CoordinatorBusConfig, ZMQCoordinatorBus
 from ..core.agent.chat import AskStep
 from ..runtime.handler import Answer, answer
 from ..runtime.service import AgentService, spawn_agent, stop_agent, target_of
+from .heartbeat import HeartbeatService
 from .registry import AgentEntry, AgentType, Registry
 
 
@@ -114,11 +111,6 @@ class Hub:
         self._injected: set[str] = set()  # names of the agents spawned as services
         self._channels: dict[str, Correlator[Any]] = {}
 
-        # Heartbeat broadcaster state
-        self._hb_ticker = Ticker(lg, secs=config.health_check_interval, mode=TickerMode.FLEX)
-        self._hb_stop = threading.Event()
-        self._hb_thread: threading.Thread | None = None
-
     @property
     def registry(self) -> Registry:
         return self._registry
@@ -140,27 +132,25 @@ class Hub:
         self._bus.set_route_validator(lambda agent_id: self._registry.get(agent_id) is not None)
         self._bus.register_async_request("relay_request")
         self._bus.subscribe("heartbeat", self._handle_heartbeat_response)
-        self._start_heartbeat_broadcaster()
+        heartbeat = HeartbeatService(self._lg, self._bus, self._config.health_check_interval)
+        self._services.spawn(heartbeat)
         self._lg.info("hub started")
 
     def stop(self, reason: str = "") -> None:
         """Stop all agents and shut down the bus.
 
         Sequence:
-        1. Stop heartbeat broadcaster (no more challenges).
+        1. End the heartbeat service (no more challenges).
         2. Broadcast ShutdownNotice so agents can clean up.
-        3. Wait grace period for agents to react.
+        3. Wait the grace period, or until every agent has unregistered.
         4. Stop the injected agent services, all at once, within the
            Services' stop_timeout; then clean up after each agent.
         5. Tear down bus, then the services' runtime.
         """
-        self._stop_heartbeat_broadcaster()
+        self._end_heartbeat()
         self._broadcast_shutdown(reason)
 
-        grace = self._config.shutdown_grace_secs
-        if grace > 0:
-            self._lg.info("waiting for agents to shut down", extra={"grace_secs": grace})
-            time.sleep(grace)
+        self._await_agents_leaving()
 
         if self._services is not None:
             self._services.cancel().join()
@@ -174,6 +164,24 @@ class Hub:
         self._services = None
         self._runtime.shutdown()
         self._lg.info("hub stopped")
+
+    def _await_agents_leaving(self) -> None:
+        """Wait out the grace period, or until every agent has unregistered."""
+        grace = self._config.shutdown_grace_secs
+        if grace <= 0:
+            return
+        self._lg.info("waiting for agents to shut down", extra={"grace_secs": grace})
+        if not self._registry.wait_empty(grace):
+            agents = [a.id for a in self._registry.list_agents()]
+            self._lg.info("agents still registered after grace", extra={"agents": agents})
+
+    def _end_heartbeat(self) -> None:
+        """Remove the heartbeat service and wait until its last round is out."""
+        if self._services is None:
+            return
+        task = self._services.remove(HeartbeatService.NAME)  # bounded by stop_timeout
+        if task is not None:
+            task.join()
 
     def _broadcast_shutdown(self, reason: str) -> None:
         """Broadcast shutdown notice to all agents."""
@@ -508,39 +516,6 @@ class Hub:
         """Handle agent-initiated heartbeat via DEALER (p2p)."""
         self._registry.heartbeat(request.agent_id, request.stats)
         return HeartbeatResponse(id=request.id, agent_id=request.agent_id)
-
-    # =========================================================================
-    # Heartbeat broadcaster
-    # =========================================================================
-
-    def _start_heartbeat_broadcaster(self) -> None:
-        """Start background thread that broadcasts HeartbeatRequest periodically."""
-        self._hb_stop.clear()
-        self._hb_thread = threading.Thread(
-            target=self._heartbeat_broadcast_loop, daemon=True, name="hub-heartbeat"
-        )
-        self._hb_thread.start()
-
-    def _stop_heartbeat_broadcaster(self) -> None:
-        """Stop the heartbeat broadcaster thread."""
-        self._hb_stop.set()
-        if self._hb_thread is not None:
-            self._hb_thread.join(timeout=2.0)
-            self._hb_thread = None
-
-    def _heartbeat_broadcast_loop(self) -> None:
-        """Broadcast HeartbeatRequest at the configured interval."""
-        while not self._hb_stop.is_set():
-            if self._hb_ticker.try_tick():
-                round_id = uuid4().hex[:12]
-                self._bus.broadcast(HeartbeatRequest(round_id=round_id))
-                self._lg.trace(
-                    "heartbeat broadcast",
-                    extra={"round_id": round_id},
-                )
-            else:
-                wait = min(self._hb_ticker.time_until_next_tick(), 1.0)
-                self._hb_stop.wait(wait)
 
     # =========================================================================
     # Internal

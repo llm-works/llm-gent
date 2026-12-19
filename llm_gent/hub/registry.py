@@ -93,7 +93,7 @@ class Registry(HeartbeatRegistry[AgentEntry]):
                 restart_count=existing.restart_count if existing else 0,
                 dead_timeout=self._dead_timeout,
             )
-            self._agents[agent_id] = entry
+            self._put(entry)
             return entry
 
     def register_or_merge(
