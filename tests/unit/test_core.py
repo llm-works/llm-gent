@@ -7,11 +7,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from appinfra import DotDict
-from appinfra.service import State
+from appinfra.runtime import Target
 
 from llm_gent.bus.protocol import AskResponse, FeedbackResponse, Response
 from llm_gent.runtime.core import Core
-from llm_gent.runtime.handle import AgentHandle
+from llm_gent.runtime.handle import AgentHandle, State
 from llm_gent.runtime.handler import Answer
 
 
@@ -41,21 +41,19 @@ def bus():
 
 
 @pytest.fixture
-def runtime():
-    """Mock service runtime; spawn() gives a new runner per call."""
-    mock_runtime = MagicMock()
-    mock_runtime.spawn.side_effect = lambda *_args, **_kwargs: MagicMock()
-    return mock_runtime
+def services():
+    """Mock Services: spawn() gives a task that is ready, remove() one to join."""
+    return MagicMock()
 
 
 @pytest.fixture
-def core(lg, runtime, registry, bus):
-    """Create a Core instance with mocked runtime and bus."""
+def core(lg, services, registry, bus):
+    """Create a Core instance with mocked services and bus."""
     from llm_gent.bus.transport import WorkerBusConfig
 
     return Core(
         lg=lg,
-        runtime=runtime,
+        services=services,
         registry=registry,
         llm_config=DotDict({"model": "test"}),
         bus=bus,
@@ -91,7 +89,7 @@ class TestCoreStart:
             core.start("test-agent")
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_start_success(self, mock_svc_cls, core, registry, bus, runtime):
+    def test_start_success(self, mock_svc_cls, core, registry, bus, services):
         """Successful start spawns the service on a thread, waits until it runs, sets RUNNING."""
         _register_agent(registry)
 
@@ -99,23 +97,25 @@ class TestCoreStart:
 
         assert info.status == State.RUNNING.value
         bus.create_agent_transport.assert_called_once_with("test-agent")
-        runtime.spawn.assert_called_once_with(mock_svc_cls.return_value, None, isolate=False)
-        runtime.ready.assert_called_once()
+        services.spawn.assert_called_once_with(
+            mock_svc_cls.return_value, target=Target.LOCAL, restart=None
+        )
+        services.spawn.return_value.wait_ready.assert_called_once()
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_start_process_execution_isolates(self, mock_svc_cls, core, registry, runtime):
+    def test_start_process_execution_isolates(self, mock_svc_cls, core, registry, services):
         """``execution: process`` spawns the service in a process of its own."""
         _register_agent(registry, execution="process")
 
         core.start("test-agent")
 
-        assert runtime.spawn.call_args.kwargs == {"isolate": True}
+        assert services.spawn.call_args.kwargs["target"] is Target.ISOLATED
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_start_failure_sets_failed_state(self, mock_svc_cls, core, registry, runtime):
+    def test_start_failure_sets_failed_state(self, mock_svc_cls, core, registry, services):
         """Failed start sets state to FAILED with error message."""
         _register_agent(registry)
-        runtime.ready.side_effect = RuntimeError("boom")
+        services.spawn.return_value.wait_ready.side_effect = RuntimeError("boom")
 
         info = core.start("test-agent")
 
@@ -123,14 +123,15 @@ class TestCoreStart:
         assert info.error == "boom"
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_start_failure_cleans_up_resources(self, mock_svc_cls, core, registry, bus, runtime):
-        """Failed start takes the service out of the runtime and cleans up channel and transport."""
+    def test_start_failure_cleans_up_resources(self, mock_svc_cls, core, registry, bus, services):
+        """Failed start removes the service and cleans up channel and transport."""
         _register_agent(registry)
-        runtime.ready.side_effect = RuntimeError("boom")
+        task = services.spawn.return_value
+        task.wait_ready.side_effect = RuntimeError("boom")
 
         core.start("test-agent")
 
-        runtime.stop_service.assert_called_once()
+        services.remove.assert_called_once_with(task.name)
         assert "test-agent" not in core._channels
         bus.remove_agent_transport.assert_called_once_with("test-agent")
 
@@ -156,24 +157,25 @@ class TestCoreStop:
         assert info.status == State.CREATED.value
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_stop_running_agent(self, mock_svc_cls, core, registry, bus, runtime):
-        """Stop stops the agent's service on the runtime, sets STOPPED and cleans up."""
+    def test_stop_running_agent(self, mock_svc_cls, core, registry, bus, services):
+        """Stop removes the agent's service, waits for it to end, sets STOPPED and cleans up."""
         _register_agent(registry)
         core.start("test-agent")
-        runner = core._runners["test-agent"]
 
         info = core.stop("test-agent")
 
         assert info.status == State.STOPPED.value
-        runtime.stop_service.assert_called_once_with(runner)
+        services.remove.assert_called_once_with("test-agent")
+        services.remove.return_value.join.assert_called_once_with()
+        services.remove.return_value.kill.assert_not_called()
         bus.remove_agent_transport.assert_called_with("test-agent")
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_stop_failure_sets_failed(self, mock_svc_cls, core, registry, bus, runtime):
+    def test_stop_failure_sets_failed(self, mock_svc_cls, core, registry, bus, services):
         """Stop failure sets FAILED state with error."""
         _register_agent(registry)
         core.start("test-agent")
-        runtime.stop_service.side_effect = RuntimeError("stop failed")
+        services.remove.side_effect = RuntimeError("stop failed")
 
         info = core.stop("test-agent")
 
@@ -285,7 +287,7 @@ class TestCoreShutdown:
     """Tests for Core.shutdown()."""
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_shutdown_stops_running_agents(self, mock_svc_cls, core, registry, runtime):
+    def test_shutdown_stops_running_agents(self, mock_svc_cls, core, registry, services):
         """Shutdown stops all running agents."""
         _register_agent(registry, "agent-1")
         _register_agent(registry, "agent-2")
@@ -294,22 +296,22 @@ class TestCoreShutdown:
 
         core.shutdown()
 
-        assert runtime.stop_service.call_count == 2
+        assert services.remove.call_count == 2
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_shutdown_handles_stop_errors(self, mock_svc_cls, core, registry, lg, runtime):
+    def test_shutdown_handles_stop_errors(self, mock_svc_cls, core, registry, lg, services):
         """Shutdown continues stopping agents even when one fails."""
         _register_agent(registry, "agent-1")
         _register_agent(registry, "agent-2")
         core.start("agent-1")
         core.start("agent-2")
         error = RuntimeError("error-1")
-        runtime.stop_service.side_effect = [error, None]
+        services.remove.side_effect = [error, services.remove.return_value]
 
         core.shutdown()
 
         # Both should be attempted despite the first failing
-        assert runtime.stop_service.call_count == 2
+        assert services.remove.call_count == 2
         # Error is logged by stop() internally
         lg.warning.assert_any_call(
             "error stopping agent",

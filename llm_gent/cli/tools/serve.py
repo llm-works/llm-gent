@@ -21,8 +21,9 @@ if TYPE_CHECKING:
 
     from ...bus.protocol import Response as BusResponse
     from ...core.traits.builtin.memory import MemoryConfig
-    from ...hub import Hub
+    from ...hub import Hub, HubConfig
     from ...runtime.server import AgentServerConfig
+    from ...runtime.server.config import HubConfigYAML
     from ...runtime.server.protocol.base import Request, Response
     from ...runtime.server.protocol.management import AskAgentRequest
 
@@ -113,20 +114,10 @@ class ServeTool(Tool):
         """Create and configure the swarm hub."""
         from appinfra import DotDict
 
-        from ...bus.transport import CoordinatorBusConfig, WorkerBusConfig
-        from ...hub import Hub, HubConfig
+        from ...bus.transport import WorkerBusConfig
+        from ...hub import Hub
 
         hub_yaml = config.hub
-        hub_config = HubConfig(
-            bus=CoordinatorBusConfig(
-                router_port=hub_yaml.router_port,
-                pub_port=hub_yaml.pub_port,
-                sub_port=hub_yaml.sub_port,
-            ),
-            dead_timeout=hub_yaml.dead_timeout,
-            health_check_interval=hub_yaml.health_check_interval,
-            max_restarts=hub_yaml.max_restarts,
-        )
         bus_config = WorkerBusConfig(
             router_port=hub_yaml.router_port,
             pub_port=hub_yaml.pub_port,
@@ -135,11 +126,29 @@ class ServeTool(Tool):
 
         return Hub(
             lg=self.lg,
-            config=hub_config,
+            config=self._hub_config(hub_yaml),
             bus_config=bus_config,
             llm_config=DotDict(config.llm),
             learn_config=learn_config,
             variables=self._parse_env_vars(),
+        )
+
+    @staticmethod
+    def _hub_config(hub_yaml: HubConfigYAML) -> HubConfig:
+        """The hub's settings from the server config's ``hub`` section."""
+        from ...bus.transport import CoordinatorBusConfig
+        from ...hub import HubConfig
+
+        return HubConfig(
+            bus=CoordinatorBusConfig(
+                router_port=hub_yaml.router_port,
+                pub_port=hub_yaml.pub_port,
+                sub_port=hub_yaml.sub_port,
+            ),
+            dead_timeout=hub_yaml.dead_timeout,
+            health_check_interval=hub_yaml.health_check_interval,
+            max_restarts=hub_yaml.max_restarts,
+            restart_window=hub_yaml.restart_window,
         )
 
     def _log_startup(self, config: AgentServerConfig, hub: Hub) -> None:

@@ -12,9 +12,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from appinfra import DotDict
-from appinfra.service import State
 
-from .handle import AgentHandle, AgentInfo
+from .handle import AgentHandle, AgentInfo, State
 
 
 if TYPE_CHECKING:

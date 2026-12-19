@@ -6,7 +6,7 @@
 The Hub is the single coordinator for a swarm. It owns:
 - ZMQ bus (coordinator sockets)
 - Unified agent registry (membership, health, config, state)
-- appinfra service Runtime (injected agents as services, with restart policies)
+- appinfra Services on a runtime of its own (injected agents as services, with restart policies)
 - a ZMQ transport per agent, whose Correlator carries controller-to-agent request/reply
 
 All agent operations go through the Hub: start, stop, ask, feedback.
@@ -22,8 +22,9 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from appinfra import DotDict
-from appinfra.runtime import Correlator
-from appinfra.service import RestartPolicy, Runner, Runtime
+from appinfra.runtime import Correlator, Runtime, Target
+from appinfra.service import Config as ServicesConfig
+from appinfra.service import RestartPolicy, Services, ServiceTask
 from appinfra.time import Ticker, TickerMode
 
 from ..bus.protocol import (
@@ -50,7 +51,7 @@ from ..bus.protocol import (
 from ..bus.transport import CoordinatorBusConfig, ZMQCoordinatorBus
 from ..core.agent.chat import AskStep
 from ..runtime.handler import Answer, answer
-from ..runtime.service import AgentService, spawn_agent
+from ..runtime.service import AgentService, spawn_agent, stop_agent, target_of
 from .registry import AgentEntry, AgentType, Registry
 
 
@@ -68,6 +69,7 @@ class HubConfig:
     dead_timeout: float = 90.0
     health_check_interval: float = 30.0
     max_restarts: int = 3
+    restart_window: float = 300.0
     shutdown_grace_secs: float = 5.0
 
 
@@ -107,8 +109,9 @@ class Hub:
 
         self._bus = ZMQCoordinatorBus(lg, config.bus)
         self._registry = Registry(dead_timeout=config.dead_timeout)
-        self._runtime = Runtime(lg, name="hub")
-        self._runners: dict[str, Runner] = {}
+        self._runtime = Runtime(lg)  # started by start()
+        self._services: Services | None = None  # started by start()
+        self._injected: set[str] = set()  # names of the agents spawned as services
         self._channels: dict[str, Correlator[Any]] = {}
 
         # Heartbeat broadcaster state
@@ -129,8 +132,9 @@ class Hub:
     # =========================================================================
 
     def start(self) -> None:
-        """Start the hub: start its service runtime, bind bus, begin accepting connections."""
+        """Start the hub: start its services, bind bus, begin accepting connections."""
         self._runtime.start()
+        self._services = Services.start(self._runtime, ServicesConfig(target=Target.LOCAL))
         self._bus.start()
         self._bus.on_request(self._handle_bus_request)
         self._bus.set_route_validator(lambda agent_id: self._registry.get(agent_id) is not None)
@@ -146,8 +150,9 @@ class Hub:
         1. Stop heartbeat broadcaster (no more challenges).
         2. Broadcast ShutdownNotice so agents can clean up.
         3. Wait grace period for agents to react.
-        4. Force-stop injected agent services.
-        5. Tear down bus, then stop the service runtime.
+        4. Stop the injected agent services, all at once, within the
+           Services' stop_timeout; then clean up after each agent.
+        5. Tear down bus, then the services' runtime.
         """
         self._stop_heartbeat_broadcaster()
         self._broadcast_shutdown(reason)
@@ -157,14 +162,17 @@ class Hub:
             self._lg.info("waiting for agents to shut down", extra={"grace_secs": grace})
             time.sleep(grace)
 
-        for name in list(self._runners.keys()):
+        if self._services is not None:
+            self._services.cancel().join()
+        for name in list(self._injected):
             try:
-                self.stop_agent(name)
+                self.stop_agent(name)  # its service has ended: cleanup only
             except Exception as e:
                 self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
 
         self._bus.stop()
-        self._runtime.stop()
+        self._services = None
+        self._runtime.shutdown()
         self._lg.info("hub stopped")
 
     def _broadcast_shutdown(self, reason: str) -> None:
@@ -213,12 +221,12 @@ class Hub:
 
         try:
             self._create_channel(name)
-            runner = self._spawn_service(name, config, llm_config, learn_config)
+            self._spawn_service(name, config, llm_config, learn_config)
         except Exception:
             self._cleanup_agent_resources(name)
             self._registry.unregister(name)
             raise
-        self._runners[name] = runner
+        self._injected.add(name)
 
         self._lg.info("agent started", extra={"agent": name})
         return entry
@@ -229,28 +237,38 @@ class Hub:
 
     def _spawn_service(
         self, name: str, config: DotDict, llm_config: Any | None, learn_config: Any | None
-    ) -> Runner:
+    ) -> ServiceTask:
         """Spawn the agent's AgentService with restart policy; return once it runs.
 
         Respects the ``execution`` config field: ``"thread"`` runs it on a thread,
-        ``"process"`` (default) in a process of its own.
+        ``"process"`` (default) in a process of its own. Each run, restarts
+        included, gets an AgentService of its own.
         """
-        service = AgentService(
-            lg=self._lg,
-            agent_name=name,
-            config=config,
-            llm_config=llm_config or self._llm_config,
-            bus_config=self._bus_config,
-            learn_config=learn_config or self._learn_config,
-            variables=self._variables,
-            factory_module=config.get("module", self._factory_module),
-        )
+
+        def make() -> AgentService:
+            return AgentService(
+                lg=self._lg,
+                agent_name=name,
+                config=config,
+                llm_config=llm_config or self._llm_config,
+                bus_config=self._bus_config,
+                learn_config=learn_config or self._learn_config,
+                variables=self._variables,
+                factory_module=config.get("module", self._factory_module),
+            )
+
         policy = RestartPolicy(
-            max_retries=self._config.max_restarts,
-            restart_on_failure=True,
+            on="failure",
+            max_restarts=self._config.max_restarts,
+            window=self._config.restart_window,
         )
-        isolate = config.get("execution", "process") != "thread"
-        return spawn_agent(self._runtime, service, policy, isolate=isolate)
+        return spawn_agent(self._started_services(), make, target=target_of(config), restart=policy)
+
+    def _started_services(self) -> Services:
+        """The hub's services; RuntimeError before start() or after stop()."""
+        if self._services is None:
+            raise RuntimeError("hub is not started")
+        return self._services
 
     def stop_agent(self, name: str) -> None:
         """Stop an injected agent.
@@ -258,10 +276,11 @@ class Hub:
         Args:
             name: Agent name.
         """
-        runner = self._runners.pop(name, None)
+        injected = name in self._injected
+        self._injected.discard(name)
         try:
-            if runner is not None:
-                self._runtime.stop_service(runner)
+            if injected:
+                stop_agent(self._started_services(), name)
         finally:
             self._cleanup_agent_resources(name)
             was_registered = self._registry.unregister(name)

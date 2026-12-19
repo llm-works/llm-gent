@@ -6,6 +6,9 @@
 from unittest.mock import MagicMock, patch
 
 import pytest
+from appinfra.runtime import Target
+from appinfra.service import Config as ServicesConfig
+from appinfra.service import RestartPolicy
 
 from llm_gent.bus.protocol import (
     AgentJoined,
@@ -39,16 +42,17 @@ def lg():
 
 @pytest.fixture
 def hub(lg):
-    """Create a hub with mocked bus and service runtime (zero grace for fast tests).
+    """Create a hub with mocked bus, runtime and services (zero grace for fast tests).
 
     Note: start() is intentionally not called so the heartbeat broadcaster
     thread stays dormant.  Tests that assert broadcast call counts depend
-    on this.
+    on this. The services stand in for the ones start() would start.
     """
     config = HubConfig(max_restarts=3, shutdown_grace_secs=0.0)
     h = Hub(lg, config, bus_config=WorkerBusConfig())
     h._bus = MagicMock()
     h._runtime = MagicMock()
+    h._services = MagicMock()
     return h
 
 
@@ -223,7 +227,7 @@ class TestHubMembership:
         from llm_gent.bus.protocol import AgentLeft
 
         hub.registry.register("worker-1")
-        hub._runners["worker-1"] = MagicMock()
+        hub._injected.add("worker-1")
         hub._bus.broadcast.reset_mock()
 
         # Simulate runner's UnregisterRequest already removed the agent
@@ -283,11 +287,23 @@ class TestHubShutdown:
         hub._bus.broadcast.assert_called_once()
         hub._bus.stop.assert_called_once()
 
-    def test_stop_stops_the_service_runtime(self, hub):
-        """stop() stops the hub's service runtime once the bus is down."""
+    def test_stop_cancels_the_services_before_cleaning_up_each_agent(self, hub):
+        """stop() stops every agent at once through the Services, bounded by its
+        stop_timeout, then cleans up per agent, the bus, and the runtime last."""
+        order = MagicMock()
+        hub._bus, hub._services, hub._runtime = order.bus, order.services, order.runtime
+        hub._injected.add("agent-1")
+        hub.registry.register("agent-1")
+
         hub.stop()
 
-        hub._runtime.stop.assert_called_once_with()
+        calls = [c[0] for c in order.mock_calls]
+        cancelled = calls.index("services.cancel().join")
+        assert cancelled < calls.index("services.remove")
+        assert cancelled < calls.index("bus.stop")
+        assert calls[-1] == "runtime.shutdown"
+        assert hub._services is None
+        assert hub.registry.get("agent-1") is None
 
 
 class TestHubAskFeedback:
@@ -420,11 +436,18 @@ class TestHubStart:
     """Tests for Hub.start()."""
 
     def test_start_configures_bus(self, hub):
-        """start() starts the service runtime and bus, wires up handlers, starts the heartbeats."""
-        with patch.object(hub, "_start_heartbeat_broadcaster") as start_broadcaster:
+        """start() starts the services and bus, wires up handlers, starts the heartbeats."""
+        with (
+            patch.object(hub, "_start_heartbeat_broadcaster") as start_broadcaster,
+            patch("llm_gent.hub.hub.Services") as services_cls,
+        ):
             hub.start()
 
         hub._runtime.start.assert_called_once_with()
+        services_cls.start.assert_called_once_with(
+            hub._runtime, ServicesConfig(target=Target.LOCAL)
+        )
+        assert hub._services is services_cls.start.return_value
         hub._bus.start.assert_called_once()
         hub._bus.on_request.assert_called_once()
         hub._bus.set_route_validator.assert_called_once()
@@ -445,8 +468,8 @@ class TestHubStopExtended:
 
     def test_stop_catches_agent_stop_errors(self, hub, lg):
         """stop() logs warning but continues when stop_agent raises."""
-        hub._runners["bad-agent"] = MagicMock()
-        hub._runtime.stop_service.side_effect = RuntimeError("boom")
+        hub._injected.add("bad-agent")
+        hub._services.remove.side_effect = RuntimeError("boom")
         hub.registry.register("bad-agent")
 
         hub.stop()
@@ -595,7 +618,19 @@ class TestHubStartAgent:
             assert entry.agent_type == AgentType.INJECTED
             mock_ch.assert_called_once_with("test-agent")
             mock_spawn.assert_called_once()
-            assert hub._runners["test-agent"] is mock_spawn.return_value
+            assert hub._injected == {"test-agent"}
+
+    def test_a_stopped_agent_is_no_longer_injected(self, hub):
+        """The hub records injected agents by name; stop_agent takes the name out."""
+        from appinfra import DotDict
+
+        with patch.object(hub, "_create_channel"), patch.object(hub, "_spawn_service"):
+            hub.start_agent("test-agent", DotDict({}))
+
+        hub.stop_agent("test-agent")
+
+        assert hub._injected == set()
+        hub._services.remove.assert_called_once_with("test-agent")
 
     def test_start_agent_cleanup_on_runner_failure(self, hub):
         """start_agent cleans up when its service does not start."""
@@ -632,33 +667,70 @@ class TestHubSpawnService:
     """Tests for _spawn_service execution modes."""
 
     @pytest.mark.parametrize(
-        ("config", "isolate"),
-        [({"execution": "thread"}, False), ({}, True), ({"execution": "process"}, True)],
+        ("config", "target"),
+        [
+            ({"execution": "thread"}, Target.LOCAL),
+            ({}, Target.ISOLATED),
+            ({"execution": "process"}, Target.ISOLATED),
+        ],
     )
-    def test_execution_mode_picks_thread_or_own_process(self, hub, config, isolate):
+    def test_execution_mode_picks_thread_or_own_process(self, hub, config, target):
         """``execution: thread`` spawns on a thread; the default and ``process`` isolate it."""
         from appinfra import DotDict
 
-        with patch("llm_gent.hub.hub.AgentService") as mock_svc:
-            runner = hub._spawn_service("agent-1", DotDict(config), None, None)
+        task = hub._spawn_service("agent-1", DotDict(config), None, None)
 
-        hub._runtime.spawn.assert_called_once()
-        args, kwargs = hub._runtime.spawn.call_args
-        assert args[0] is mock_svc.return_value
-        assert args[1].max_retries == 3
-        assert kwargs == {"isolate": isolate}
-        hub._runtime.ready.assert_called_once()
-        assert runner is hub._runtime.spawn.return_value
+        hub._services.spawn.assert_called_once()
+        kwargs = hub._services.spawn.call_args.kwargs
+        assert kwargs["target"] is target
+        assert kwargs["restart"] == RestartPolicy(on="failure", max_restarts=3, window=300.0)
+        task.wait_ready.assert_called_once()
+        assert task is hub._services.spawn.return_value
 
-    def test_a_service_that_does_not_start_leaves_the_runtime(self, hub):
-        """A failed start stops the spawned service, then raises how it failed."""
+    def test_configured_restart_settings_reach_the_policy(self, lg):
+        """The hub's max_restarts and restart_window, as configured, make the RestartPolicy;
+        appinfra counts the restarts."""
         from appinfra import DotDict
 
-        hub._runtime.ready.side_effect = RuntimeError("setup failed")
-        with patch("llm_gent.hub.hub.AgentService"), pytest.raises(RuntimeError, match="setup"):
+        hub = Hub(lg, HubConfig(max_restarts=2, restart_window=60.0), bus_config=WorkerBusConfig())
+        hub._services = MagicMock()
+
+        hub._spawn_service("agent-1", DotDict({}), None, None)
+
+        policy = hub._services.spawn.call_args.kwargs["restart"]
+        assert policy == RestartPolicy(on="failure", max_restarts=2, window=60.0)
+
+    def test_each_run_gets_a_service_of_its_own(self, hub):
+        """The hub spawns a factory, so a restart runs a fresh AgentService."""
+        from appinfra import DotDict
+
+        hub._spawn_service("agent-1", DotDict({}), None, None)
+        make = hub._services.spawn.call_args.args[0]
+
+        with patch("llm_gent.hub.hub.AgentService") as mock_svc:
+            mock_svc.side_effect = lambda **_kwargs: MagicMock()
+            first, second = make(), make()
+
+        assert first is not second
+        assert mock_svc.call_args.kwargs["agent_name"] == "agent-1"
+
+    def test_a_service_that_does_not_start_leaves_the_services(self, hub):
+        """A failed start removes the spawned service, then raises how it failed."""
+        from appinfra import DotDict
+
+        task = hub._services.spawn.return_value
+        task.wait_ready.side_effect = RuntimeError("setup failed")
+        with pytest.raises(RuntimeError, match="setup"):
             hub._spawn_service("agent-1", DotDict({}), None, None)
 
-        hub._runtime.stop_service.assert_called_once_with(hub._runtime.spawn.return_value)
+        hub._services.remove.assert_called_once_with(task.name)
+
+    def test_before_start_there_is_nothing_to_spawn_on(self, hub):
+        from appinfra import DotDict
+
+        hub._services = None
+        with pytest.raises(RuntimeError, match="not started"):
+            hub._spawn_service("agent-1", DotDict({}), None, None)
 
 
 class TestHubCreateChannel:
@@ -681,15 +753,15 @@ class TestHubStopAgent:
     def test_stop_agent_with_runner(self, hub):
         """stop_agent stops its service, cleans up, unregisters, broadcasts."""
         hub.registry.register("agent-1")
-        mock_runner = MagicMock()
-        hub._runners["agent-1"] = mock_runner
+        hub._injected.add("agent-1")
         hub._channels["agent-1"] = MagicMock()
         hub._bus.broadcast.reset_mock()
 
         hub.stop_agent("agent-1")
 
-        hub._runtime.stop_service.assert_called_once_with(mock_runner)
-        assert "agent-1" not in hub._runners
+        hub._services.remove.assert_called_once_with("agent-1")
+        hub._services.remove.return_value.join.assert_called_once()
+        assert "agent-1" not in hub._injected
         assert "agent-1" not in hub._channels
         assert hub.registry.get("agent-1") is None
         # AgentLeft broadcast
@@ -711,15 +783,15 @@ class TestHubStopAgent:
     def test_stop_agent_cleanup_on_runner_error(self, hub):
         """stop_agent cleans up even if stopping its service raises."""
         hub.registry.register("agent-1")
-        hub._runtime.stop_service.side_effect = RuntimeError("stop failed")
-        hub._runners["agent-1"] = MagicMock()
+        hub._services.remove.side_effect = RuntimeError("stop failed")
+        hub._injected.add("agent-1")
         hub._bus.broadcast.reset_mock()
 
         with pytest.raises(RuntimeError, match="stop failed"):
             hub.stop_agent("agent-1")
 
         # Cleanup still happens despite error (finally block)
-        assert "agent-1" not in hub._runners
+        assert "agent-1" not in hub._injected
         assert hub.registry.get("agent-1") is None
 
 

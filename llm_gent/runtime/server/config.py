@@ -203,6 +203,7 @@ class HubConfigYAML(BaseModel):
           dead_timeout: 90
           health_check_interval: 30
           max_restarts: 3
+          restart_window: 300
     """
 
     router_port: int = Field(default=5555, ge=1, le=65535)
@@ -221,7 +222,10 @@ class HubConfigYAML(BaseModel):
     """Seconds between health check sweeps."""
 
     max_restarts: int = Field(default=3, ge=0)
-    """Maximum restart attempts for dead injected agents."""
+    """Restarts of a failed injected agent allowed within ``restart_window``; then it is given up."""
+
+    restart_window: float = Field(default=300.0, gt=0)
+    """Seconds in which ``max_restarts`` restarts are counted."""
 
 
 class AgentServerConfig(BaseModel):

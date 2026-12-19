@@ -10,12 +10,19 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import StopToken
+from appinfra.runtime import StopSignal, Target
 
-from llm_gent.runtime.service import AgentService
+from llm_gent.runtime.service import AgentService, spawn_agent, stop_agent, target_of
 
 
 pytestmark = pytest.mark.unit
+
+
+@pytest.fixture(autouse=True)
+def task_lg():
+    """The logger of the task a run is in: setup() takes it, as from a running service's task."""
+    with patch("llm_gent.runtime.service.this_task") as this_task:
+        yield this_task.return_value.lg
 
 
 # =============================================================================
@@ -52,7 +59,7 @@ def service(lg, config, llm_config, bus_config):
         llm_config=llm_config,
         bus_config=bus_config,
     )
-    svc.stopping = StopToken()  # as the runtime sets it before setup()
+    svc.stopping = StopSignal()  # as the runtime sets it before setup()
     return svc
 
 
@@ -84,7 +91,6 @@ class TestInit:
 
     def test_defaults(self, service):
         assert service._runner is None
-        assert service._healthy is False
         assert service._variables == {}
         assert service._learn_config is None
         assert service._factory_module == "llm_gent.agents.default"
@@ -122,6 +128,7 @@ class TestSetup:
         service.setup()
 
         mock_platform_factory.assert_called_once_with(service._lg)
+        assert mock_runner_cls.call_args.kwargs["lg"] is service._lg
         mock_platform_factory.return_value.from_config.assert_called_once_with(
             {"llm": service._llm_config, "memory": service._learn_config}
         )
@@ -130,6 +137,18 @@ class TestSetup:
         mock_agent.start.assert_called_once()
         mock_runner_cls.assert_called_once()
         assert service._runner is mock_runner_cls.return_value
+
+    @patch("llm_gent.runtime.service.ManagedAgentRunner")
+    @patch("llm_gent.runtime.service.AgentService._load_factory")
+    @patch("llm_gent.runtime.service.PlatformFactory")
+    def test_logs_with_its_tasks_logger(
+        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service, task_lg
+    ):
+        """In a process of its own, only the task's logger reaches the parent's handlers."""
+        service.setup()
+
+        assert service.lg is task_lg
+        mock_platform_factory.assert_called_once_with(task_lg)
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
@@ -188,7 +207,7 @@ class TestSetup:
             llm_config=llm_config,
             bus_config=bus_config,
         )
-        svc.stopping = StopToken()
+        svc.stopping = StopSignal()
         mock_factory = MagicMock()
         mock_load_factory.return_value = mock_factory
 
@@ -216,88 +235,114 @@ class TestRun:
 
         runner.run.assert_called_once()
 
-    def test_closes_platform_after_runner_stops(self, service):
-        order = MagicMock()
-        service._runner = order.runner
-        service._platform = order.platform
 
-        service.run()
+# =============================================================================
+# finalize()
+# =============================================================================
 
-        assert [c[0] for c in order.mock_calls] == ["runner.run", "platform.close"]
-        assert service._platform is None
 
-    def test_closes_platform_when_runner_raises(self, service):
-        runner = MagicMock()
-        runner.run.side_effect = RuntimeError("crashed")
+class TestFinalize:
+    def test_closes_platform(self, service):
         platform = MagicMock()
-        service._runner = runner
         service._platform = platform
 
-        with pytest.raises(RuntimeError, match="crashed"):
-            service.run()
+        service.finalize()
 
-        platform.close.assert_called_once()
+        platform.close.assert_called_once_with()
+        assert service._platform is None
 
-    def test_sets_healthy_before_run(self, service):
-        """Healthy flag is set before runner.run() is called."""
-        runner = MagicMock()
-        healthy_at_run_time = None
+    def test_without_a_platform_does_nothing(self, service):
+        service.finalize()
 
-        def capture_healthy():
-            nonlocal healthy_at_run_time
-            healthy_at_run_time = service._healthy
+        assert service._platform is None
 
-        runner.run.side_effect = capture_healthy
-        service._runner = runner
+    def test_stops_an_agent_that_never_ran_before_closing_its_platform(self, service):
+        """Stopped during setup(), run() is never called: finalize() stops the agent itself."""
+        order = MagicMock()
+        service._agent = order.agent
+        service._platform = order.platform
 
-        service.run()
+        service.finalize()
 
-        assert healthy_at_run_time is True
+        assert [c[0] for c in order.mock_calls] == ["agent.stop", "platform.close"]
 
+    @patch("llm_gent.runtime.service.ManagedAgentRunner")
+    @patch("llm_gent.runtime.service.AgentService._load_factory")
+    @patch("llm_gent.runtime.service.PlatformFactory")
+    def test_setup_keeps_the_agent_it_started(
+        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+    ):
+        service.setup()
 
-# =============================================================================
-# is_healthy()
-# =============================================================================
-
-
-class TestIsHealthy:
-    def test_initially_false(self, service):
-        assert service.is_healthy() is False
-
-    def test_false_once_run_returns(self, service):
-        service._runner = MagicMock()
-        service.run()
-        assert service.is_healthy() is False
+        agent = mock_load_factory.return_value.create.return_value
+        agent.start.assert_called_once_with()
+        assert service._agent is agent
 
 
 # =============================================================================
-# spawn_agent()
+# target_of()
+# =============================================================================
+
+
+class TestTargetOf:
+    def test_thread_runs_here(self):
+        assert target_of(DotDict({"execution": "thread"})) is Target.LOCAL
+
+    def test_process_runs_isolated(self):
+        assert target_of(DotDict({"execution": "process"})) is Target.ISOLATED
+
+    def test_default_is_a_process(self):
+        assert target_of(DotDict({})) is Target.ISOLATED
+
+
+# =============================================================================
+# spawn_agent() / stop_agent()
 # =============================================================================
 
 
 class TestSpawnAgent:
     def test_spawns_and_waits_until_it_runs(self, service):
-        from llm_gent.runtime.service import READY_TIMEOUT, spawn_agent
-
-        runtime = MagicMock()
+        """The wait is bounded by the Services' start_timeout, not by one of its own."""
+        services = MagicMock()
         policy = MagicMock()
 
-        runner = spawn_agent(runtime, service, policy, isolate=True)
+        task = spawn_agent(services, service, target=Target.ISOLATED, restart=policy)
 
-        runtime.spawn.assert_called_once_with(service, policy, isolate=True)
-        runtime.ready.assert_called_once_with(runner, timeout=READY_TIMEOUT)
-        assert runner is runtime.spawn.return_value
+        services.spawn.assert_called_once_with(service, target=Target.ISOLATED, restart=policy)
+        task.wait_ready.assert_called_once_with()
+        assert task is services.spawn.return_value
 
-    def test_a_service_that_does_not_start_leaves_the_runtime(self, service):
-        from llm_gent.runtime.service import spawn_agent
-
-        runtime = MagicMock()
-        runtime.ready.side_effect = RuntimeError("setup failed")
+    def test_a_service_that_does_not_start_leaves_the_services(self, service):
+        services = MagicMock()
+        task = services.spawn.return_value
+        task.wait_ready.side_effect = RuntimeError("setup failed")
 
         with pytest.raises(RuntimeError, match="setup failed"):
-            spawn_agent(runtime, service, None, isolate=False)
+            spawn_agent(services, service, target=Target.LOCAL, restart=None)
 
-        runtime.stop_service.assert_called_once_with(runtime.spawn.return_value)
+        services.remove.assert_called_once_with(task.name)
+
+
+class TestStopAgent:
+    def test_waits_for_the_service_to_end(self):
+        """remove() bounds the stop with the Services' stop_timeout: no timeout or kill here."""
+        services = MagicMock()
+        task = services.remove.return_value
+        task.join.return_value = False
+
+        stop_agent(services, "a")
+
+        services.remove.assert_called_once_with("a")
+        task.join.assert_called_once_with()
+        task.kill.assert_not_called()
+
+    def test_a_service_not_there_is_done(self):
+        services = MagicMock()
+        services.remove.return_value = None
+
+        stop_agent(services, "a")
+
+        services.remove.assert_called_once_with("a")
 
 
 # =============================================================================
