@@ -325,7 +325,7 @@ class TestSpawnAgent:
 
 class TestStopAgent:
     def test_waits_for_the_service_to_end(self):
-        """The stop is bounded by the service, not here: no join timeout, no kill."""
+        """remove() bounds the stop with the Services' stop_timeout: no timeout or kill here."""
         services = MagicMock()
         task = services.remove.return_value
         task.join.return_value = False

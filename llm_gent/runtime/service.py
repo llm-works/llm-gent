@@ -59,11 +59,12 @@ def spawn_agent(
 
 
 def stop_agent(services: Services, name: str) -> None:
-    """End agent service ``name`` for good and wait until its run has ended."""
-    task = services.remove(name)
+    """End agent service ``name`` for good and wait until its run has ended.
+
+    A run that has not ended within the Services' ``stop_timeout`` is killed.
+    """
+    task = services.remove(name)  # cancels, then kills past Config.stop_timeout
     if task is not None:
-        # Unbounded: Services.remove() bounds no stop, and a run that ignores
-        # its stop signal holds this until it returns.
         task.join()
 
 
