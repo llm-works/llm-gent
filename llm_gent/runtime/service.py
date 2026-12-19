@@ -27,23 +27,12 @@ if TYPE_CHECKING:
     from ..bus.transport import WorkerBusConfig
 
 
-READY_TIMEOUT = 30.0
-"""Seconds an agent service has to set up and run before its start fails."""
-
-STOP_TIMEOUT = 30.0
-"""Seconds a stopped agent service has to end before it is killed."""
-
-KILL_TIMEOUT = 1.0
-"""Seconds waited for a killed agent service to end."""
-
-
 def target_of(config: DotDict) -> Target:
     """Where an agent's ``execution`` setting runs it: ``thread`` here, else its own process."""
     return Target.LOCAL if config.get("execution", "process") == "thread" else Target.ISOLATED
 
 
 def spawn_agent(
-    lg: Logger,
     services: Services,
     service: AgentService | Callable[[], AgentService],
     *,
@@ -55,27 +44,27 @@ def spawn_agent(
     ``service`` is the service, or a factory that makes one for each run.
 
     Raises:
-        NotReadyError: The agent did not run, e.g. caused by a ``SetupError``;
-            it has left ``services`` by then.
-        TimeoutError: It did not run within ``READY_TIMEOUT``; it has left too.
+        NotReadyError: The agent did not run, e.g. caused by a ``SetupError``,
+            or ``StartTimeoutError`` past the Services' ``start_timeout``; it
+            has left ``services`` by then.
     """
     task = services.spawn(service, target=target, restart=restart)
     assert task.name is not None, "a service's task is named after it"
     try:
-        task.wait_ready(READY_TIMEOUT)
+        task.wait_ready()  # bounded by the Services' start_timeout
     except Exception:
-        stop_agent(lg, services, task.name)  # drops a restart due, too
+        stop_agent(services, task.name)  # drops a restart due, too
         raise
     return task
 
 
-def stop_agent(lg: Logger, services: Services, name: str) -> None:
-    """End agent service ``name`` for good, killing it if it has not ended within ``STOP_TIMEOUT``."""
+def stop_agent(services: Services, name: str) -> None:
+    """End agent service ``name`` for good and wait until its run has ended."""
     task = services.remove(name)
-    if task is None or task.join(STOP_TIMEOUT):
-        return
-    lg.warning("agent service did not stop, killing it", extra={"agent": name})
-    task.kill().join(KILL_TIMEOUT)
+    if task is not None:
+        # Unbounded: Services.remove() bounds no stop, and a run that ignores
+        # its stop signal holds this until it returns.
+        task.join()
 
 
 class AgentService(Service):
@@ -84,7 +73,7 @@ class AgentService(Service):
     Lifecycle:
     - setup(): Create platform, factory, agent, start agent
     - run(): Run the agent's runner until the service's ``stopping`` signal is set
-    - finalize(): Close the platform
+    - finalize(): Stop the agent if run() did not, close the platform
     """
 
     def __init__(
@@ -106,6 +95,7 @@ class AgentService(Service):
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
+        self._agent: Any = None
         self._runner: ManagedAgentRunner | None = None
         self._platform: Platform | None = None
 
@@ -120,28 +110,27 @@ class AgentService(Service):
         self._platform = PlatformFactory(self._lg).from_config(
             {"llm": self._llm_config or {}, "memory": self._learn_config}
         )
-        agent: Any = None
         try:
             factory = self._load_factory(self._platform)
-            agent = factory.create(self._config, variables=self._variables)
-            agent.start()
+            self._agent = factory.create(self._config, variables=self._variables)
+            self._agent.start()
             self._runner = ManagedAgentRunner(
                 lg=self._lg,
-                agent=agent,
+                agent=self._agent,
                 bus_config=self._bus_config,
                 stopping=self.stopping,
                 schedule_interval=self._extract_schedule(),
             )
         except Exception:
-            self._abort_setup(agent)
+            self._release()
             raise
         self._lg.info("agent service setup complete", extra={"agent": self._agent_name})
 
-    def _abort_setup(self, agent: Any) -> None:
-        """Undo a failed setup: stop the agent (a no-op unless it started), then close the platform."""
-        if agent is not None:
+    def _release(self) -> None:
+        """Stop the agent (a no-op unless it started, or once stopped), then close the platform."""
+        if self._agent is not None:
             try:
-                agent.stop()
+                self._agent.stop()
             except Exception as e:
                 self._lg.warning("agent stop failed", extra={"exception": e})
         self._close_platform()
@@ -153,8 +142,8 @@ class AgentService(Service):
         self._runner.run()
 
     def finalize(self) -> None:
-        """Close the platform once the run has ended; the runner has stopped the agent by now."""
-        self._close_platform()
+        """Stop the agent, if run() did not (stopped during setup), then close the platform."""
+        self._release()
 
     def _close_platform(self) -> None:
         """Close the platform's shared clients."""

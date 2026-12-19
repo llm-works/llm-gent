@@ -226,7 +226,7 @@ class Core:
             variables=self._variables,
             factory_module=config.get("module", self._factory_module),
         )
-        spawn_agent(self._lg, self._services, service, target=target_of(config), restart=None)
+        spawn_agent(self._services, service, target=target_of(config), restart=None)
 
     def _stop_service(self, name: str) -> None:
         """Stop the agent's service and clean up channel/transport.
@@ -236,7 +236,7 @@ class Core:
         """
         runner_error: Exception | None = None
         try:
-            stop_agent(self._lg, self._services, name)
+            stop_agent(self._services, name)
         except Exception as e:
             runner_error = e
         finally:

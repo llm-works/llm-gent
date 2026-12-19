@@ -389,7 +389,7 @@ class ManagedAgentRunner(BaseAgentRunner):
 
     Wraps an Agent instance, adapting it to the Handler protocol.
     Adds scheduled execution via appinfra's Ticker and supports
-    agent-controlled loops via agent.run(). ``stopping`` is the token of the
+    agent-controlled loops via agent.run(). ``stopping`` is the signal of the
     service the runner runs in: once it is set the runner's loops end, as
     on :meth:`request_shutdown`.
     """
@@ -424,12 +424,12 @@ class ManagedAgentRunner(BaseAgentRunner):
 
     @property
     def _running(self) -> bool:
-        """False once shutdown is requested or the service's token is set."""
+        """False once shutdown is requested or the service's signal is set."""
         return not (self._stop_event.is_set() or self._stopping.is_set())
 
     @_running.setter
     def _running(self, value: bool) -> None:
-        """Set or clear the shutdown request; the service's token stays as it is."""
+        """Set or clear the shutdown request; the service's signal stays as it is."""
         if value:
             self._stop_event.clear()
         else:
@@ -478,7 +478,7 @@ class ManagedAgentRunner(BaseAgentRunner):
     def _run_agent_loop(self) -> None:
         """Delegate to agent's run() method, poll requests in background.
 
-        Note: a ShutdownNotice or the service's ``stopping`` token cannot
+        Note: a ShutdownNotice or the service's ``stopping`` signal cannot
         interrupt a blocking agent.run() call.  Agents using run() should check
         runner._running periodically for cooperative cancellation; it turns
         False on either.

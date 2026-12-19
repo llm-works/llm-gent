@@ -13,7 +13,6 @@ from llm_gent.bus.protocol import AskResponse, FeedbackResponse, Response
 from llm_gent.runtime.core import Core
 from llm_gent.runtime.handle import AgentHandle, State
 from llm_gent.runtime.handler import Answer
-from llm_gent.runtime.service import STOP_TIMEOUT
 
 
 pytestmark = pytest.mark.unit
@@ -43,10 +42,8 @@ def bus():
 
 @pytest.fixture
 def services():
-    """Mock Services: spawn() gives a task that is ready, remove() one that ends in time."""
-    mock_services = MagicMock()
-    mock_services.remove.return_value.join.return_value = True
-    return mock_services
+    """Mock Services: spawn() gives a task that is ready, remove() one to join."""
+    return MagicMock()
 
 
 @pytest.fixture
@@ -169,21 +166,9 @@ class TestCoreStop:
 
         assert info.status == State.STOPPED.value
         services.remove.assert_called_once_with("test-agent")
-        services.remove.return_value.join.assert_called_once_with(STOP_TIMEOUT)
+        services.remove.return_value.join.assert_called_once_with()
         services.remove.return_value.kill.assert_not_called()
         bus.remove_agent_transport.assert_called_with("test-agent")
-
-    @patch("llm_gent.runtime.core.AgentService")
-    def test_stop_kills_a_service_that_does_not_end(self, mock_svc_cls, core, registry, services):
-        """A service still running STOP_TIMEOUT after its stop is killed; the agent is STOPPED."""
-        _register_agent(registry)
-        core.start("test-agent")
-        services.remove.return_value.join.return_value = False
-
-        info = core.stop("test-agent")
-
-        assert info.status == State.STOPPED.value
-        services.remove.return_value.kill.assert_called_once_with()
 
     @patch("llm_gent.runtime.core.AgentService")
     def test_stop_failure_sets_failed(self, mock_svc_cls, core, registry, bus, services):

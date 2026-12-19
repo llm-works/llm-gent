@@ -12,15 +12,7 @@ import pytest
 from appinfra import DotDict
 from appinfra.runtime import StopSignal, Target
 
-from llm_gent.runtime.service import (
-    KILL_TIMEOUT,
-    READY_TIMEOUT,
-    STOP_TIMEOUT,
-    AgentService,
-    spawn_agent,
-    stop_agent,
-    target_of,
-)
+from llm_gent.runtime.service import AgentService, spawn_agent, stop_agent, target_of
 
 
 pytestmark = pytest.mark.unit
@@ -264,6 +256,28 @@ class TestFinalize:
 
         assert service._platform is None
 
+    def test_stops_an_agent_that_never_ran_before_closing_its_platform(self, service):
+        """Stopped during setup(), run() is never called: finalize() stops the agent itself."""
+        order = MagicMock()
+        service._agent = order.agent
+        service._platform = order.platform
+
+        service.finalize()
+
+        assert [c[0] for c in order.mock_calls] == ["agent.stop", "platform.close"]
+
+    @patch("llm_gent.runtime.service.ManagedAgentRunner")
+    @patch("llm_gent.runtime.service.AgentService._load_factory")
+    @patch("llm_gent.runtime.service.PlatformFactory")
+    def test_setup_keeps_the_agent_it_started(
+        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+    ):
+        service.setup()
+
+        agent = mock_load_factory.return_value.create.return_value
+        agent.start.assert_called_once_with()
+        assert service._agent is agent
+
 
 # =============================================================================
 # target_of()
@@ -287,55 +301,46 @@ class TestTargetOf:
 
 
 class TestSpawnAgent:
-    def test_spawns_and_waits_until_it_runs(self, lg, service):
+    def test_spawns_and_waits_until_it_runs(self, service):
+        """The wait is bounded by the Services' start_timeout, not by one of its own."""
         services = MagicMock()
         policy = MagicMock()
 
-        task = spawn_agent(lg, services, service, target=Target.ISOLATED, restart=policy)
+        task = spawn_agent(services, service, target=Target.ISOLATED, restart=policy)
 
         services.spawn.assert_called_once_with(service, target=Target.ISOLATED, restart=policy)
-        task.wait_ready.assert_called_once_with(READY_TIMEOUT)
+        task.wait_ready.assert_called_once_with()
         assert task is services.spawn.return_value
 
-    def test_a_service_that_does_not_start_leaves_the_services(self, lg, service):
+    def test_a_service_that_does_not_start_leaves_the_services(self, service):
         services = MagicMock()
         task = services.spawn.return_value
         task.wait_ready.side_effect = RuntimeError("setup failed")
 
         with pytest.raises(RuntimeError, match="setup failed"):
-            spawn_agent(lg, services, service, target=Target.LOCAL, restart=None)
+            spawn_agent(services, service, target=Target.LOCAL, restart=None)
 
         services.remove.assert_called_once_with(task.name)
 
 
 class TestStopAgent:
-    def test_waits_for_the_service_to_end(self, lg):
-        services = MagicMock()
-        task = services.remove.return_value
-        task.join.return_value = True
-
-        stop_agent(lg, services, "a")
-
-        services.remove.assert_called_once_with("a")
-        task.join.assert_called_once_with(STOP_TIMEOUT)
-        task.kill.assert_not_called()
-
-    def test_kills_a_service_that_does_not_end_in_time(self, lg):
+    def test_waits_for_the_service_to_end(self):
+        """The stop is bounded by the service, not here: no join timeout, no kill."""
         services = MagicMock()
         task = services.remove.return_value
         task.join.return_value = False
 
-        stop_agent(lg, services, "a")
+        stop_agent(services, "a")
 
-        task.kill.assert_called_once_with()
-        task.kill.return_value.join.assert_called_once_with(KILL_TIMEOUT)
-        lg.warning.assert_called_once()
+        services.remove.assert_called_once_with("a")
+        task.join.assert_called_once_with()
+        task.kill.assert_not_called()
 
-    def test_a_service_not_there_is_done(self, lg):
+    def test_a_service_not_there_is_done(self):
         services = MagicMock()
         services.remove.return_value = None
 
-        stop_agent(lg, services, "a")
+        stop_agent(services, "a")
 
         services.remove.assert_called_once_with("a")
 

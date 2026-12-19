@@ -151,7 +151,8 @@ class TestInjectedAgentService:
 
     def test_thread_agent_runs_until_stopped(self, hub):
         hub.start_agent("svc-agent", _agent_config("thread"))
-        task = hub._tasks["svc-agent"]
+        task = hub._services.current("svc-agent", timeout=1.0)
+        assert task is not None
         assert task.state is TaskState.RUNNING
 
         hub.stop_agent("svc-agent")
@@ -162,7 +163,8 @@ class TestInjectedAgentService:
     def test_process_agent_ends_on_its_signal(self, hub):
         """The isolated agent's run returns once stopped: its process exits 0, not by a signal."""
         hub.start_agent("svc-agent", _agent_config("process"))
-        task = hub._tasks["svc-agent"]
+        task = hub._services.current("svc-agent", timeout=1.0)
+        assert task is not None
         assert task.state is TaskState.RUNNING
 
         hub.stop_agent("svc-agent")
@@ -170,3 +172,15 @@ class TestInjectedAgentService:
         assert task.state is TaskState.STOPPED
         assert task.process.detail().exitcode == 0
         assert hub._services.current("svc-agent", timeout=1.0) is None
+
+    def test_hub_stop_ends_a_running_agent_and_cleans_it_up(self, hub):
+        """stop() ends the agent through the Services, then unregisters it."""
+        hub.start_agent("svc-agent", _agent_config("thread"))
+        task = hub._services.current("svc-agent", timeout=1.0)
+        assert task is not None
+
+        hub.stop()
+
+        assert task.state is TaskState.STOPPED
+        assert hub.registry.get("svc-agent") is None
+        assert hub._injected == set()

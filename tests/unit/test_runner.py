@@ -636,14 +636,14 @@ class TestManagedAgentRunner:
 
 
 class TestManagedAgentRunnerStopping:
-    """The service's token stops the runner's loops."""
+    """The service's signal stops the runner's loops."""
 
     def _runner(self, mock_agent, bus_config, stopping):
         return ManagedAgentRunner(
             lg=MagicMock(), agent=mock_agent, bus_config=bus_config, stopping=stopping
         )
 
-    def test_stops_running_once_the_token_is_set(self, mock_agent, bus_config):
+    def test_stops_running_once_the_signal_is_set(self, mock_agent, bus_config):
         stopping = StopSignal()
         runner = self._runner(mock_agent, bus_config, stopping)
         assert runner._running is True
@@ -652,7 +652,7 @@ class TestManagedAgentRunnerStopping:
 
         assert runner._running is False
 
-    def test_clearing_a_shutdown_request_leaves_the_token_set(self, mock_agent, bus_config):
+    def test_clearing_a_shutdown_request_leaves_the_signal_set(self, mock_agent, bus_config):
         stopping = StopSignal()
         runner = self._runner(mock_agent, bus_config, stopping)
         stopping.set()
@@ -668,8 +668,8 @@ class TestManagedAgentRunnerStopping:
 
         assert runner._running is False
 
-    def test_framework_loop_ends_on_the_token(self, mock_agent, bus_config):
-        """A token set during a poll ends the loop before it polls again."""
+    def test_framework_loop_ends_on_the_signal(self, mock_agent, bus_config):
+        """A signal set during a poll ends the loop before it polls again."""
         stopping = StopSignal()
         runner = self._runner(mock_agent, bus_config, stopping)
 

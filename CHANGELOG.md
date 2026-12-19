@@ -81,6 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   process of their own (`Target.ISOLATED`). `Core` takes the `Services` it spawns them on, and
   `ManagedAgentRunner` the service's `stopping` signal (`StopSignal`). `llm_gent.runtime.State`
   is llm-gent's own enum, with the same status strings; the `AgentState` alias is removed.
+- A failed injected agent is restarted at most `max_restarts` times within the new hub setting
+  `restart_window` (default 300 s), each run on a fresh service.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;
