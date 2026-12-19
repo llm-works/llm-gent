@@ -3,7 +3,7 @@
 
 """Runtime core - orchestrates agent lifecycle via appinfra.service.
 
-Core runs agents as services on an appinfra service Runtime.
+Core runs agents as services of an appinfra ``Services``.
 Controller-to-agent request and reply go through each agent's ZMQ
 transport and its appinfra Correlator. Pub/sub (heartbeats, broadcasts)
 goes through the bus.
@@ -14,11 +14,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 from appinfra.runtime import Correlator
-from appinfra.service import Runner, Runtime, State
+from appinfra.service import Services
 
-from .handle import AgentHandle, AgentInfo
+from .handle import AgentHandle, AgentInfo, State
 from .handler import Answer, answer
-from .service import AgentService, spawn_agent
+from .service import AgentService, spawn_agent, stop_agent, target_of
 
 
 if TYPE_CHECKING:
@@ -31,15 +31,15 @@ if TYPE_CHECKING:
 class Core:
     """Runtime core - orchestrates agent lifecycle.
 
-    Spawns each agent as a service on ``runtime``, a started appinfra service
-    Runtime the caller owns and stops, and sends each agent requests through
-    the correlator of the agent's ZMQ transport.
+    Spawns each agent as a service of ``services``, an appinfra ``Services``
+    the caller owns and stops, and sends each agent requests through the
+    correlator of the agent's ZMQ transport.
     """
 
     def __init__(
         self,
         lg: Logger,
-        runtime: Runtime,
+        services: Services,
         registry: AgentRegistry,
         llm_config: Any,
         bus: ZMQCoordinatorBus,
@@ -49,7 +49,7 @@ class Core:
         factory_module: str = "llm_gent.agents.default",
     ) -> None:
         self._lg = lg
-        self._runtime = runtime
+        self._services = services
         self._registry = registry
         self._llm_config = llm_config
         self._bus = bus
@@ -57,7 +57,6 @@ class Core:
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
-        self._runners: dict[str, Runner] = {}
         self._channels: dict[str, Correlator[Any]] = {}
 
     @property
@@ -203,17 +202,16 @@ class Core:
         self._channels[handle.name] = channel
 
         try:
-            runner = self._spawn_service(handle)
+            self._spawn_service(handle)
         except Exception:
             self._channels.pop(handle.name, None)
             channel.close()
             self._bus.remove_agent_transport(handle.name)
             raise
 
-        self._runners[handle.name] = runner
         self._lg.debug("agent service started", extra={"agent": handle.name})
 
-    def _spawn_service(self, handle: AgentHandle) -> Runner:
+    def _spawn_service(self, handle: AgentHandle) -> None:
         """Spawn the agent's AgentService: on a thread for ``execution: thread``,
         else in a process of its own."""
         config = handle.config
@@ -228,8 +226,7 @@ class Core:
             variables=self._variables,
             factory_module=config.get("module", self._factory_module),
         )
-        isolate = config.get("execution", "process") != "thread"
-        return spawn_agent(self._runtime, service, None, isolate=isolate)
+        spawn_agent(self._lg, self._services, service, target=target_of(config), restart=None)
 
     def _stop_service(self, name: str) -> None:
         """Stop the agent's service and clean up channel/transport.
@@ -237,11 +234,9 @@ class Core:
         Always cleans up channel and transport even if the stop fails.
         Re-raises the stop's error after cleanup.
         """
-        runner = self._runners.pop(name, None)
         runner_error: Exception | None = None
         try:
-            if runner is not None:
-                self._runtime.stop_service(runner)
+            stop_agent(self._lg, self._services, name)
         except Exception as e:
             runner_error = e
         finally:

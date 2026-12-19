@@ -4,8 +4,7 @@
 """Agent-specific message types for runtime communication.
 
 Defines the message protocol between Core (main process) and AgentService
-(subprocess/thread). Uses appinfra.service.Message as the base but adds
-agent-specific semantics.
+(subprocess/thread).
 """
 
 from __future__ import annotations
@@ -48,8 +47,7 @@ class MessageType(StrEnum):
 class AgentMessage:
     """Message for agent communication.
 
-    Compatible with appinfra.service.Channel which expects messages
-    with an `id` attribute for request/response correlation.
+    Its ``id`` correlates a request with its response.
 
     Attributes:
         id: Unique message identifier.

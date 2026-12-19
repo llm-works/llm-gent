@@ -7,10 +7,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from enum import Enum
 from typing import Any
 
 from appinfra import DotDict
-from appinfra.service import State
+
+
+class State(Enum):
+    """A managed agent's lifecycle state; its value is the status reported over HTTP."""
+
+    CREATED = "created"
+    STARTING = "starting"
+    RUNNING = "running"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+    FAILED = "failed"
 
 
 @dataclass
@@ -23,7 +34,7 @@ class AgentHandle:
     - Metrics (cycle_count, last_run)
 
     The handle is owned by the AgentRegistry. Lifecycle management
-    (start, stop) is handled by Core, on appinfra's service Runtime.
+    (start, stop) is handled by Core, as appinfra services.
     """
 
     name: str

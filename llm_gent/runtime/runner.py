@@ -20,7 +20,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-from appinfra.runtime import Correlator, StopToken
+from appinfra.runtime import Correlator, StopSignal
 from appinfra.time import Ticker, TickerMode
 
 from ..bus.protocol import (
@@ -399,7 +399,7 @@ class ManagedAgentRunner(BaseAgentRunner):
         lg: Logger,
         agent: RunnableAgent,
         bus_config: WorkerBusConfig,
-        stopping: StopToken,
+        stopping: StopSignal,
         schedule_interval: float | None = None,
     ) -> None:
         super().__init__(

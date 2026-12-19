@@ -7,7 +7,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
-from appinfra.runtime import StopToken
+from appinfra.runtime import StopSignal
 
 from llm_gent.agents.default import ChatAgent
 from llm_gent.bus.protocol import (
@@ -64,7 +64,7 @@ def bus_config():
 def managed_runner(mock_agent, bus_config):
     """Create ManagedAgentRunner (not connected to bus)."""
     lg = MagicMock()
-    return ManagedAgentRunner(lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopToken())
+    return ManagedAgentRunner(lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal())
 
 
 class MockHandler:
@@ -601,7 +601,7 @@ class TestManagedAgentRunner:
         """Runner initializes with bus config."""
         lg = MagicMock()
         runner = ManagedAgentRunner(
-            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopToken()
+            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal()
         )
 
         assert runner._agent is mock_agent
@@ -615,7 +615,7 @@ class TestManagedAgentRunner:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=60.0,
         )
 
@@ -628,7 +628,7 @@ class TestManagedAgentRunner:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=0,
         )
 
@@ -644,25 +644,25 @@ class TestManagedAgentRunnerStopping:
         )
 
     def test_stops_running_once_the_token_is_set(self, mock_agent, bus_config):
-        stopping = StopToken()
+        stopping = StopSignal()
         runner = self._runner(mock_agent, bus_config, stopping)
         assert runner._running is True
 
-        stopping.stop()
+        stopping.set()
 
         assert runner._running is False
 
     def test_clearing_a_shutdown_request_leaves_the_token_set(self, mock_agent, bus_config):
-        stopping = StopToken()
+        stopping = StopSignal()
         runner = self._runner(mock_agent, bus_config, stopping)
-        stopping.stop()
+        stopping.set()
 
         runner._running = True
 
         assert runner._running is False
 
     def test_a_shutdown_request_still_stops_it(self, mock_agent, bus_config):
-        runner = self._runner(mock_agent, bus_config, StopToken())
+        runner = self._runner(mock_agent, bus_config, StopSignal())
 
         runner.request_shutdown()
 
@@ -670,11 +670,11 @@ class TestManagedAgentRunnerStopping:
 
     def test_framework_loop_ends_on_the_token(self, mock_agent, bus_config):
         """A token set during a poll ends the loop before it polls again."""
-        stopping = StopToken()
+        stopping = StopSignal()
         runner = self._runner(mock_agent, bus_config, stopping)
 
         with (
-            patch.object(runner, "_poll_requests", side_effect=stopping.stop) as poll,
+            patch.object(runner, "_poll_requests", side_effect=stopping.set) as poll,
             patch("llm_gent.runtime.runner.time.sleep"),
         ):
             runner._run_framework_loop()
@@ -690,7 +690,7 @@ class TestManagedGetStats:
         mock_agent.cycle_count = 42
         lg = MagicMock()
         runner = ManagedAgentRunner(
-            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopToken()
+            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal()
         )
 
         stats = runner._get_stats()
@@ -725,7 +725,7 @@ class TestManagedRunLoop:
         mock_agent.run = MagicMock()  # Agent has a run() method
         lg = MagicMock()
         runner = ManagedAgentRunner(
-            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopToken()
+            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal()
         )
 
         with patch.object(runner, "_run_agent_loop") as mock_agent_loop:
@@ -737,7 +737,7 @@ class TestManagedRunLoop:
         del mock_agent.run  # Remove run attribute
         lg = MagicMock()
         runner = ManagedAgentRunner(
-            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopToken()
+            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal()
         )
 
         with patch.object(runner, "_run_framework_loop") as mock_fw_loop:
@@ -754,7 +754,7 @@ class TestManagedRequestHandling:
             success=True, content="Test answer", session="s-new"
         )
         runner = ManagedAgentRunner(
-            lg=MagicMock(), agent=chat_agent, bus_config=bus_config, stopping=StopToken()
+            lg=MagicMock(), agent=chat_agent, bus_config=bus_config, stopping=StopSignal()
         )
         req = AskRequest(question="What?")
 
@@ -776,7 +776,7 @@ class TestManagedRequestHandling:
         """Ask request returns error response on exception."""
         chat_agent.ask.side_effect = RuntimeError("LLM failed")
         runner = ManagedAgentRunner(
-            lg=MagicMock(), agent=chat_agent, bus_config=bus_config, stopping=StopToken()
+            lg=MagicMock(), agent=chat_agent, bus_config=bus_config, stopping=StopSignal()
         )
         req = AskRequest(question="What?")
 
@@ -875,7 +875,7 @@ class TestManagedScheduling:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=0,
         )
 
@@ -892,7 +892,7 @@ class TestManagedScheduling:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=60.0,
         )
         runner._ticker.try_tick = MagicMock(return_value=True)
@@ -907,7 +907,7 @@ class TestManagedScheduling:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=60.0,
         )
         runner._ticker.try_tick = MagicMock(return_value=False)
@@ -936,7 +936,7 @@ class TestManagedExecutionMode:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=0,
         )
         assert runner._get_execution_mode() == "continuous"
@@ -948,7 +948,7 @@ class TestManagedExecutionMode:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=30.0,
         )
         assert runner._get_execution_mode() == "scheduled"
@@ -968,7 +968,7 @@ class TestManagedCalculateSleep:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=60.0,
         )
         runner._ticker.time_until_next_tick = MagicMock(return_value=5.0)
@@ -982,7 +982,7 @@ class TestManagedCalculateSleep:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=60.0,
         )
         runner._ticker.time_until_next_tick = MagicMock(return_value=-1.0)
@@ -996,7 +996,7 @@ class TestManagedCalculateSleep:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopToken(),
+            stopping=StopSignal(),
             schedule_interval=0,
         )
         assert runner._calculate_sleep() == 0.0

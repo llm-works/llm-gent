@@ -1,19 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Agent service: an agent as a permanent service on appinfra's service Runtime.
+"""Agent service: an agent as a service of an appinfra ``Services``.
 
-The Runtime runs it on a thread, or with ``isolate=True`` in a process of its
-own, where setup() builds the agent and the Runtime gives the service a logger
-that forwards to the parent's.
+It runs on a thread (``Target.LOCAL``) or in a process of its own
+(``Target.ISOLATED``), where setup() builds the agent.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.service import RestartPolicy, Runner, Runtime, Service
+from appinfra.runtime import Target, this_task
+from appinfra.service import RestartPolicy, Service, Services, ServiceTask
 
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
@@ -29,23 +30,52 @@ if TYPE_CHECKING:
 READY_TIMEOUT = 30.0
 """Seconds an agent service has to set up and run before its start fails."""
 
+STOP_TIMEOUT = 30.0
+"""Seconds a stopped agent service has to end before it is killed."""
+
+KILL_TIMEOUT = 1.0
+"""Seconds waited for a killed agent service to end."""
+
+
+def target_of(config: DotDict) -> Target:
+    """Where an agent's ``execution`` setting runs it: ``thread`` here, else its own process."""
+    return Target.LOCAL if config.get("execution", "process") == "thread" else Target.ISOLATED
+
 
 def spawn_agent(
-    runtime: Runtime, service: AgentService, policy: RestartPolicy | None, *, isolate: bool
-) -> Runner:
-    """Spawn ``service`` on ``runtime`` and wait until it runs.
+    lg: Logger,
+    services: Services,
+    service: AgentService | Callable[[], AgentService],
+    *,
+    target: Target,
+    restart: RestartPolicy | None,
+) -> ServiceTask:
+    """Spawn an agent service on ``services`` and wait until it runs.
+
+    ``service`` is the service, or a factory that makes one for each run.
 
     Raises:
-        Whatever :meth:`Runtime.ready` raises, e.g. ``SetupError`` when the
-        agent could not be built; the service has left the runtime by then.
+        NotReadyError: The agent did not run, e.g. caused by a ``SetupError``;
+            it has left ``services`` by then.
+        TimeoutError: It did not run within ``READY_TIMEOUT``; it has left too.
     """
-    runner = runtime.spawn(service, policy, isolate=isolate)
+    task = services.spawn(service, target=target, restart=restart)
+    assert task.name is not None, "a service's task is named after it"
     try:
-        runtime.ready(runner, timeout=READY_TIMEOUT)
+        task.wait_ready(READY_TIMEOUT)
     except Exception:
-        runtime.stop_service(runner)
+        stop_agent(lg, services, task.name)  # drops a restart due, too
         raise
-    return runner
+    return task
+
+
+def stop_agent(lg: Logger, services: Services, name: str) -> None:
+    """End agent service ``name`` for good, killing it if it has not ended within ``STOP_TIMEOUT``."""
+    task = services.remove(name)
+    if task is None or task.join(STOP_TIMEOUT):
+        return
+    lg.warning("agent service did not stop, killing it", extra={"agent": name})
+    task.kill().join(KILL_TIMEOUT)
 
 
 class AgentService(Service):
@@ -53,8 +83,8 @@ class AgentService(Service):
 
     Lifecycle:
     - setup(): Create platform, factory, agent, start agent
-    - run(): Run the agent's runner until the service's ``stopping`` token is set
-    - is_healthy(): True once the runner runs
+    - run(): Run the agent's runner until the service's ``stopping`` signal is set
+    - finalize(): Close the platform
     """
 
     def __init__(
@@ -78,7 +108,6 @@ class AgentService(Service):
         self._factory_module = factory_module
         self._runner: ManagedAgentRunner | None = None
         self._platform: Platform | None = None
-        self._healthy = False
 
     @property
     def name(self) -> str:
@@ -86,6 +115,8 @@ class AgentService(Service):
 
     def setup(self) -> None:
         """Create platform, load factory, create and start agent."""
+        # The run's logger: in a process of its own, the one whose records reach the parent
+        self._lg = this_task().lg
         self._platform = PlatformFactory(self._lg).from_config(
             {"llm": self._llm_config or {}, "memory": self._learn_config}
         )
@@ -116,24 +147,20 @@ class AgentService(Service):
         self._close_platform()
 
     def run(self) -> None:
-        """Run the agent runner until ``stopping`` is set; close the platform once it stops."""
+        """Run the agent runner until ``stopping`` is set."""
         if self._runner is None:
             raise RuntimeError("setup() must be called before run()")
-        self._healthy = True
-        try:
-            self._runner.run()
-        finally:
-            self._healthy = False
-            self._close_platform()
+        self._runner.run()
+
+    def finalize(self) -> None:
+        """Close the platform once the run has ended; the runner has stopped the agent by now."""
+        self._close_platform()
 
     def _close_platform(self) -> None:
-        """Close the platform's shared clients; the runner has stopped the agent by now."""
+        """Close the platform's shared clients."""
         if self._platform is not None:
             self._platform.close()
             self._platform = None
-
-    def is_healthy(self) -> bool:
-        return self._healthy
 
     def _load_factory(self, platform: Any) -> Any:
         """Load agent factory from module."""

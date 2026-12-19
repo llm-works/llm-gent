@@ -6,9 +6,9 @@
 from unittest.mock import MagicMock
 
 import pytest
-from appinfra.service import State
 
 from llm_gent.runtime import AgentHandle, AgentInfo, AgentRegistry
+from llm_gent.runtime.handle import State
 
 
 pytestmark = pytest.mark.unit

@@ -7,8 +7,7 @@ from typing import Any
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import Correlator
-from appinfra.service import State
+from appinfra.runtime import Correlator, TaskState
 
 from llm_gent.bus.protocol import RegisterRequest, UnregisterRequest
 from llm_gent.bus.transport import ZMQWorkerBus
@@ -152,22 +151,22 @@ class TestInjectedAgentService:
 
     def test_thread_agent_runs_until_stopped(self, hub):
         hub.start_agent("svc-agent", _agent_config("thread"))
-        runner = hub._runners["svc-agent"]
-        assert runner.state is State.RUNNING
+        task = hub._tasks["svc-agent"]
+        assert task.state is TaskState.RUNNING
 
         hub.stop_agent("svc-agent")
 
-        assert runner.state is State.STOPPED
-        assert "svc-agent" not in hub._runtime.services
+        assert task.state is TaskState.STOPPED
+        assert hub._services.current("svc-agent", timeout=1.0) is None
 
-    def test_process_agent_ends_on_its_token(self, hub):
+    def test_process_agent_ends_on_its_signal(self, hub):
         """The isolated agent's run returns once stopped: its process exits 0, not by a signal."""
         hub.start_agent("svc-agent", _agent_config("process"))
-        runner = hub._runners["svc-agent"]
-        assert runner.state is State.RUNNING
-        task = runner.task  # the runner lets go of it once the service has left
+        task = hub._tasks["svc-agent"]
+        assert task.state is TaskState.RUNNING
 
         hub.stop_agent("svc-agent")
 
+        assert task.state is TaskState.STOPPED
         assert task.process.detail().exitcode == 0
-        assert "svc-agent" not in hub._runtime.services
+        assert hub._services.current("svc-agent", timeout=1.0) is None

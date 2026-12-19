@@ -77,9 +77,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `chat` section (the sessions' settings, replacing `conversation`) is a `ChatAgent`, and the
   runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub`/`Core` ask
   pass the agent's own `ask` keywords; `Handler.on_ask` takes them and `on_step`.
-- Breaking: injected agents run as services on appinfra's service `Runtime`; `execution: process`
-  spawns them with `isolate=True`. `Core` takes the started `runtime` it spawns them on, and
-  `ManagedAgentRunner` takes the service's `stopping` token.
+- Breaking: injected agents run as services of an appinfra `Services`, `execution: process` in a
+  process of their own (`Target.ISOLATED`). `Core` takes the `Services` it spawns them on, and
+  `ManagedAgentRunner` the service's `stopping` signal (`StopSignal`). `llm_gent.runtime.State`
+  is llm-gent's own enum, with the same status strings; the `AgentState` alias is removed.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;
