@@ -20,7 +20,7 @@ import time
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-from appinfra.runtime import Correlator, StopSignal
+from appinfra.runtime import Correlator, StoppedError, StopSignal, Target, this_task
 from appinfra.time import Ticker, TickerMode
 
 from ..bus.protocol import (
@@ -73,6 +73,7 @@ class BaseAgentRunner(ABC):
         agent_id: str,
         handler: Handler,
         bus_config: WorkerBusConfig,
+        stop: StopSignal,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
@@ -82,7 +83,7 @@ class BaseAgentRunner(ABC):
         self._bus_config = bus_config
         self._capabilities = capabilities or []
         self._metadata = metadata or {}
-        self._stop_event = threading.Event()
+        self._stop = stop  # set to end the run loop
         self._bus: ZMQWorkerBus | None = None
         self._channel: Correlator[Any] | None = None
 
@@ -92,20 +93,12 @@ class BaseAgentRunner(ABC):
 
     @property
     def _running(self) -> bool:
-        """Thread-safe running check."""
-        return not self._stop_event.is_set()
-
-    @_running.setter
-    def _running(self, value: bool) -> None:
-        """Thread-safe running setter."""
-        if value:
-            self._stop_event.clear()
-        else:
-            self._stop_event.set()
+        """False once the runner is to stop."""
+        return not self._stop.is_set()
 
     def request_shutdown(self) -> None:
         """Request the runner to stop (thread-safe)."""
-        self._stop_event.set()
+        self._stop.set()
 
     # -------------------------------------------------------------------------
     # Main entry point
@@ -119,13 +112,11 @@ class BaseAgentRunner(ABC):
         self._lg.debug("starting runner...", extra={"agent": self._agent_id})
 
         try:
-            self._stop_event.clear()
             self._connect_bus()
             self._run_loop()
         except KeyboardInterrupt:
             pass
         finally:
-            self._stop_event.set()
             self._disconnect_bus()
             self._on_stopped()
 
@@ -245,26 +236,31 @@ class BaseAgentRunner(ABC):
                 "grace_secs": notice.grace_period_secs,
             },
         )
-        self._stop_event.set()
+        self._stop.set()
 
     # -------------------------------------------------------------------------
     # Request polling and dispatch
     # -------------------------------------------------------------------------
 
-    def _poll_requests(self) -> None:
-        """Check for and handle one incoming request on the channel."""
-        if self._channel is None:
-            return
+    def _poll_requests(self, timeout: float | None, stop: StopSignal) -> None:
+        """Handle the next request, waiting up to *timeout* seconds (None: no
+        bound) or until *stop* is set.
 
+        Raises:
+            ChanClosedError: The channel is closed: the bus is gone.
+        """
+        if self._channel is None:
+            raise RuntimeError("not connected to bus")
         try:
-            msg = self._channel.recv(timeout=0.05)
-            if isinstance(msg, Request):
-                response = self._handle_request(msg)
-                self._channel.send(response)
-        except TimeoutError:
-            pass  # no message waiting
+            msg = self._channel.recv(timeout, stop=stop)
+        except (TimeoutError, StoppedError):
+            return
+        if not isinstance(msg, Request):
+            return
+        try:
+            self._channel.send(self._handle_request(msg))
         except Exception as e:
-            self._lg.debug("poll error", extra={"exception": e})
+            self._lg.debug("reply failed", extra={"exception": e})
 
     def _handle_request(self, request: Request) -> Response:
         """Dispatch incoming request to handler."""
@@ -313,7 +309,7 @@ class BaseAgentRunner(ABC):
             self._handler.on_shutdown()
         except Exception as e:
             self._lg.warning("handler on_shutdown failed", extra={"exception": e})
-        self._stop_event.set()
+        self._stop.set()
         return ShutdownResponse(id=request.id)
 
     # -------------------------------------------------------------------------
@@ -390,8 +386,9 @@ class ManagedAgentRunner(BaseAgentRunner):
     Wraps an Agent instance, adapting it to the Handler protocol.
     Adds scheduled execution via appinfra's Ticker and supports
     agent-controlled loops via agent.run(). ``stopping`` is the signal of the
-    service the runner runs in: once it is set the runner's loops end, as
-    on :meth:`request_shutdown`.
+    service the runner runs in: its loops end once it is set, and a shutdown
+    notice, a shutdown request or :meth:`request_shutdown` sets it, which
+    ends the service's run as stopped.
     """
 
     def __init__(
@@ -407,9 +404,9 @@ class ManagedAgentRunner(BaseAgentRunner):
             agent_id=agent.name,
             handler=_AgentHandler(agent),
             bus_config=bus_config,
+            stop=stopping,
         )
         self._agent = agent
-        self._stopping = stopping
         self._schedule_interval = schedule_interval
 
         if schedule_interval is not None and schedule_interval > 0:
@@ -421,19 +418,6 @@ class ManagedAgentRunner(BaseAgentRunner):
             )
         else:
             self._ticker = None
-
-    @property
-    def _running(self) -> bool:
-        """False once shutdown is requested or the service's signal is set."""
-        return not (self._stop_event.is_set() or self._stopping.is_set())
-
-    @_running.setter
-    def _running(self, value: bool) -> None:
-        """Set or clear the shutdown request; the service's signal stays as it is."""
-        if value:
-            self._stop_event.clear()
-        else:
-            self._stop_event.set()
 
     def _get_stats(self) -> dict[str, Any]:
         """Report agent's cycle count in heartbeat stats."""
@@ -461,44 +445,40 @@ class ManagedAgentRunner(BaseAgentRunner):
         self._run_framework_loop()
 
     def _run_framework_loop(self) -> None:
-        """Framework-controlled loop with request polling + scheduling."""
+        """Framework-controlled loop: serve requests while waiting for the next cycle."""
         self._lg.trace(
             "entering framework run loop",
             extra={"agent": self._agent_id, "mode": self._get_execution_mode()},
         )
         while self._running:
-            # Poll for incoming requests (non-blocking)
-            self._poll_requests()
-
-            if self._should_run_cycle():
+            self._poll_requests(self._next_cycle_in(), self._stop)
+            if self._running and self._should_run_cycle():
                 self._run_cycle()
-            else:
-                time.sleep(min(self._calculate_sleep(), 0.5))
 
     def _run_agent_loop(self) -> None:
-        """Delegate to agent's run() method, poll requests in background.
+        """Run the agent's own run(), serving requests in a task of its own meanwhile.
 
-        Note: a ShutdownNotice or the service's ``stopping`` signal cannot
-        interrupt a blocking agent.run() call.  Agents using run() should check
-        runner._running periodically for cooperative cancellation; it turns
-        False on either.
+        Nothing interrupts agent.run(): it should return once runner._running
+        turns False, on the service's ``stopping`` signal or a shutdown notice.
         """
-        # Start request poller in background thread
-        poller = threading.Thread(
-            target=self._request_poll_loop, daemon=True, name=f"req-{self._agent_id}"
+        poller = this_task().spawn(
+            self._serve_requests, name=f"req-{self._agent_id}", target=Target.LOCAL
         )
-        poller.start()
-
         try:
             self._agent.run()  # type: ignore[attr-defined]
         finally:
-            self._stop_event.set()
+            poller.cancel().join()
 
-    def _request_poll_loop(self) -> None:
-        """Background thread polling for requests (for agent-controlled loops)."""
-        while self._running:
-            self._poll_requests()
-            time.sleep(0.1)
+    def _serve_requests(self) -> None:
+        """Handle requests until this task is cancelled."""
+        stop = this_task().stop
+        try:
+            while not stop.is_set():
+                self._poll_requests(None, stop)
+        except Exception as e:
+            self._lg.warning(
+                "request serving ended", extra={"agent": self._agent_id, "exception": e}
+            )
 
     # -------------------------------------------------------------------------
     # Scheduling
@@ -511,12 +491,13 @@ class ManagedAgentRunner(BaseAgentRunner):
             return "scheduled"
         return "message-only"
 
-    def _calculate_sleep(self) -> float:
+    def _next_cycle_in(self) -> float | None:
+        """Seconds until the next cycle is due: 0 when continuous, None with no schedule."""
         if self._ticker is not None:
             return max(0.0, self._ticker.time_until_next_tick())
         if self._schedule_interval == 0:
             return 0.0
-        return 0.5
+        return None
 
     def _should_run_cycle(self) -> bool:
         if self._ticker is not None:
@@ -573,6 +554,7 @@ class AgentRunner(BaseAgentRunner):
             agent_id=agent_id,
             handler=handler,
             bus_config=bus_config,
+            stop=StopSignal(),
             capabilities=capabilities,
             metadata=metadata,
         )
@@ -674,7 +656,7 @@ class AgentRunner(BaseAgentRunner):
         Args:
             timeout: Seconds to wait for the background thread to finish.
         """
-        self._stop_event.set()
+        self._stop.set()
         if self._bg_thread is not None:
             self._bg_thread.join(timeout=timeout)
             if not self._bg_thread.is_alive():
@@ -684,13 +666,17 @@ class AgentRunner(BaseAgentRunner):
     # Run loop
     # -------------------------------------------------------------------------
 
+    def run(self) -> None:
+        """As BaseAgentRunner.run(); a runner stopped before runs on a fresh signal."""
+        if self._stop.is_set():
+            self._stop = StopSignal()
+        super().run()
+
     def _run_loop(self) -> None:
-        """Simple poll-and-dispatch loop for external agents."""
+        """Serve requests until stopped."""
         self._lg.trace(
             "entering external agent run loop",
             extra={"agent": self._agent_id},
         )
         while self._running:
-            self._poll_requests()
-            if self._running:
-                time.sleep(0.05)
+            self._poll_requests(None, self._stop)

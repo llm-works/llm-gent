@@ -85,6 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `restart_window` (default 300 s), each run on a fresh service.
 - `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
   heartbeat runs as a service on its `Services`.
+- Agent runners wait on their bus channel instead of polling it, so a request is handled as it
+  arrives; a runner whose channel closes ends its run as failed.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;
