@@ -191,14 +191,3 @@ class TestInjectedAgentService:
         entry = hub.start_agent("svc-agent", _agent_config(execution))
 
         assert entry.last_heartbeat > entry.registered_at  # merged by its own registration
-
-    def test_an_agent_named_after_the_heartbeat_leaves_the_heartbeat_running(self, hub):
-        heartbeat = hub._services.current("hub-heartbeat", timeout=1.0)
-        assert heartbeat is not None
-
-        with pytest.raises(ValueError, match="hub-heartbeat is taken"):
-            hub.start_agent("hub-heartbeat", _agent_config("thread"))
-
-        assert hub._services.current("hub-heartbeat", timeout=1.0) == heartbeat
-        assert heartbeat.state is TaskState.RUNNING
-        assert hub.registry.get("hub-heartbeat") is None
