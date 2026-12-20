@@ -119,6 +119,7 @@ class AgentService(Service):
         """Create platform, load factory, create and start agent, join the bus and register."""
         # The run's logger: in a process of its own, the one whose records reach the parent
         self._lg = this_task().lg
+        schedule_interval = self._extract_schedule()  # a bad one fails before anything is built
         self._platform = PlatformFactory(self._lg).from_config(
             {"llm": self._llm_config or {}, "memory": self._learn_config}
         )
@@ -131,7 +132,7 @@ class AgentService(Service):
                 agent=self._agent,
                 bus_config=self._bus_config,
                 stopping=self.stopping,
-                schedule_interval=self._extract_schedule(),
+                schedule_interval=schedule_interval,
             )
             self._runner.connect()  # ready once registered: the hub can route to it
         except Exception:

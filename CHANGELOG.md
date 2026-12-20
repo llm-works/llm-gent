@@ -87,8 +87,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   heartbeat runs as a service on its `Services`.
 - Agent runners wait on their bus channel instead of polling it, so a request is handled as it
   arrives; a runner whose channel closes ends its run as failed (an agent running its own loop,
-  once its `run()` returns). An agent's own `run()` runs on its service's task: it returns once
-  `this_task().stop` is set, which also ends request serving at once.
+  once its `run()` returns). An agent's own `run()` runs on its service's task and must return once
+  `this_task().stop` is set; that stop also ends request serving (a request being handled
+  finishes first).
 - An agent's `schedule.interval` must be between 0 and `threading.TIMEOUT_MAX` seconds: a
   negative, NaN or infinite interval fails the agent's start with `ValueError`.
 - Breaking: `AgentRunner` is an appinfra `Service`: `services.spawn(runner).wait_ready()` returns

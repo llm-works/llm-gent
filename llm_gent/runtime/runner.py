@@ -460,11 +460,12 @@ class ManagedAgentRunner(BaseAgentRunner):
     def _run_agent_loop(self) -> None:
         """Run the agent's own run(), serving requests in a task of its own meanwhile.
 
-        agent.run() runs on the service's task: it should return once
+        agent.run() runs on the service's task: it must return once
         ``this_task().stop``, the service's ``stopping``, is set, and pass that
-        stop to its blocking waits. The stop ends request serving at once. The
-        run ends when agent.run() returns, and fails then if serving requests
-        failed meanwhile.
+        stop to its blocking waits. The stop also ends request serving: the wait
+        for the next request at once, a request being handled once it is done.
+        The run ends when agent.run() returns, and fails then if serving
+        requests failed meanwhile.
         """
         # The scope cancels the request task on this task's stop, and as run() ends
         with Scope(this_task()) as scope:

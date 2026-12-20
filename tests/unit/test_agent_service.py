@@ -279,6 +279,8 @@ class TestSetup:
         with pytest.raises(ValueError, match="schedule interval"):
             svc.setup()
 
+        mock_platform_factory.assert_not_called()  # refused before anything is built
+        mock_load_factory.assert_not_called()
         mock_runner_cls.assert_not_called()
 
 
