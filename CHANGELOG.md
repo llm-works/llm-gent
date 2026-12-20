@@ -121,6 +121,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GROUP BY` error: the count kept the listing's `ORDER BY`.
 - Structured output keeps a reply that already matches the schema; a schema with defaulted fields
   no longer has a valid reply unwrapped into an invalid one.
+- Structured output (`output_schema=`) sends the schema as a `json_schema` response format instead
+  of asking for any JSON object, so it works on Anthropic backends and is enforced where supported.
 - The serve API's routes failed every request with "Request must have an 'id' attribute": they
   passed the IPC channel the request id where it takes the request.
 - `Hub.start_agent()` returns once the agent has registered, so an ask right after it reaches the

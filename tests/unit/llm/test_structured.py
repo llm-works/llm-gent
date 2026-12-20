@@ -4,6 +4,7 @@
 """Tests for structured output on a plain call: ``Caller.chat(output_schema=)``."""
 
 import json
+from typing import Generic, TypeVar
 from unittest.mock import MagicMock
 
 import pytest
@@ -21,6 +22,15 @@ class Answer(BaseModel):
 
     answer: str
     confidence: float
+
+
+T = TypeVar("T")
+
+
+class Box(BaseModel, Generic[T]):
+    """A generic schema: its class name is not a valid response_format name."""
+
+    item: T
 
 
 def _caller(content: str) -> Caller:
@@ -86,7 +96,7 @@ class TestStructuredOutput:
 
         assert messages[0] == {"role": "system", "content": "sys"}
 
-    def test_json_mode_merged_into_extra_body(self):
+    def test_json_schema_merged_into_extra_body(self):
         caller = _caller('{"answer": "a", "confidence": 1.0}')
 
         caller.chat(
@@ -95,8 +105,19 @@ class TestStructuredOutput:
 
         assert _sent(caller)["extra_body"] == {
             "foo": 1,
-            "response_format": {"type": "json_object"},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "Answer", "schema": Answer.model_json_schema()},
+            },
         }
+
+    def test_json_schema_name_sanitized(self):
+        caller = _caller('{"item": "a"}')
+
+        caller.chat([{"role": "user", "content": "Q?"}], output_schema=Box[str])
+
+        json_schema = _sent(caller)["extra_body"]["response_format"]["json_schema"]
+        assert json_schema["name"] == "Box_str_"
 
     def test_no_schema_leaves_parsed_none(self):
         caller = _caller("plain text")

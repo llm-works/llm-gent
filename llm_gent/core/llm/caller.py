@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Any
 from llm_infer.client.types import AdapterInfo
 from pydantic import BaseModel
 
-from .structured import RESPONSE_FORMAT, parse_structured, with_schema_instruction
+from .structured import parse_structured, response_format, with_schema_instruction
 
 
 if TYPE_CHECKING:
@@ -148,7 +148,7 @@ class Caller:
             if tools:
                 raise ValueError("Cannot use both tools and output_schema")
             messages = with_schema_instruction(messages, output_schema)
-            extra_body = {**(extra_body or {}), **RESPONSE_FORMAT}
+            extra_body = {**(extra_body or {}), **response_format(output_schema)}
         result = self._call(
             messages, model, temperature, max_tokens, tools, backend, adapter, extra_body
         )
