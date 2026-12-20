@@ -18,7 +18,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
-from appinfra.runtime import Correlator, StoppedError, StopSignal, Target, this_task
+from appinfra.runtime import Correlator, Scope, StoppedError, StopSignal, Target, this_task
 from appinfra.service import Service
 from appinfra.time import Ticker, TickerMode
 
@@ -95,7 +95,7 @@ class BaseAgentRunner(ABC):
 
     @property
     def _running(self) -> bool:
-        """False once ``_stop`` is set; a subclass may end its run on more than that."""
+        """False once ``_stop`` is set."""
         return not self._stop.is_set()
 
     def request_shutdown(self) -> None:
@@ -386,7 +386,7 @@ class ManagedAgentRunner(BaseAgentRunner):
         )
         self._agent = agent
         self._stopping = stopping
-        self._serve_error: Exception | None = None  # why serving ended, beside agent.run()
+        self._serve_error: Exception | None = None  # why request serving failed, for the run
         self._schedule_interval = schedule_interval
 
         if schedule_interval is not None and schedule_interval > 0:
@@ -460,27 +460,24 @@ class ManagedAgentRunner(BaseAgentRunner):
     def _run_agent_loop(self) -> None:
         """Run the agent's own run(), serving requests in a task of its own meanwhile.
 
-        Nothing hands agent.run() the runner or interrupts it: the run ends when
-        it returns, and fails then if serving requests failed meanwhile.
+        agent.run() runs on the service's task: it should return once
+        ``this_task().stop``, the service's ``stopping``, is set, and pass that
+        stop to its blocking waits. The stop ends request serving at once. The
+        run ends when agent.run() returns, and fails then if serving requests
+        failed meanwhile.
         """
-        poller = this_task().spawn(
-            self._serve_requests, name=f"req-{self._agent_id}", target=Target.LOCAL
-        )
-        try:
+        # The scope cancels the request task on this task's stop, and as run() ends
+        with Scope(this_task()) as scope:
+            scope.spawn(self._serve_requests, name=f"req-{self._agent_id}", target=Target.LOCAL)
             self._agent.run()  # type: ignore[attr-defined]
-        finally:
-            poller.cancel().join()
         if self._serve_error is not None:
             raise self._serve_error
 
     def _serve_requests(self) -> None:
-        """Handle requests until this task is cancelled or the runner is to stop; a failure
-        is kept for the run."""
+        """Handle requests until this task is cancelled; a failure is kept for the run."""
         stop = this_task().stop
         try:
-            # The wait ends on this task's stop only: a request already awaited when the
-            # service's stopping is set is still handled, none after it
-            while not stop.is_set() and self._running:
+            while not stop.is_set():
                 self._serve_next(None, stop)
         except Exception as e:
             # Not the service's stopping: a stopped run is never restarted
@@ -488,11 +485,6 @@ class ManagedAgentRunner(BaseAgentRunner):
             self._lg.warning(
                 "request serving ended", extra={"agent": self._agent_id, "exception": e}
             )
-
-    @property
-    def _running(self) -> bool:
-        """False once the runner is to stop, or once serving requests has failed."""
-        return self._serve_error is None and super()._running
 
     # -------------------------------------------------------------------------
     # Scheduling

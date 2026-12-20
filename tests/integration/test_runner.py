@@ -71,8 +71,61 @@ def _run_own_loop() -> tuple[list[str], list[str]]:
     return agent.feedback, [type(m).__name__ for m in replies.get()]
 
 
+class _StopAwareAgent:
+    """An agent with its own run() that returns on its task's stop, as the contract asks."""
+
+    name = "stop-aware"
+    cycle_count = 0
+
+    def __init__(self, serving_ended: StopSignal) -> None:
+        self.running = StopSignal()
+        self.serving_ended_first: bool | None = None
+        self._serving_ended = serving_ended
+
+    def run(self) -> None:
+        self.running.set()
+        this_task().stop.wait()  # in a service's run, the service's stopping
+        self.serving_ended_first = self._serving_ended.wait(10.0)  # False only if it never ends
+
+    def stop(self) -> None:
+        pass
+
+
+def _run_until_stopped(agent: _StopAwareAgent, serving_ended: StopSignal) -> None:
+    """In a task: an agent's own loop, with the run task's stop as the runner's stopping."""
+    channel: Correlator[Any] = Correlator(
+        lambda _m, _t: None, key=lambda m: m.id, failed=lambda _: False, final=lambda _: True
+    )
+    runner = ManagedAgentRunner(
+        lg=this_task().lg, agent=agent, bus_config=WorkerBusConfig(), stopping=this_task().stop
+    )
+    runner._channel = channel
+    serve = runner._serve_requests
+
+    def serve_then_mark() -> None:
+        try:
+            serve()
+        finally:
+            serving_ended.set()
+
+    runner._serve_requests = serve_then_mark  # type: ignore[method-assign]
+    runner._run_agent_loop()
+
+
 class TestManagedAgentLoop:
     """A task of the service serves requests while the agent's own run() runs."""
+
+    def test_a_stop_ends_request_serving_while_run_still_runs(self, runtime):
+        """The stop reaches the request task's wait at once, not after agent.run() returns."""
+        serving_ended = StopSignal()
+        agent = _StopAwareAgent(serving_ended)
+        task = runtime.spawn(lambda: _run_until_stopped(agent, serving_ended), target=Target.LOCAL)
+        assert agent.running.wait(10.0)
+
+        task.cancel()
+
+        assert task.join(timeout=30.0)
+        assert agent.serving_ended_first is True
 
     @pytest.fixture
     def runtime(self, test_logger):

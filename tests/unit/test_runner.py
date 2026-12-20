@@ -725,31 +725,36 @@ class TestManagedAgentLoop:
         with patch("llm_gent.runtime.runner.this_task") as this_task:
             yield this_task.return_value
 
-    def test_requests_are_served_by_a_local_task_cancelled_after_run(
-        self, managed_runner, mock_agent, task
+    @pytest.fixture
+    def scope_cls(self):
+        """Scope, patched: its instance is what entering it gives."""
+        with patch("llm_gent.runtime.runner.Scope") as scope_cls:
+            scope_cls.return_value.__enter__.return_value = scope_cls.return_value
+            yield scope_cls
+
+    def test_requests_are_served_in_a_scope_of_the_run_task(
+        self, managed_runner, mock_agent, task, scope_cls
     ):
-        order = MagicMock()
-        mock_agent.run = order.run
-        task.spawn.return_value = order.poller
-        order.poller.cancel.return_value = order.poller
+        """The scope cancels the request task on the run's stop, and joins it as run() ends."""
+        scope = scope_cls.return_value
+        mock_agent.run = scope.run
 
         managed_runner._run_agent_loop()
 
-        task.spawn.assert_called_once_with(
+        scope_cls.assert_called_once_with(task)
+        scope.spawn.assert_called_once_with(
             managed_runner._serve_requests, name="req-test-agent", target=Target.LOCAL
         )
-        calls = [c[0] for c in order.mock_calls]
-        assert calls == ["run", "poller.cancel", "poller.join"]
+        calls = [c[0] for c in scope.mock_calls]
+        assert calls == ["__enter__", "spawn", "run", "__exit__"]
 
-    def test_the_poller_is_cancelled_when_run_raises(self, managed_runner, mock_agent, task):
+    def test_the_scope_is_left_when_run_raises(self, managed_runner, mock_agent, task, scope_cls):
         mock_agent.run = MagicMock(side_effect=RuntimeError("agent failed"))
-        poller = task.spawn.return_value
 
         with pytest.raises(RuntimeError, match="agent failed"):
             managed_runner._run_agent_loop()
 
-        poller.cancel.assert_called_once_with()
-        poller.cancel.return_value.join.assert_called_once_with()
+        scope_cls.return_value.__exit__.assert_called_once()
 
     def test_serving_waits_on_its_own_tasks_stop(self, managed_runner, task):
         """Cancelling the poller ends it, whatever the service's signal."""
@@ -762,23 +767,6 @@ class TestManagedAgentLoop:
 
         poll.assert_called_once_with(None, task.stop)
 
-    def test_serving_admits_no_new_request_once_the_service_stops(self, managed_runner, task):
-        """A request taken as the service stops is handled; none after it."""
-        task.stop = StopSignal()
-        calls = 0
-
-        def serve_one(*_):
-            nonlocal calls
-            calls += 1
-            if calls > 1:
-                pytest.fail("a request was taken after the service's stopping was set")
-            managed_runner._stop.set()  # a shutdown arrives while this request is served
-
-        with patch.object(managed_runner, "_serve_next", side_effect=serve_one):
-            managed_runner._serve_requests()
-
-        assert calls == 1
-
     def test_serving_that_fails_is_logged(self, managed_runner, task):
         task.stop = StopSignal()
         error = ChanClosedError()
@@ -790,25 +778,15 @@ class TestManagedAgentLoop:
             "request serving ended", extra={"agent": "test-agent", "exception": error}
         )
 
-    def test_failed_serving_ends_the_agents_loop_but_not_its_service(self, managed_runner, task):
-        """``_running`` turns False for agent.run(); ``stopping`` stays unset, so a restart may follow."""
-        task.stop = StopSignal()
-
-        with patch.object(managed_runner, "_serve_next", side_effect=ChanClosedError()):
-            managed_runner._serve_requests()
-
-        assert managed_runner._running is False
-        assert not managed_runner._stop.is_set()
-
-    def test_the_run_fails_with_the_serving_error(self, managed_runner, mock_agent, task):
-        """The agent's own run() sees _running turn False and returns; the run then fails."""
+    def test_the_run_fails_with_the_serving_error(
+        self, managed_runner, mock_agent, task, scope_cls
+    ):
+        """Once agent.run() returns, a failure to serve fails the run; stopping stays unset."""
         error = ChanClosedError()
         task.stop = StopSignal()
-        running_after_failure = []
 
         def run():
-            task.spawn.call_args.args[0]()  # the poller's body, run here: it fails at once
-            running_after_failure.append(managed_runner._running)
+            scope_cls.return_value.spawn.call_args.args[0]()  # the request task's body, here
 
         mock_agent.run = run
         with (
@@ -818,8 +796,7 @@ class TestManagedAgentLoop:
             managed_runner._run_agent_loop()
 
         assert raised.value is error
-        assert running_after_failure == [False]
-        assert not managed_runner._stop.is_set()
+        assert not managed_runner._stop.is_set()  # a stopped run is never restarted
 
 
 class TestManagedLifecycle:
