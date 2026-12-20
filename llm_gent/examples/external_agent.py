@@ -5,15 +5,15 @@
 
 # ci-skip: requires a running llm-gent hub (bus + service) on default ports
 
-"""Minimal external agent that connects to a running hub.
+"""Minimal external agent that joins a running hub through AgentRunner.
 
 Usage:
     python -m llm_gent.examples.external_agent
 
-Requires a hub running (llm-gent serve) on default ports.
-
-Heartbeats are hub-initiated: the hub broadcasts HeartbeatRequest
-periodically, and this agent responds with HeartbeatResponse.
+Requires a hub running (llm-gent serve) on the default bus ports. The runner is
+an appinfra Service on the agent's own Services: ready once registered with the
+hub, it answers the hub's heartbeats and dispatches requests to EchoHandler, and
+unregisters once stopped, on Ctrl+C, SIGTERM or the hub's shutdown notice.
 """
 
 import sys
@@ -22,112 +22,65 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent.parent))
 
-import contextlib
 import signal
-import threading
-import time
 from typing import Any
 
-from appinfra.runtime import Correlator
+from appinfra.log import Logger, create_lg
+from appinfra.runtime import Runtime, Target
+from appinfra.service import Config as ServicesConfig
+from appinfra.service import Services
 
-from llm_gent.bus.protocol import (
-    AgentJoined,
-    AgentLeft,
-    HeartbeatRequest,
-    Message,
-    RegisterRequest,
-    ShutdownNotice,
-    UnregisterRequest,
-)
-from llm_gent.bus.transport import WorkerBusConfig, ZMQWorkerBus
+from llm_gent.bus.transport import WorkerBusConfig
+from llm_gent.core.agent import OnAskStep
+from llm_gent.runtime import AgentRunner, Answer
 
 
-class PrintLogger:
-    """Minimal logger that prints to stdout."""
+class EchoHandler:
+    """Answers each question with itself and prints what else the hub sends."""
 
-    def info(self, msg: str, **kw: Any) -> None:
-        print(f"[INFO] {msg}", kw.get("extra", ""))
+    def on_ask(
+        self,
+        question: str,
+        session: str | None,
+        kwargs: dict[str, Any],
+        on_step: OnAskStep | None,
+    ) -> Answer:
+        return Answer(response=f"echo: {question}", session=session or "echo")
 
-    def debug(self, msg: str, **kw: Any) -> None:
-        pass
+    def on_feedback(self, message: str) -> None:
+        print(f"Feedback: {message}")
 
-    def warning(self, msg: str, **kw: Any) -> None:
-        print(f"[WARN] {msg}", kw.get("extra", ""))
-
-    def trace(self, msg: str, **kw: Any) -> None:
-        pass
+    def on_shutdown(self) -> None:
+        print("Shutdown requested.")
 
 
-_tick_count = 0
-_stop = threading.Event()
-
-
-def _handle_broadcast(bus: ZMQWorkerBus, message: Message) -> None:
-    """Respond to hub heartbeat broadcasts and shutdown notices."""
-    if isinstance(message, HeartbeatRequest):
-        bus.publish_heartbeat(
-            stats={"ticks": _tick_count, "errors": 0},
-            round_id=message.round_id,
-            request_id=message.id,
+def run(lg: Logger, bus_config: WorkerBusConfig) -> None:
+    """Join the hub as ``external-dummy`` until the runner stops."""
+    rt = Runtime(lg)
+    rt.start()
+    try:
+        services = Services.start(rt, ServicesConfig(target=Target.LOCAL))
+        runner = AgentRunner(
+            lg, EchoHandler(), "external-dummy", bus_config, capabilities=["echo", "demo"]
         )
-    elif isinstance(message, ShutdownNotice):
-        print(f"Shutdown notice: {message.reason} (grace={message.grace_period_secs}s)")
-        _stop.set()
-    elif isinstance(message, AgentJoined):
-        print(f"Agent joined: {message.agent_id} caps={message.capabilities}")
-    elif isinstance(message, AgentLeft):
-        print(f"Agent left: {message.agent_id} reason={message.reason}")
-    else:
-        print(f"Broadcast: {message}")
+        task = services.spawn(runner)
+        task.wait_ready()  # registered with the hub
+        print("Agent 'external-dummy' registered. Ctrl+C to stop.")
 
+        def stop(sig: int, frame: Any) -> None:
+            runner.request_shutdown()
 
-def _connect_and_register(bus: ZMQWorkerBus) -> Correlator[Any]:
-    """Connect bus, register with hub; the transport's correlator is the channel."""
-    bus.start()
-    time.sleep(0.3)
-
-    assert bus.transport is not None
-    channel = bus.transport.correlator
-
-    req = RegisterRequest(agent_id=bus.agent_id, capabilities=["echo", "demo"])
-    channel.submit(req, timeout=5.0)
-    print(f"Registered: {bus.agent_id}")
-    return channel
-
-
-def _run_loop(agent_id: str) -> None:
-    """Run until interrupted or hub sends ShutdownNotice."""
-    global _tick_count
-
-    def stop(sig: int, frame: Any) -> None:
-        _stop.set()
-
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-
-    print(f"Agent '{agent_id}' running. Responding to hub heartbeats. Ctrl+C to stop.")
-    while not _stop.is_set():
-        _tick_count += 1
-        _stop.wait(5)
+        signal.signal(signal.SIGINT, stop)
+        signal.signal(signal.SIGTERM, stop)
+        task.join()  # until stopped here or by the hub's shutdown notice
+        services.cancel().join()
+        print("Unregistered.")
+    finally:
+        rt.shutdown()
 
 
 def main() -> None:
-    lg = PrintLogger()
-    agent_id = "external-dummy"
-
-    bus = ZMQWorkerBus(lg, agent_id, WorkerBusConfig())  # type: ignore[arg-type]
-    bus.subscribe("broadcast", lambda msg: _handle_broadcast(bus, msg))
-
-    channel = _connect_and_register(bus)
-    try:
-        _run_loop(agent_id)
-    finally:
-        with contextlib.suppress(Exception):
-            channel.submit(UnregisterRequest(agent_id=agent_id), timeout=2.0)
-            print("Unregistered.")
-        channel.close()
-        bus.stop()
-        print("Done.")
+    run(create_lg("external_agent", "info"), WorkerBusConfig())
 
 
 if __name__ == "__main__":
