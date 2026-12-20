@@ -3,7 +3,7 @@
 
 """Tests for the swarm hub coordinator."""
 
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import pytest
 from appinfra.runtime import Target
@@ -28,6 +28,7 @@ from llm_gent.bus.protocol import (
 from llm_gent.bus.transport import WorkerBusConfig
 from llm_gent.core.agent import AskStep
 from llm_gent.hub import Hub, HubConfig
+from llm_gent.hub.heartbeat import HeartbeatService
 from llm_gent.hub.registry import AgentType
 from llm_gent.runtime.handler import Answer
 
@@ -44,9 +45,7 @@ def lg():
 def hub(lg):
     """Create a hub with mocked bus, runtime and services (zero grace for fast tests).
 
-    Note: start() is intentionally not called so the heartbeat broadcaster
-    thread stays dormant.  Tests that assert broadcast call counts depend
-    on this. The services stand in for the ones start() would start.
+    start() is not called: the services stand in for the ones it would start.
     """
     config = HubConfig(max_restarts=3, shutdown_grace_secs=0.0)
     h = Hub(lg, config, bus_config=WorkerBusConfig())
@@ -280,6 +279,18 @@ class TestHubShutdown:
         assert notice.reason == "test shutdown"
         assert notice.grace_period_secs == hub._config.shutdown_grace_secs
 
+    def test_stop_ends_the_heartbeat_before_the_shutdown_notice(self, hub):
+        """No heartbeat round goes out once agents have been told to shut down."""
+        order = MagicMock()
+        hub._bus, hub._services = order.bus, order.services
+
+        hub.stop()
+
+        calls = [c[0] for c in order.mock_calls]
+        assert calls.index("services.remove") < calls.index("bus.broadcast")
+        order.services.remove.assert_called_once_with("hub-heartbeat")
+        assert calls.index("services.remove().join") < calls.index("bus.broadcast")
+
     def test_stop_with_zero_grace_skips_wait(self, hub):
         """Hub with 0 grace period doesn't sleep."""
         hub._config.shutdown_grace_secs = 0.0
@@ -299,7 +310,7 @@ class TestHubShutdown:
 
         calls = [c[0] for c in order.mock_calls]
         cancelled = calls.index("services.cancel().join")
-        assert cancelled < calls.index("services.remove")
+        assert cancelled < order.mock_calls.index(call.services.remove("agent-1"))
         assert cancelled < calls.index("bus.stop")
         assert calls[-1] == "runtime.shutdown"
         assert hub._services is None
@@ -437,39 +448,68 @@ class TestHubStart:
 
     def test_start_configures_bus(self, hub):
         """start() starts the services and bus, wires up handlers, starts the heartbeats."""
-        with (
-            patch.object(hub, "_start_heartbeat_broadcaster") as start_broadcaster,
-            patch("llm_gent.hub.hub.Services") as services_cls,
-        ):
+        with patch("llm_gent.hub.hub.Services") as services_cls:
             hub.start()
 
         hub._runtime.start.assert_called_once_with()
         services_cls.start.assert_called_once_with(
             hub._runtime, ServicesConfig(target=Target.LOCAL)
         )
-        assert hub._services is services_cls.start.return_value
+        services = services_cls.start.return_value
+        assert hub._services is services
         hub._bus.start.assert_called_once()
         hub._bus.on_request.assert_called_once()
         hub._bus.set_route_validator.assert_called_once()
         hub._bus.register_async_request.assert_called_once_with("relay_request")
         hub._bus.subscribe.assert_called_once_with("heartbeat", hub._handle_heartbeat_response)
-        start_broadcaster.assert_called_once_with()
+        services.spawn.assert_called_once()
+
+    def test_heartbeat_is_a_service_on_the_bus_at_the_configured_interval(self, hub):
+        """The heartbeat runs as a HeartbeatService on the hub's Services."""
+        hub._config.health_check_interval = 7.0
+        with patch("llm_gent.hub.hub.Services") as services_cls:
+            hub.start()
+
+        (heartbeat,) = services_cls.start.return_value.spawn.call_args.args
+        assert isinstance(heartbeat, HeartbeatService)
+        assert heartbeat.interval == 7.0
+        assert heartbeat._bus is hub._bus
 
 
 class TestHubStopExtended:
     """Extended stop tests covering grace period and agent error handling."""
 
-    def test_stop_with_grace_period(self, hub):
-        """stop() sleeps when grace > 0."""
-        hub._config.shutdown_grace_secs = 0.01  # small but >0
-        with patch("llm_gent.hub.hub.time.sleep") as mock_sleep:
+    def test_stop_waits_out_the_grace_only_while_agents_are_registered(self, hub):
+        """The grace period ends early once every agent has unregistered."""
+        hub._config.shutdown_grace_secs = 5.0
+        order = MagicMock()
+        hub._registry, hub._services = order.registry, order.services
+        order.registry.list_agents.return_value = []
+
+        hub.stop()
+
+        calls = [c[0] for c in order.mock_calls]
+        order.registry.wait_empty.assert_called_once_with(5.0)
+        assert calls.index("registry.wait_empty") < calls.index("services.cancel")
+
+    def test_stop_logs_the_agents_left_after_the_grace(self, hub, lg):
+        hub._config.shutdown_grace_secs = 5.0
+        hub.registry.register("slow")
+
+        with patch.object(hub.registry, "wait_empty", return_value=False):
             hub.stop()
-            mock_sleep.assert_called_once_with(0.01)
+
+        lg.info.assert_any_call("agents still registered after grace", extra={"agents": ["slow"]})
 
     def test_stop_catches_agent_stop_errors(self, hub, lg):
         """stop() logs warning but continues when stop_agent raises."""
+
+        def remove(name):
+            if name == "bad-agent":
+                raise RuntimeError("boom")
+
         hub._injected.add("bad-agent")
-        hub._services.remove.side_effect = RuntimeError("boom")
+        hub._services.remove.side_effect = remove
         hub.registry.register("bad-agent")
 
         hub.stop()
@@ -631,6 +671,60 @@ class TestHubStartAgent:
 
         assert hub._injected == set()
         hub._services.remove.assert_called_once_with("test-agent")
+
+    def test_a_name_already_injected_is_refused_and_its_agent_kept(self, hub):
+        """A second start must not overwrite or clean up the running agent's state."""
+        from appinfra import DotDict
+
+        with patch.object(hub, "_create_channel"), patch.object(hub, "_spawn_service"):
+            entry = hub.start_agent("test-agent", DotDict({}))
+        channel = hub._channels["test-agent"] = MagicMock()
+
+        with (
+            patch.object(hub, "_create_channel") as create,
+            patch.object(hub, "_spawn_service") as spawn,
+            pytest.raises(ValueError, match="test-agent is taken"),
+        ):
+            hub.start_agent("test-agent", DotDict({}))
+
+        create.assert_not_called()
+        spawn.assert_not_called()
+        assert hub.registry.get("test-agent") is entry
+        assert hub._channels["test-agent"] is channel
+        assert hub._injected == {"test-agent"}
+
+    def test_the_heartbeats_name_is_refused_before_anything_is_made(self, hub):
+        from appinfra import DotDict
+
+        with (
+            patch.object(hub, "_create_channel") as create,
+            patch.object(hub, "_spawn_service") as spawn,
+            pytest.raises(ValueError, match="hub-heartbeat is taken"),
+        ):
+            hub.start_agent(HeartbeatService.NAME, DotDict({}))
+
+        create.assert_not_called()
+        spawn.assert_not_called()
+        assert hub.registry.get(HeartbeatService.NAME) is None
+
+    def test_a_connected_external_agents_name_is_refused_and_its_entry_kept(self, hub):
+        """The entry stays the external agent's: not overwritten, not unregistered."""
+        from appinfra import DotDict
+
+        hub.registry.register("ext", capabilities=["search"])
+
+        with (
+            patch.object(hub, "_create_channel") as create,
+            patch.object(hub, "_spawn_service") as spawn,
+            pytest.raises(ValueError, match="ext is taken"),
+        ):
+            hub.start_agent("ext", DotDict({}))
+
+        create.assert_not_called()
+        spawn.assert_not_called()
+        entry = hub.registry.get("ext")
+        assert entry.agent_type == AgentType.EXTERNAL
+        assert entry.capabilities == ["search"]
 
     def test_start_agent_cleanup_on_runner_failure(self, hub):
         """start_agent cleans up when its service does not start."""

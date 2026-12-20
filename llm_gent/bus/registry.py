@@ -91,7 +91,7 @@ class AgentRegistry(HeartbeatRegistry[AgentInfo]):
                 restart_count=existing.restart_count if existing else 0,
                 dead_timeout=self._dead_timeout,
             )
-            self._agents[agent_id] = info
+            self._put(info)
             return info
 
     def heartbeat(self, agent_id: str, stats: AgentStats | None = None) -> bool:

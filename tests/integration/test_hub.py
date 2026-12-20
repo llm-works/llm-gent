@@ -184,3 +184,10 @@ class TestInjectedAgentService:
         assert task.state is TaskState.STOPPED
         assert hub.registry.get("svc-agent") is None
         assert hub._injected == set()
+
+    @pytest.mark.parametrize("execution", ["thread", "process"])
+    def test_start_agent_returns_once_the_agent_has_registered(self, hub, execution):
+        """Its RegisterRequest has reached the hub: the hub can route an ask to it."""
+        entry = hub.start_agent("svc-agent", _agent_config(execution))
+
+        assert entry.last_heartbeat > entry.registered_at  # merged by its own registration

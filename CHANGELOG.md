@@ -83,6 +83,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is llm-gent's own enum, with the same status strings; the `AgentState` alias is removed.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
+- `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
+  heartbeat runs as a service on its `Services`.
+- Agent runners wait on their bus channel instead of polling it, so a request is handled as it
+  arrives; a runner whose channel closes ends its run as failed (an agent running its own loop,
+  once its `run()` returns). An agent's own `run()` runs on its service's task and must return once
+  `this_task().stop` is set; that stop also ends request serving (a request being handled
+  finishes first).
+- An agent's `schedule.interval` must be between 0 and `threading.TIMEOUT_MAX` seconds: a
+  negative, NaN or infinite interval fails the agent's start with `ValueError`.
+- Breaking: `AgentRunner` is an appinfra `Service`: `services.spawn(runner).wait_ready()` returns
+  once it is registered, and `task.join()` replaces the blocking `run()`, now the service's run.
+  `start()` and `stop()` are removed; `request_shutdown()` ends a live run, `remove()` the service.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;
@@ -111,6 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   no longer has a valid reply unwrapped into an invalid one.
 - The serve API's routes failed every request with "Request must have an 'id' attribute": they
   passed the IPC channel the request id where it takes the request.
+- `Hub.start_agent()` returns once the agent has registered, so an ask right after it reaches the
+  agent, and refuses a name already running instead of taking down the agent that holds it.
 
 ## [0.4.1] - 2026-11-01
 

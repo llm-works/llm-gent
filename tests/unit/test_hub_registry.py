@@ -262,3 +262,31 @@ class TestRegistryHealthyCount:
 
         assert reg.count == 3
         assert reg.healthy_count == 2
+
+
+class TestRegistryWaitEmpty:
+    """Tests for Registry.wait_empty()."""
+
+    def test_true_at_once_when_no_agent_is_registered(self):
+        assert Registry().wait_empty(timeout=0) is True
+
+    def test_false_when_an_agent_is_still_registered(self):
+        reg = Registry()
+        reg.register("a")
+        assert reg.wait_empty(timeout=0) is False
+
+    def test_true_once_the_last_agent_unregisters(self):
+        reg = Registry()
+        reg.register("a")
+        reg.register_or_merge("b")
+        reg.unregister("a")
+        assert reg.wait_empty(timeout=0) is False
+        reg.unregister("b")
+        assert reg.wait_empty(timeout=0) is True
+
+    def test_true_once_the_dead_are_cleaned_up(self):
+        reg = Registry(dead_timeout=10.0)
+        reg.register("a")
+        reg.get("a").last_heartbeat = datetime.now(UTC) - timedelta(seconds=30)
+        reg.cleanup_dead()
+        assert reg.wait_empty(timeout=0) is True

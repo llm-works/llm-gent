@@ -9,12 +9,19 @@ It runs on a thread (``Target.LOCAL``) or in a process of its own
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
 from appinfra.runtime import Target, this_task
-from appinfra.service import RestartPolicy, Service, Services, ServiceTask
+from appinfra.service import (
+    DuplicateServiceError,
+    RestartPolicy,
+    Service,
+    Services,
+    ServiceTask,
+)
 
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
@@ -44,6 +51,7 @@ def spawn_agent(
     ``service`` is the service, or a factory that makes one for each run.
 
     Raises:
+        DuplicateServiceError: Another service holds the name; it runs on.
         NotReadyError: The agent did not run, e.g. caused by a ``SetupError``,
             or ``StartTimeoutError`` past the Services' ``start_timeout``; it
             has left ``services`` by then.
@@ -52,6 +60,8 @@ def spawn_agent(
     assert task.name is not None, "a service's task is named after it"
     try:
         task.wait_ready()  # bounded by the Services' start_timeout
+    except DuplicateServiceError:
+        raise  # refused before it started: the name is another service's
     except Exception:
         stop_agent(services, task.name)  # drops a restart due, too
         raise
@@ -72,9 +82,10 @@ class AgentService(Service):
     """Wraps agent creation and execution as an appinfra Service.
 
     Lifecycle:
-    - setup(): Create platform, factory, agent, start agent
-    - run(): Run the agent's runner until the service's ``stopping`` signal is set
-    - finalize(): Stop the agent if run() did not, close the platform
+    - setup(): Create platform, factory, agent, start agent, join the bus and register
+      (ready once registered)
+    - run(): Serve the agent through its runner until the service's ``stopping`` signal is set
+    - finalize(): Unregister and leave the bus, stop the agent, close the platform
     """
 
     def __init__(
@@ -105,9 +116,10 @@ class AgentService(Service):
         return self._agent_name
 
     def setup(self) -> None:
-        """Create platform, load factory, create and start agent."""
+        """Create platform, load factory, create and start agent, join the bus and register."""
         # The run's logger: in a process of its own, the one whose records reach the parent
         self._lg = this_task().lg
+        schedule_interval = self._extract_schedule()  # a bad one fails before anything is built
         self._platform = PlatformFactory(self._lg).from_config(
             {"llm": self._llm_config or {}, "memory": self._learn_config}
         )
@@ -120,15 +132,18 @@ class AgentService(Service):
                 agent=self._agent,
                 bus_config=self._bus_config,
                 stopping=self.stopping,
-                schedule_interval=self._extract_schedule(),
+                schedule_interval=schedule_interval,
             )
+            self._runner.connect()  # ready once registered: the hub can route to it
         except Exception:
             self._release()
             raise
         self._lg.info("agent service setup complete", extra={"agent": self._agent_name})
 
     def _release(self) -> None:
-        """Stop the agent (a no-op unless it started, or once stopped), then close the platform."""
+        """Disconnect the runner, stop the agent (a no-op unless it started, or once
+        stopped), then close the platform."""
+        self._disconnect_runner()
         if self._agent is not None:
             try:
                 self._agent.stop()
@@ -136,14 +151,25 @@ class AgentService(Service):
                 self._lg.warning("agent stop failed", extra={"exception": e})
         self._close_platform()
 
+    def _disconnect_runner(self) -> None:
+        """Unregister and leave the bus, if a runner was made; a failure is logged."""
+        if self._runner is None:
+            return
+        try:
+            self._runner.disconnect()
+        except Exception as e:
+            self._lg.warning(
+                "runner disconnect failed", extra={"agent": self._agent_name, "exception": e}
+            )
+
     def run(self) -> None:
-        """Run the agent runner until ``stopping`` is set."""
+        """Serve the agent through its runner until ``stopping`` is set."""
         if self._runner is None:
             raise RuntimeError("setup() must be called before run()")
-        self._runner.run()
+        self._runner.serve()
 
     def finalize(self) -> None:
-        """Stop the agent, if run() did not (stopped during setup), then close the platform."""
+        """Disconnect the runner, stop the agent, then close the platform."""
         self._release()
 
     def _close_platform(self) -> None:
@@ -164,13 +190,24 @@ class AgentService(Service):
             raise RuntimeError(f"Failed to load factory from {module}: {e}") from e
 
     def _extract_schedule(self) -> float | None:
-        """Extract schedule interval from config."""
+        """Extract schedule interval from config.
+
+        Raises:
+            ValueError: An interval below 0 or past what a wait can take.
+        """
         schedule = self._config.get("schedule")
         if schedule and isinstance(schedule, dict):
             interval = schedule.get("interval")
             if interval is not None:
                 try:
-                    return float(interval)
+                    value = float(interval)
                 except (ValueError, TypeError):
                     return None
+                # The runner waits up to an interval for a request: a longer wait is refused
+                if not 0 <= value <= threading.TIMEOUT_MAX:  # NaN too
+                    raise ValueError(
+                        f"schedule interval must be between 0 and {threading.TIMEOUT_MAX} "
+                        f"seconds, got {interval!r}"
+                    )
+                return value
         return None
