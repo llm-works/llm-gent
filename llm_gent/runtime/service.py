@@ -9,6 +9,7 @@ It runs on a thread (``Target.LOCAL``) or in a process of its own
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
@@ -188,13 +189,24 @@ class AgentService(Service):
             raise RuntimeError(f"Failed to load factory from {module}: {e}") from e
 
     def _extract_schedule(self) -> float | None:
-        """Extract schedule interval from config."""
+        """Extract schedule interval from config.
+
+        Raises:
+            ValueError: An interval below 0 or past what a wait can take.
+        """
         schedule = self._config.get("schedule")
         if schedule and isinstance(schedule, dict):
             interval = schedule.get("interval")
             if interval is not None:
                 try:
-                    return float(interval)
+                    value = float(interval)
                 except (ValueError, TypeError):
                     return None
+                # The runner waits up to an interval for a request: a longer wait is refused
+                if not 0 <= value <= threading.TIMEOUT_MAX:  # NaN too
+                    raise ValueError(
+                        f"schedule interval must be between 0 and {threading.TIMEOUT_MAX} "
+                        f"seconds, got {interval!r}"
+                    )
+                return value
         return None

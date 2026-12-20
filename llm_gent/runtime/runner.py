@@ -474,10 +474,13 @@ class ManagedAgentRunner(BaseAgentRunner):
             raise self._serve_error
 
     def _serve_requests(self) -> None:
-        """Handle requests until this task is cancelled; a failure is kept for the run."""
+        """Handle requests until this task is cancelled or the runner is to stop; a failure
+        is kept for the run."""
         stop = this_task().stop
         try:
-            while not stop.is_set():
+            # The wait ends on this task's stop only: a request already awaited when the
+            # service's stopping is set is still handled, none after it
+            while not stop.is_set() and self._running:
                 self._serve_next(None, stop)
         except Exception as e:
             # Not the service's stopping: a stopped run is never restarted

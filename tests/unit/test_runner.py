@@ -762,6 +762,23 @@ class TestManagedAgentLoop:
 
         poll.assert_called_once_with(None, task.stop)
 
+    def test_serving_admits_no_new_request_once_the_service_stops(self, managed_runner, task):
+        """A request taken as the service stops is handled; none after it."""
+        task.stop = StopSignal()
+        calls = 0
+
+        def serve_one(*_):
+            nonlocal calls
+            calls += 1
+            if calls > 1:
+                pytest.fail("a request was taken after the service's stopping was set")
+            managed_runner._stop.set()  # a shutdown arrives while this request is served
+
+        with patch.object(managed_runner, "_serve_next", side_effect=serve_one):
+            managed_runner._serve_requests()
+
+        assert calls == 1
+
     def test_serving_that_fails_is_logged(self, managed_runner, task):
         task.stop = StopSignal()
         error = ChanClosedError()

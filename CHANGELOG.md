@@ -88,6 +88,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Agent runners wait on their bus channel instead of polling it, so a request is handled as it
   arrives; a runner whose channel closes ends its run as failed (an agent running its own loop,
   once its `run()` returns).
+- An agent's `schedule.interval` must be between 0 and `threading.TIMEOUT_MAX` seconds: a
+  negative, NaN or infinite interval fails the agent's start with `ValueError`.
 - Breaking: `AgentRunner` is an appinfra `Service`: `services.spawn(runner).wait_ready()` returns
   once it is registered, and `task.join()` replaces the blocking `run()`, now the service's run.
   `start()` and `stop()` are removed; `request_shutdown()` ends a live run, `remove()` the service.

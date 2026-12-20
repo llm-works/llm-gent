@@ -252,6 +252,35 @@ class TestSetup:
         call_kwargs = mock_runner_cls.call_args[1]
         assert call_kwargs["schedule_interval"] == 30.0
 
+    @pytest.mark.parametrize("interval", ["inf", "nan", "-1", 1e12])
+    @patch("llm_gent.runtime.service.ManagedAgentRunner")
+    @patch("llm_gent.runtime.service.AgentService._load_factory")
+    @patch("llm_gent.runtime.service.PlatformFactory")
+    def test_an_interval_no_wait_can_take_fails_the_setup(
+        self,
+        mock_platform_factory,
+        mock_load_factory,
+        mock_runner_cls,
+        lg,
+        llm_config,
+        bus_config,
+        interval,
+    ):
+        """Past threading.TIMEOUT_MAX the runner's wait would raise OverflowError on every run."""
+        svc = AgentService(
+            lg=lg,
+            agent_name="a",
+            config=DotDict({"schedule": {"interval": interval}}),
+            llm_config=llm_config,
+            bus_config=bus_config,
+        )
+        svc.stopping = StopSignal()
+
+        with pytest.raises(ValueError, match="schedule interval"):
+            svc.setup()
+
+        mock_runner_cls.assert_not_called()
+
 
 # =============================================================================
 # run()
