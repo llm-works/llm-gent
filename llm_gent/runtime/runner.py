@@ -460,9 +460,8 @@ class ManagedAgentRunner(BaseAgentRunner):
     def _run_agent_loop(self) -> None:
         """Run the agent's own run(), serving requests in a task of its own meanwhile.
 
-        Nothing interrupts agent.run(): it should return once runner._running
-        turns False, on the service's ``stopping`` signal, a shutdown notice or
-        a failure to serve requests; the run then fails with that failure.
+        Nothing hands agent.run() the runner or interrupts it: the run ends when
+        it returns, and fails then if serving requests failed meanwhile.
         """
         poller = this_task().spawn(
             self._serve_requests, name=f"req-{self._agent_id}", target=Target.LOCAL
@@ -475,7 +474,7 @@ class ManagedAgentRunner(BaseAgentRunner):
             raise self._serve_error
 
     def _serve_requests(self) -> None:
-        """Handle requests until this task is cancelled; a failure ends agent.run()."""
+        """Handle requests until this task is cancelled; a failure is kept for the run."""
         stop = this_task().stop
         try:
             while not stop.is_set():

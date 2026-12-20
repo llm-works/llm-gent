@@ -225,10 +225,10 @@ class Hub:
         the agent's channel), and spawns an AgentService with restart policy, returning once it runs.
 
         Raises:
-            ValueError: An agent of that name is already running.
+            ValueError: The name is taken: by a running agent or by the hub.
         """
-        if name in self._injected:
-            raise ValueError(f"agent {name} is already running")
+        if self._name_taken(name):
+            raise ValueError(f"agent name {name} is taken")
         config["name"] = name
         entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
 
@@ -243,6 +243,14 @@ class Hub:
 
         self._lg.info("agent started", extra={"agent": name})
         return entry
+
+    def _name_taken(self, name: str) -> bool:
+        """True if an injected or registered agent, or the hub's heartbeat, holds *name*."""
+        return (
+            name in self._injected
+            or self._registry.get(name) is not None
+            or name == HeartbeatService.NAME
+        )
 
     def _create_channel(self, name: str) -> None:
         """Create an agent's ZMQ transport; its correlator is the agent's channel."""

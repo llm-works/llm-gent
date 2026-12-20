@@ -683,7 +683,7 @@ class TestHubStartAgent:
         with (
             patch.object(hub, "_create_channel") as create,
             patch.object(hub, "_spawn_service") as spawn,
-            pytest.raises(ValueError, match="test-agent is already running"),
+            pytest.raises(ValueError, match="test-agent is taken"),
         ):
             hub.start_agent("test-agent", DotDict({}))
 
@@ -692,6 +692,39 @@ class TestHubStartAgent:
         assert hub.registry.get("test-agent") is entry
         assert hub._channels["test-agent"] is channel
         assert hub._injected == {"test-agent"}
+
+    def test_the_heartbeats_name_is_refused_before_anything_is_made(self, hub):
+        from appinfra import DotDict
+
+        with (
+            patch.object(hub, "_create_channel") as create,
+            patch.object(hub, "_spawn_service") as spawn,
+            pytest.raises(ValueError, match="hub-heartbeat is taken"),
+        ):
+            hub.start_agent(HeartbeatService.NAME, DotDict({}))
+
+        create.assert_not_called()
+        spawn.assert_not_called()
+        assert hub.registry.get(HeartbeatService.NAME) is None
+
+    def test_a_connected_external_agents_name_is_refused_and_its_entry_kept(self, hub):
+        """The entry stays the external agent's: not overwritten, not unregistered."""
+        from appinfra import DotDict
+
+        hub.registry.register("ext", capabilities=["search"])
+
+        with (
+            patch.object(hub, "_create_channel") as create,
+            patch.object(hub, "_spawn_service") as spawn,
+            pytest.raises(ValueError, match="ext is taken"),
+        ):
+            hub.start_agent("ext", DotDict({}))
+
+        create.assert_not_called()
+        spawn.assert_not_called()
+        entry = hub.registry.get("ext")
+        assert entry.agent_type == AgentType.EXTERNAL
+        assert entry.capabilities == ["search"]
 
     def test_start_agent_cleanup_on_runner_failure(self, hub):
         """start_agent cleans up when its service does not start."""

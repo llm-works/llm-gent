@@ -312,15 +312,15 @@ class TestHandleShutdownNotice:
 
 
 # =============================================================================
-# Request polling and dispatch (BaseAgentRunner)
+# Request serving and dispatch (BaseAgentRunner)
 # =============================================================================
 
 
-class TestPollRequests:
+class TestServeNext:
     """Tests for _serve_next."""
 
     def test_no_channel_raises(self, ext_runner):
-        """A loop polling with no channel would spin: it is an error."""
+        """A loop waiting with no channel would spin: it is an error."""
         ext_runner._channel = None
         with pytest.raises(RuntimeError, match="not connected"):
             ext_runner._serve_next(None, StopSignal())
@@ -661,7 +661,7 @@ class TestManagedAgentRunnerStopping:
         ids=["request_shutdown", "notice", "request"],
     )
     def test_a_shutdown_sets_the_services_signal(self, mock_agent, bus_config, stop):
-        """The run then ends as stopped: appinfra does not restart it."""
+        """The run returns with stopping set: appinfra does not restart it."""
         stopping = StopSignal()
         runner = self._runner(mock_agent, bus_config, stopping)
 
@@ -670,7 +670,7 @@ class TestManagedAgentRunnerStopping:
         assert stopping.is_set()
 
     def test_framework_loop_waits_on_the_signal(self, mock_agent, bus_config):
-        """A wait for a request ends on the signal; the loop then ends before polling again."""
+        """A wait for a request ends on the signal; the loop then ends before waiting again."""
         stopping = StopSignal()
         runner = self._runner(mock_agent, bus_config, stopping)
 

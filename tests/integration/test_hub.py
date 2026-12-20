@@ -8,7 +8,6 @@ from typing import Any
 import pytest
 from appinfra import DotDict
 from appinfra.runtime import Correlator, TaskState
-from appinfra.service import DuplicateServiceError
 
 from llm_gent.bus.protocol import RegisterRequest, UnregisterRequest
 from llm_gent.bus.transport import ZMQWorkerBus
@@ -197,7 +196,7 @@ class TestInjectedAgentService:
         heartbeat = hub._services.current("hub-heartbeat", timeout=1.0)
         assert heartbeat is not None
 
-        with pytest.raises(DuplicateServiceError):
+        with pytest.raises(ValueError, match="hub-heartbeat is taken"):
             hub.start_agent("hub-heartbeat", _agent_config("thread"))
 
         assert hub._services.current("hub-heartbeat", timeout=1.0) == heartbeat
