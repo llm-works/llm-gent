@@ -11,6 +11,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from appinfra import DotDict
 from appinfra.runtime import StopSignal, Target
+from appinfra.service import DuplicateServiceError
 
 from llm_gent.runtime.service import AgentService, spawn_agent, stop_agent, target_of
 
@@ -196,6 +197,41 @@ class TestSetup:
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
     @patch("llm_gent.runtime.service.PlatformFactory")
+    def test_setup_connects_the_runner_so_ready_means_registered(
+        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+    ):
+        service.setup()
+
+        mock_runner_cls.return_value.connect.assert_called_once_with()
+
+    @patch("llm_gent.runtime.service.ManagedAgentRunner")
+    @patch("llm_gent.runtime.service.AgentService._load_factory")
+    @patch("llm_gent.runtime.service.PlatformFactory")
+    def test_a_failed_connect_disconnects_stops_the_agent_and_closes_the_platform(
+        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+    ):
+        """No finalize() follows a failed setup(): it undoes what it did."""
+        order = MagicMock()
+        mock_platform_factory.return_value.from_config.return_value = order.platform
+        mock_load_factory.return_value.create.return_value = order.agent
+        mock_runner_cls.return_value = order.runner
+        order.runner.connect.side_effect = TimeoutError("no hub")
+
+        with pytest.raises(TimeoutError, match="no hub"):
+            service.setup()
+
+        calls = [c[0] for c in order.mock_calls]
+        assert calls == [
+            "agent.start",
+            "runner.connect",
+            "runner.disconnect",
+            "agent.stop",
+            "platform.close",
+        ]
+
+    @patch("llm_gent.runtime.service.ManagedAgentRunner")
+    @patch("llm_gent.runtime.service.AgentService._load_factory")
+    @patch("llm_gent.runtime.service.PlatformFactory")
     def test_passes_schedule_interval(
         self, mock_platform_factory, mock_load_factory, mock_runner_cls, lg, llm_config, bus_config
     ):
@@ -227,13 +263,14 @@ class TestRun:
         with pytest.raises(RuntimeError, match="setup.*must be called"):
             service.run()
 
-    def test_calls_runner_run(self, service):
+    def test_serves_through_the_runner_connected_in_setup(self, service):
         runner = MagicMock()
         service._runner = runner
 
         service.run()
 
-        runner.run.assert_called_once()
+        runner.serve.assert_called_once_with()
+        runner.connect.assert_not_called()
 
 
 # =============================================================================
@@ -265,6 +302,33 @@ class TestFinalize:
         service.finalize()
 
         assert [c[0] for c in order.mock_calls] == ["agent.stop", "platform.close"]
+
+    def test_disconnects_the_runner_before_stopping_the_agent(self, service):
+        order = MagicMock()
+        service._runner = order.runner
+        service._agent = order.agent
+        service._platform = order.platform
+
+        service.finalize()
+
+        calls = [c[0] for c in order.mock_calls]
+        assert calls == ["runner.disconnect", "agent.stop", "platform.close"]
+
+    def test_a_failed_disconnect_still_stops_the_agent_and_closes_the_platform(self, service):
+        order = MagicMock()
+        service._runner = order.runner
+        service._agent = order.agent
+        service._platform = order.platform
+        error = RuntimeError("zmq gone")
+        order.runner.disconnect.side_effect = error
+
+        service.finalize()
+
+        calls = [c[0] for c in order.mock_calls]
+        assert calls == ["runner.disconnect", "agent.stop", "platform.close"]
+        service.lg.warning.assert_called_once_with(
+            "runner disconnect failed", extra={"agent": service.name, "exception": error}
+        )
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
@@ -321,6 +385,17 @@ class TestSpawnAgent:
             spawn_agent(services, service, target=Target.LOCAL, restart=None)
 
         services.remove.assert_called_once_with(task.name)
+
+    def test_a_refused_name_leaves_the_service_holding_it(self, service):
+        """The refused run never started: removing its name would end another service."""
+        services = MagicMock()
+        task = services.spawn.return_value
+        task.wait_ready.side_effect = DuplicateServiceError(task.name)
+
+        with pytest.raises(DuplicateServiceError):
+            spawn_agent(services, service, target=Target.LOCAL, restart=None)
+
+        services.remove.assert_not_called()
 
 
 class TestStopAgent:

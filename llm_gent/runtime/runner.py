@@ -5,7 +5,7 @@
 
 Three classes:
     BaseAgentRunner (ABC): Shared bus plumbing — connect, register, heartbeat,
-        broadcast handling, channel polling, relay. Not exported.
+        broadcast handling, serving requests from its channel, relay. Not exported.
     ManagedAgentRunner: Internal runner for hub-managed agents. Wraps an Agent
         instance, adds scheduling (Ticker) and agent.run() delegation.
     AgentRunner: External runner for standalone agents joining the swarm, as
@@ -62,8 +62,8 @@ class BaseAgentRunner(ABC):
     """ABC for swarm participants.
 
     Handles all bus plumbing: ZMQ connect/disconnect, registration,
-    heartbeat responses, broadcast handling, and channel polling.
-    Subclasses run it, until the signal ``_stop`` gives is set.
+    heartbeat responses, broadcast handling, and serving requests from its
+    channel. Subclasses run it until ``_stop``, the service's ``stopping``, is set.
     """
 
     def __init__(
@@ -95,11 +95,15 @@ class BaseAgentRunner(ABC):
 
     @property
     def _running(self) -> bool:
-        """False once the runner is to stop."""
+        """False once ``_stop`` is set; a subclass may end its run on more than that."""
         return not self._stop.is_set()
 
     def request_shutdown(self) -> None:
-        """Request the running runner to stop (thread-safe)."""
+        """End the current run (thread-safe); its service is not restarted.
+
+        To stop a service that is not running, pending restarts included, remove
+        it from its Services.
+        """
         self._stop.set()
 
     def _on_stopped(self) -> None:
@@ -214,10 +218,10 @@ class BaseAgentRunner(ABC):
         self._stop.set()
 
     # -------------------------------------------------------------------------
-    # Request polling and dispatch
+    # Request serving and dispatch
     # -------------------------------------------------------------------------
 
-    def _poll_requests(self, timeout: float | None, stop: StopSignal) -> None:
+    def _serve_next(self, timeout: float | None, stop: StopSignal) -> None:
         """Handle the next request, waiting up to *timeout* seconds (None: no
         bound) or until *stop* is set.
 
@@ -382,6 +386,7 @@ class ManagedAgentRunner(BaseAgentRunner):
         )
         self._agent = agent
         self._stopping = stopping
+        self._serve_error: Exception | None = None  # why serving ended, beside agent.run()
         self._schedule_interval = schedule_interval
 
         if schedule_interval is not None and schedule_interval > 0:
@@ -399,18 +404,22 @@ class ManagedAgentRunner(BaseAgentRunner):
         """The service's ``stopping``, given at construction."""
         return self._stopping
 
-    def run(self) -> None:
-        """Connect to the bus, run until stopped, disconnect (blocking).
+    def connect(self) -> None:
+        """Join the bus and register with the hub: the service's setup."""
+        self._lg.debug("connecting runner...", extra={"agent": self._agent_id})
+        self._connect_bus()
+
+    def serve(self) -> None:
+        """Serve and run the agent until stopped: the service's run.
 
         Exceptions propagate to the caller so restart policies can trigger.
         """
-        self._lg.debug("starting runner...", extra={"agent": self._agent_id})
-        try:
-            self._connect_bus()
-            self._run_loop()
-        finally:
-            self._disconnect_bus()
-            self._on_stopped()
+        self._run_loop()
+
+    def disconnect(self) -> None:
+        """Unregister, leave the bus and stop the agent: the service's finalize."""
+        self._disconnect_bus()
+        self._on_stopped()
 
     def _get_stats(self) -> dict[str, Any]:
         """Report agent's cycle count in heartbeat stats."""
@@ -444,7 +453,7 @@ class ManagedAgentRunner(BaseAgentRunner):
             extra={"agent": self._agent_id, "mode": self._get_execution_mode()},
         )
         while self._running:
-            self._poll_requests(self._next_cycle_in(), self._stop)
+            self._serve_next(self._next_cycle_in(), self._stop)
             if self._running and self._should_run_cycle():
                 self._run_cycle()
 
@@ -452,7 +461,8 @@ class ManagedAgentRunner(BaseAgentRunner):
         """Run the agent's own run(), serving requests in a task of its own meanwhile.
 
         Nothing interrupts agent.run(): it should return once runner._running
-        turns False, on the service's ``stopping`` signal or a shutdown notice.
+        turns False, on the service's ``stopping`` signal, a shutdown notice or
+        a failure to serve requests; the run then fails with that failure.
         """
         poller = this_task().spawn(
             self._serve_requests, name=f"req-{self._agent_id}", target=Target.LOCAL
@@ -461,17 +471,26 @@ class ManagedAgentRunner(BaseAgentRunner):
             self._agent.run()  # type: ignore[attr-defined]
         finally:
             poller.cancel().join()
+        if self._serve_error is not None:
+            raise self._serve_error
 
     def _serve_requests(self) -> None:
-        """Handle requests until this task is cancelled."""
+        """Handle requests until this task is cancelled; a failure ends agent.run()."""
         stop = this_task().stop
         try:
             while not stop.is_set():
-                self._poll_requests(None, stop)
+                self._serve_next(None, stop)
         except Exception as e:
+            # Not the service's stopping: a stopped run is never restarted
+            self._serve_error = e
             self._lg.warning(
                 "request serving ended", extra={"agent": self._agent_id, "exception": e}
             )
+
+    @property
+    def _running(self) -> bool:
+        """False once the runner is to stop, or once serving requests has failed."""
+        return self._serve_error is None and super()._running
 
     # -------------------------------------------------------------------------
     # Scheduling
@@ -550,8 +569,15 @@ class AgentRunner(BaseAgentRunner, Service):
 
     @property
     def _stop(self) -> StopSignal:
-        """The service's ``stopping``, set by appinfra as a run begins."""
-        return self.stopping
+        """The service's ``stopping``, set by appinfra as a run begins.
+
+        Raises:
+            RuntimeError: Before its first run.
+        """
+        stopping: StopSignal | None = getattr(self, "stopping", None)
+        if stopping is None:
+            raise RuntimeError(f"runner {self._agent_id} is not running: spawn it on a Services")
+        return stopping
 
     @classmethod
     def connect(
@@ -574,7 +600,7 @@ class AgentRunner(BaseAgentRunner, Service):
             metadata: Additional metadata for registration.
 
         Returns:
-            Configured AgentRunner ready to run().
+            An AgentRunner to spawn on a Services: ``services.spawn(runner).wait_ready()``.
 
         Raises:
             ConnectionError: If the hub is unreachable or returns an error.
@@ -638,7 +664,7 @@ class AgentRunner(BaseAgentRunner, Service):
         """Serve requests until ``stopping`` is set."""
         self._lg.trace("entering external agent run loop", extra={"agent": self._agent_id})
         while self._running:
-            self._poll_requests(None, self._stop)
+            self._serve_next(None, self._stop)
 
     def finalize(self) -> None:
         """Unregister and disconnect."""

@@ -223,7 +223,12 @@ class Hub:
 
         Registers the agent, creates its ZMQ transport (whose correlator is
         the agent's channel), and spawns an AgentService with restart policy, returning once it runs.
+
+        Raises:
+            ValueError: An agent of that name is already running.
         """
+        if name in self._injected:
+            raise ValueError(f"agent {name} is already running")
         config["name"] = name
         entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
 

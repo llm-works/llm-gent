@@ -672,6 +672,27 @@ class TestHubStartAgent:
         assert hub._injected == set()
         hub._services.remove.assert_called_once_with("test-agent")
 
+    def test_a_name_already_injected_is_refused_and_its_agent_kept(self, hub):
+        """A second start must not overwrite or clean up the running agent's state."""
+        from appinfra import DotDict
+
+        with patch.object(hub, "_create_channel"), patch.object(hub, "_spawn_service"):
+            entry = hub.start_agent("test-agent", DotDict({}))
+        channel = hub._channels["test-agent"] = MagicMock()
+
+        with (
+            patch.object(hub, "_create_channel") as create,
+            patch.object(hub, "_spawn_service") as spawn,
+            pytest.raises(ValueError, match="test-agent is already running"),
+        ):
+            hub.start_agent("test-agent", DotDict({}))
+
+        create.assert_not_called()
+        spawn.assert_not_called()
+        assert hub.registry.get("test-agent") is entry
+        assert hub._channels["test-agent"] is channel
+        assert hub._injected == {"test-agent"}
+
     def test_start_agent_cleanup_on_runner_failure(self, hub):
         """start_agent cleans up when its service does not start."""
         from appinfra import DotDict
