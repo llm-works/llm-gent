@@ -136,8 +136,8 @@ class Caller:
             output_schema: A model the reply must match. The request asks for
                 JSON matching it, and the result's ``parsed`` is the validated
                 reply (``None`` in dry-run mode). Declare every key as a field
-                with a type: Anthropic returns a ``dict`` field empty and no
-                extra fields, and refuses ``Any``.
+                with a type: Anthropic refuses ``dict`` fields, extra fields
+                and ``Any`` with a ``ValueError``.
 
         Returns:
             CallResult with response content and metadata.
