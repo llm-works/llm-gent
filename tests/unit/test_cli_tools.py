@@ -92,6 +92,20 @@ def test_each_tool_sends_its_request(
     assert request.call_args.kwargs["json"] == body
 
 
+def test_stop_waits_for_the_reply_as_long_as_the_gateway_does(
+    make_tool: Callable[..., GatewayTool],
+) -> None:
+    """An agent has the hub's ``stop_timeout`` to end, which the CLI does not know."""
+    tool = make_tool(StopTool, name="a")
+    with patch.object(httpx, "request") as request:
+        request.return_value.status_code = 200
+        request.return_value.json.return_value = {"status": "stopped"}
+        assert tool.run() == 0
+    timeout = httpx.Timeout(request.call_args.kwargs["timeout"])
+    assert timeout.read is None
+    assert timeout.connect is not None
+
+
 @pytest.mark.parametrize("cls", [AskTool, StartTool, StopTool, FeedbackTool, ListTool])
 def test_http_status_error_is_reported(
     make_tool: Callable[..., GatewayTool], mock_logger: MagicMock, cls: type[GatewayTool]

@@ -1,13 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""The ``hub`` section of the serve config reaches the hub."""
+"""Settings of the serve config reach the hub and the server."""
+
+from unittest.mock import MagicMock
 
 import pytest
 from pydantic import ValidationError
 
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.hub import HubConfig
+from llm_gent.runtime.server import AgentServerConfig
 from llm_gent.runtime.server.config import HubConfigYAML
 
 
@@ -24,3 +27,12 @@ class TestStopTimeout:
     def test_zero_is_refused(self):
         with pytest.raises(ValidationError):
             HubConfigYAML(stop_timeout=0)
+
+
+def test_response_timeout_is_how_long_a_route_waits_for_the_hub(monkeypatch):
+    monkeypatch.setattr(ServeTool, "lg", MagicMock())
+    config = AgentServerConfig.from_dict({"server": {"response_timeout": 77.0}})
+
+    server = ServeTool()._build_server(config)
+
+    assert server.config.ipc.response_timeout == 77.0

@@ -72,7 +72,7 @@ def spawn_agent(
 def stop_agent(services: Services, name: str, timeout: float) -> None:
     """End agent service ``name`` for good and wait until its run has ended.
 
-    A run that has not ended within ``timeout`` seconds is killed.
+    Past ``timeout`` seconds its process is killed; a thread is left running.
     """
     # Given here, not left to the runtime's stop_timeout: the runtime may be shared
     task = services.remove(name, timeout=timeout)

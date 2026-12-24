@@ -68,8 +68,7 @@ class HubConfig:
     max_restarts: int = 3
     restart_window: float = 300.0
     shutdown_grace_secs: float = 5.0
-    # Seconds a service has to end after its stop before it is killed; Hub.stop() gives this to
-    # its Services as a whole, whose services get the runtime's stop_share of it (0.7)
+    # Seconds an agent has to end after its stop; then its process is killed, a thread left running
     stop_timeout: float = 30.0
 
 
@@ -146,17 +145,18 @@ class Hub:
         1. End the heartbeat service (no more challenges).
         2. Broadcast ShutdownNotice so agents can clean up.
         3. Wait the grace period, or until every agent has unregistered.
-        4. Stop the injected agent services, all at once, within
-           ``stop_timeout``; then clean up after each agent.
+        4. Stop the injected agents, all at once, and clean up after each.
         5. Tear down bus, then the services' runtime.
+
+        Takes at most the grace period, ``stop_timeout`` and a few seconds;
+        up to ``stop_timeout`` more with an agent still starting.
         """
         self._end_heartbeat()
         self._broadcast_shutdown(reason)
 
         self._await_agents_leaving()
 
-        if self._services is not None:
-            self._services.cancel(self._config.stop_timeout).join()
+        self._stop_services()
         for name in list(self._injected):
             try:
                 self.stop_agent(name)  # its service has ended: cleanup only
@@ -167,6 +167,23 @@ class Hub:
         self._services = None
         self._runtime.cancel().join()
         self._lg.info("hub stopped")
+
+    def _stop_services(self) -> None:
+        """End the injected agents' services, all at once, then the Services with what is left."""
+        if self._services is None:
+            return
+        timeout = self._config.stop_timeout
+        runs = []
+        # One by one: a cancel of the Services gives each service only a share of its timeout
+        for name in list(self._injected):
+            try:
+                runs.append(self._services.remove(name, timeout=timeout))
+            except Exception as e:
+                self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
+        for run in runs:
+            if run is not None:
+                run.join()
+        self._services.cancel(timeout).join()  # an agent still starting, too
 
     def _await_agents_leaving(self) -> None:
         """Wait out the grace period, or until every agent has unregistered."""
@@ -182,7 +199,7 @@ class Hub:
         """Remove the heartbeat service and wait until its last round is out."""
         if self._services is None:
             return
-        task = self._services.remove(HeartbeatService.NAME, timeout=self._config.stop_timeout)
+        task = self._services.remove(HeartbeatService.NAME)
         if task is not None:
             task.join()
 

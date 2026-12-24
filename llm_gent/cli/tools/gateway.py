@@ -26,7 +26,7 @@ class GatewayTool(Tool):
         method: str,
         path: str,
         *,
-        timeout: float,
+        timeout: float | httpx.Timeout,
         agent: str | None = None,
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:

@@ -288,7 +288,8 @@ class TestHubShutdown:
 
         calls = [c[0] for c in order.mock_calls]
         assert calls.index("services.remove") < calls.index("bus.broadcast")
-        order.services.remove.assert_called_once_with("hub-heartbeat", timeout=7.0)
+        # No limit given: stop_timeout is the agents'
+        order.services.remove.assert_called_once_with("hub-heartbeat")
         assert calls.index("services.remove().join") < calls.index("bus.broadcast")
 
     def test_stop_with_zero_grace_skips_wait(self, hub):
@@ -298,9 +299,27 @@ class TestHubShutdown:
         hub._bus.broadcast.assert_called_once()
         hub._bus.stop.assert_called_once()
 
-    def test_stop_cancels_the_services_before_cleaning_up_each_agent(self, hub):
-        """stop() stops every agent at once through the Services, bounded by the hub's
-        stop_timeout, then cleans up per agent, the bus, and the runtime last."""
+    def test_stop_gives_every_agent_the_whole_stop_timeout_at_once(self, hub):
+        """Every agent is told to stop before any is waited for, and the Services cancelled last."""
+        order = MagicMock()
+        hub._bus, hub._services = order.bus, order.services
+        hub._injected.update({"agent-1", "agent-2"})
+
+        hub.stop()
+
+        calls = [c[0] for c in order.mock_calls]
+        told = [
+            order.mock_calls.index(call.services.remove(name, timeout=7.0))
+            for name in ("agent-1", "agent-2")
+        ]
+        joined = [
+            i for i, name in enumerate(calls) if name == "services.remove().join" and i > min(told)
+        ]
+        assert max(told) < joined[0]
+        assert joined[1] < calls.index("services.cancel")
+
+    def test_stop_ends_the_services_before_cleaning_up_each_agent(self, hub):
+        """stop() ends every service, then cleans up per agent, the bus, and the runtime last."""
         order = MagicMock()
         hub._bus, hub._services, hub._runtime = order.bus, order.services, order.runtime
         hub._injected.add("agent-1")
@@ -311,7 +330,7 @@ class TestHubShutdown:
         calls = [c[0] for c in order.mock_calls]
         order.services.cancel.assert_called_once_with(7.0)
         cancelled = calls.index("services.cancel().join")
-        assert cancelled < order.mock_calls.index(call.services.remove("agent-1", timeout=7.0))
+        assert cancelled < calls.index("bus.remove_agent_transport")
         assert cancelled < calls.index("bus.stop")
         assert calls[-1] == "runtime.cancel().join"
         assert hub._services is None
@@ -505,7 +524,7 @@ class TestHubStopExtended:
     def test_stop_catches_agent_stop_errors(self, hub, lg):
         """stop() logs warning but continues when stop_agent raises."""
 
-        def remove(name, *, timeout):
+        def remove(name, *, timeout=None):
             if name == "bad-agent":
                 raise RuntimeError("boom")
 

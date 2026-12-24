@@ -3,15 +3,19 @@
 
 """Integration tests for the Hub with real ZMQ bus."""
 
+import signal
+import threading
 from typing import Any
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import Correlator, TaskState
+from appinfra.runtime import Correlator, Target, TaskState
+from appinfra.service import Service
 
 from llm_gent.bus.protocol import RegisterRequest, UnregisterRequest
 from llm_gent.bus.transport import ZMQWorkerBus
 from llm_gent.hub import Hub, HubConfig
+from llm_gent.runtime.service import spawn_agent
 from tests.integration._ports import coordinator_config, start_on_free_ports, worker_config
 from tests.integration._zmq import holds, send_until
 
@@ -140,6 +144,16 @@ def _agent_config(execution: str) -> DotDict:
     return DotDict({"identity": {"name": "svc-agent"}, "execution": execution})
 
 
+class _DeafService(Service):
+    """Runs on past its stop, as an agent in an LLM call does."""
+
+    name = "deaf"
+
+    def run(self) -> None:
+        self.stopping.wait()
+        threading.Event().wait(10.0)  # runs out only if the stop limit does not hold
+
+
 class TestInjectedAgentService:
     """An injected agent runs as a service on the hub's runtime until it is stopped."""
 
@@ -184,6 +198,17 @@ class TestInjectedAgentService:
         assert task.state is TaskState.STOPPED
         assert hub.registry.get("svc-agent") is None
         assert hub._injected == set()
+
+    def test_hub_stop_kills_a_process_agent_past_its_limit(self, hub):
+        hub._config.stop_timeout = 0.05
+        task = spawn_agent(
+            hub._services, _DeafService(), target=Target.ISOLATED, restart=None, stop_timeout=0.05
+        )
+        hub._injected.add("deaf")
+
+        hub.stop()
+
+        assert task.process.detail().exitcode == -signal.SIGKILL
 
     @pytest.mark.parametrize("execution", ["thread", "process"])
     def test_start_agent_returns_once_the_agent_has_registered(self, hub, execution):

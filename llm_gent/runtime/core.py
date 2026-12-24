@@ -33,8 +33,9 @@ class Core:
 
     Spawns each agent as a service of ``services``, an appinfra ``Services``
     the caller owns and stops, and sends each agent requests through the
-    correlator of the agent's ZMQ transport. An agent that has not ended
-    ``stop_timeout`` seconds after its stop is killed.
+    correlator of the agent's ZMQ transport. An agent has ``stop_timeout``
+    seconds to end after its stop; past them its process is killed, a thread
+    left running.
     """
 
     def __init__(

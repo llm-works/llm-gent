@@ -229,7 +229,12 @@ class HubConfigYAML(BaseModel):
     """Seconds in which ``max_restarts`` restarts are counted."""
 
     stop_timeout: float = Field(default=30.0, gt=0)
-    """Seconds an agent has to end after its stop, before it is killed; 0.7 of it as the hub stops."""
+    """Seconds an agent has to end after its stop.
+
+    Past them its process is killed; a thread is left running. A stop over REST is answered
+    only once the agent has ended or its time is up: keep ``server.response_timeout`` higher.
+    A service manager's stop limit for the server should be at least 10 seconds higher, too.
+    """
 
 
 class AgentServerConfig(BaseModel):
