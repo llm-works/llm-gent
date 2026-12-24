@@ -110,7 +110,7 @@ class Hub:
         self._registry = Registry(dead_timeout=config.dead_timeout)
         self._runtime = Runtime(lg)  # started by start()
         self._services: Services | None = None  # started by start()
-        self._injected: set[str] = set()  # names of the agents spawned as services
+        self._injected: set[str] = set()  # names of the injected agents, starting ones too
         self._channels: dict[str, Correlator[Any]] = {}
 
     @property
