@@ -6,7 +6,7 @@
 from unittest.mock import MagicMock, call, patch
 
 import pytest
-from appinfra.runtime import Target
+from appinfra.runtime import Runtime, Target
 from appinfra.service import Config as ServicesConfig
 from appinfra.service import RestartPolicy
 
@@ -47,10 +47,10 @@ def hub(lg):
 
     start() is not called: the services stand in for the ones it would start.
     """
-    config = HubConfig(max_restarts=3, shutdown_grace_secs=0.0)
+    config = HubConfig(max_restarts=3, shutdown_grace_secs=0.0, stop_timeout=7.0)
     h = Hub(lg, config, bus_config=WorkerBusConfig())
     h._bus = MagicMock()
-    h._runtime = MagicMock()
+    h._runtime = MagicMock(spec=Runtime)  # a call it no longer has fails here
     h._services = MagicMock()
     return h
 
@@ -288,7 +288,7 @@ class TestHubShutdown:
 
         calls = [c[0] for c in order.mock_calls]
         assert calls.index("services.remove") < calls.index("bus.broadcast")
-        order.services.remove.assert_called_once_with("hub-heartbeat")
+        order.services.remove.assert_called_once_with("hub-heartbeat", timeout=7.0)
         assert calls.index("services.remove().join") < calls.index("bus.broadcast")
 
     def test_stop_with_zero_grace_skips_wait(self, hub):
@@ -299,7 +299,7 @@ class TestHubShutdown:
         hub._bus.stop.assert_called_once()
 
     def test_stop_cancels_the_services_before_cleaning_up_each_agent(self, hub):
-        """stop() stops every agent at once through the Services, bounded by its
+        """stop() stops every agent at once through the Services, bounded by the hub's
         stop_timeout, then cleans up per agent, the bus, and the runtime last."""
         order = MagicMock()
         hub._bus, hub._services, hub._runtime = order.bus, order.services, order.runtime
@@ -309,10 +309,11 @@ class TestHubShutdown:
         hub.stop()
 
         calls = [c[0] for c in order.mock_calls]
+        order.services.cancel.assert_called_once_with(7.0)
         cancelled = calls.index("services.cancel().join")
-        assert cancelled < order.mock_calls.index(call.services.remove("agent-1"))
+        assert cancelled < order.mock_calls.index(call.services.remove("agent-1", timeout=7.0))
         assert cancelled < calls.index("bus.stop")
-        assert calls[-1] == "runtime.shutdown"
+        assert calls[-1] == "runtime.cancel().join"
         assert hub._services is None
         assert hub.registry.get("agent-1") is None
 
@@ -504,7 +505,7 @@ class TestHubStopExtended:
     def test_stop_catches_agent_stop_errors(self, hub, lg):
         """stop() logs warning but continues when stop_agent raises."""
 
-        def remove(name):
+        def remove(name, *, timeout):
             if name == "bad-agent":
                 raise RuntimeError("boom")
 
@@ -670,7 +671,7 @@ class TestHubStartAgent:
         hub.stop_agent("test-agent")
 
         assert hub._injected == set()
-        hub._services.remove.assert_called_once_with("test-agent")
+        hub._services.remove.assert_called_once_with("test-agent", timeout=7.0)
 
     def test_a_name_already_injected_is_refused_and_its_agent_kept(self, hub):
         """A second start must not overwrite or clean up the running agent's state."""
@@ -817,7 +818,7 @@ class TestHubSpawnService:
         with pytest.raises(RuntimeError, match="setup"):
             hub._spawn_service("agent-1", DotDict({}), None, None)
 
-        hub._services.remove.assert_called_once_with(task.name)
+        hub._services.remove.assert_called_once_with(task.name, timeout=7.0)
 
     def test_before_start_there_is_nothing_to_spawn_on(self, hub):
         from appinfra import DotDict
@@ -853,7 +854,7 @@ class TestHubStopAgent:
 
         hub.stop_agent("agent-1")
 
-        hub._services.remove.assert_called_once_with("agent-1")
+        hub._services.remove.assert_called_once_with("agent-1", timeout=7.0)
         hub._services.remove.return_value.join.assert_called_once()
         assert "agent-1" not in hub._injected
         assert "agent-1" not in hub._channels

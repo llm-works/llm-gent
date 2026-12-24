@@ -33,7 +33,8 @@ class Core:
 
     Spawns each agent as a service of ``services``, an appinfra ``Services``
     the caller owns and stops, and sends each agent requests through the
-    correlator of the agent's ZMQ transport.
+    correlator of the agent's ZMQ transport. An agent that has not ended
+    ``stop_timeout`` seconds after its stop is killed.
     """
 
     def __init__(
@@ -44,6 +45,7 @@ class Core:
         llm_config: Any,
         bus: ZMQCoordinatorBus,
         bus_config: WorkerBusConfig,
+        stop_timeout: float,
         learn_config: Any | None = None,
         variables: dict[str, str] | None = None,
         factory_module: str = "llm_gent.agents.default",
@@ -54,6 +56,7 @@ class Core:
         self._llm_config = llm_config
         self._bus = bus
         self._bus_config = bus_config
+        self._stop_timeout = stop_timeout
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
@@ -226,7 +229,13 @@ class Core:
             variables=self._variables,
             factory_module=config.get("module", self._factory_module),
         )
-        spawn_agent(self._services, service, target=target_of(config), restart=None)
+        spawn_agent(
+            self._services,
+            service,
+            target=target_of(config),
+            restart=None,
+            stop_timeout=self._stop_timeout,
+        )
 
     def _stop_service(self, name: str) -> None:
         """Stop the agent's service and clean up channel/transport.
@@ -236,7 +245,7 @@ class Core:
         """
         runner_error: Exception | None = None
         try:
-            stop_agent(self._services, name)
+            stop_agent(self._services, name, self._stop_timeout)
         except Exception as e:
             runner_error = e
         finally:

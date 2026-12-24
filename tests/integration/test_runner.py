@@ -129,10 +129,8 @@ class TestManagedAgentLoop:
 
     @pytest.fixture
     def runtime(self, test_logger):
-        rt = Runtime(test_logger)
-        rt.start()
-        yield rt
-        rt.shutdown()
+        with Runtime(test_logger) as rt:
+            yield rt
 
     @pytest.mark.parametrize("target", [Target.LOCAL, Target.ISOLATED])
     def test_requests_are_served_and_the_poller_ends_with_the_run(self, runtime, target):
@@ -152,12 +150,8 @@ class TestAgentRunnerService:
 
     @pytest.fixture
     def services(self, test_logger):
-        rt = Runtime(test_logger)
-        rt.start()
-        services = Services.start(rt, ServicesConfig(target=Target.ISOLATED))
-        yield services
-        services.cancel().join()
-        rt.shutdown()
+        with Runtime(test_logger) as rt:
+            yield Services.start(rt, ServicesConfig(target=Target.ISOLATED))
 
     def test_ready_once_registered_and_unregistered_once_removed(self, hub, services, test_logger):
         """It runs where its default_target says, LOCAL, whatever the Services' default."""

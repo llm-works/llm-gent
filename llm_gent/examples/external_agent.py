@@ -56,9 +56,7 @@ class EchoHandler:
 
 def run(lg: Logger, bus_config: WorkerBusConfig) -> None:
     """Join the hub as ``external-dummy`` until the runner stops."""
-    rt = Runtime(lg)
-    rt.start()
-    try:
+    with Runtime(lg) as rt:  # leaving the block stops what still runs
         services = Services.start(rt, ServicesConfig(target=Target.LOCAL))
         runner = AgentRunner(
             lg, EchoHandler(), "external-dummy", bus_config, capabilities=["echo", "demo"]
@@ -73,10 +71,7 @@ def run(lg: Logger, bus_config: WorkerBusConfig) -> None:
         signal.signal(signal.SIGINT, stop)
         signal.signal(signal.SIGTERM, stop)
         task.join()  # until stopped here or by the hub's shutdown notice
-        services.cancel().join()
         print("Unregistered.")
-    finally:
-        rt.shutdown()
 
 
 def main() -> None:

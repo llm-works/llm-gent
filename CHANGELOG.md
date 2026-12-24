@@ -83,6 +83,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is llm-gent's own enum, with the same status strings; the `AgentState` alias is removed.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
+- A stopped agent has the new hub setting `stop_timeout` (default 30 s) to end before it is killed,
+  0.7 of it when the whole hub stops. An agent's start has no time limit. Breaking: `Core` takes
+  `stop_timeout`.
 - `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
   heartbeat runs as a service on its `Services`.
 - Agent runners wait on their bus channel instead of polling it, so a request is handled as it

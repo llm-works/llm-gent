@@ -204,6 +204,7 @@ class HubConfigYAML(BaseModel):
           health_check_interval: 30
           max_restarts: 3
           restart_window: 300
+          stop_timeout: 30
     """
 
     router_port: int = Field(default=5555, ge=1, le=65535)
@@ -226,6 +227,9 @@ class HubConfigYAML(BaseModel):
 
     restart_window: float = Field(default=300.0, gt=0)
     """Seconds in which ``max_restarts`` restarts are counted."""
+
+    stop_timeout: float = Field(default=30.0, gt=0)
+    """Seconds an agent has to end after its stop, before it is killed; 0.7 of it as the hub stops."""
 
 
 class AgentServerConfig(BaseModel):
