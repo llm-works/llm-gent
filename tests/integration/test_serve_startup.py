@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from appinfra import DotDict
+from appinfra.app.core.shutdown import ShutdownManager
 
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.hub import Hub
@@ -19,17 +20,25 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.fixture
-def harmless_sigterm() -> Generator[None]:
-    """Keep a SIGTERM that nothing handles from ending the test run."""
-    previous = signal.signal(signal.SIGTERM, MagicMock())
+def app_signal_handlers() -> Generator[None]:
+    """The signal handlers an appinfra App has in place when it runs a tool."""
+    manager = ShutdownManager()
+    manager.register_signal_handlers()
     yield
-    signal.signal(signal.SIGTERM, previous)
+    manager.restore_signal_handlers()
 
 
-@pytest.mark.usefixtures("harmless_sigterm")
+@pytest.mark.usefixtures("app_signal_handlers")
 def test_sigterm_while_agents_start_stops_the_hub(monkeypatch):
-    """The hub is stopped, so no agent process is left behind, and the server never starts."""
+    """The hub's stop runs to its end, a second SIGTERM or not, and the server never starts."""
     hub = MagicMock(spec=Hub)
+    stopped = MagicMock()
+
+    def stop() -> None:
+        signal.raise_signal(signal.SIGTERM)
+        stopped()
+
+    hub.stop.side_effect = stop
     run_server = MagicMock()
     monkeypatch.setattr(ServeTool, "app", SimpleNamespace(config=DotDict({})))
     monkeypatch.setattr(ServeTool, "_apply_cli_overrides", MagicMock())
@@ -39,9 +48,8 @@ def test_sigterm_while_agents_start_stops_the_hub(monkeypatch):
     monkeypatch.setattr(ServeTool, "_log_startup", MagicMock())
     monkeypatch.setattr(ServeTool, "_run_server", run_server)
 
-    with pytest.raises(SystemExit) as exit_info:
+    with pytest.raises(KeyboardInterrupt):
         ServeTool().run()
 
-    assert exit_info.value.code == 128 + signal.SIGTERM
-    hub.stop.assert_called_once_with()
+    stopped.assert_called_once_with()
     run_server.assert_not_called()

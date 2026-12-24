@@ -336,6 +336,24 @@ class TestHubShutdown:
         assert hub._services is None
         assert hub.registry.get("agent-1") is None
 
+    def test_stop_ends_an_agent_still_starting_with_the_others(self, hub):
+        """Its start was interrupted by a signal: stop() ends it as any agent, and cleans up."""
+        from appinfra import DotDict
+
+        services = hub._services
+        with (
+            patch.object(hub, "_create_channel"),
+            patch.object(hub, "_spawn_service", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            hub.start_agent("agent-1", DotDict({}))
+
+        hub.stop()
+
+        removed = services.mock_calls.index(call.remove("agent-1", timeout=7.0))
+        assert removed < services.mock_calls.index(call.cancel(7.0))
+        assert hub.registry.get("agent-1") is None
+
 
 class TestHubAskFeedback:
     """Tests for ask/feedback via channels."""
@@ -761,6 +779,7 @@ class TestHubStartAgent:
             mock_cleanup.assert_called_once_with("bad-agent")
             # Agent should be unregistered after failure
             assert hub.registry.get("bad-agent") is None
+            assert hub._injected == set()
 
     def test_start_agent_cleanup_on_channel_failure(self, hub):
         """start_agent cleans up on channel creation failure."""

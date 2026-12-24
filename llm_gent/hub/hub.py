@@ -148,8 +148,7 @@ class Hub:
         4. Stop the injected agents, all at once, and clean up after each.
         5. Tear down bus, then the services' runtime.
 
-        Takes at most the grace period, ``stop_timeout`` and a few seconds;
-        up to ``stop_timeout`` more with an agent still starting.
+        Takes at most the grace period, ``stop_timeout`` and a few seconds.
         """
         self._end_heartbeat()
         self._broadcast_shutdown(reason)
@@ -169,7 +168,7 @@ class Hub:
         self._lg.info("hub stopped")
 
     def _stop_services(self) -> None:
-        """End the injected agents' services, all at once, then the Services with what is left."""
+        """End the injected agents' services, all at once, then the Services."""
         if self._services is None:
             return
         timeout = self._config.stop_timeout
@@ -183,7 +182,7 @@ class Hub:
         for run in runs:
             if run is not None:
                 run.join()
-        self._services.cancel(timeout).join()  # an agent still starting, too
+        self._services.cancel(timeout).join()
 
     def _await_agents_leaving(self) -> None:
         """Wait out the grace period, or until every agent has unregistered."""
@@ -251,16 +250,17 @@ class Hub:
             raise ValueError(f"agent name {name} is taken")
         config["name"] = name
         entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
+        self._injected.add(name)  # before its start, so a stop() meanwhile ends it with the others
 
         self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
             self._create_channel(name)
             self._spawn_service(name, config, llm_config, learn_config)
         except Exception:
+            self._injected.discard(name)
             self._cleanup_agent_resources(name)
             self._registry.unregister(name)
             raise
-        self._injected.add(name)
 
         self._lg.info("agent started", extra={"agent": name})
         return entry

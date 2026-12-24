@@ -76,8 +76,6 @@ class ServeTool(Tool):
         hub.start()
 
         try:
-            # Its default action would skip the finally below; _run_server() sets its own handler
-            signal.signal(signal.SIGTERM, _exit_on_signal)
             self._start_agents(hub, config)
             self._log_startup(config, hub)
             self._run_server(config, hub)
@@ -443,11 +441,6 @@ class ServeTool(Tool):
             config.server.host = self.args.host
         if self.args.port:
             config.server.port = self.args.port
-
-
-def _exit_on_signal(signum: int, frame: Any) -> None:
-    """Raise SystemExit with the exit code a shell reports for the signal."""
-    raise SystemExit(128 + signum)
 
 
 def _forward(hub: Hub, req: AskAgentRequest) -> Iterator[BusResponse]:

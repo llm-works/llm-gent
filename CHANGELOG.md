@@ -131,10 +131,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passed the IPC channel the request id where it takes the request.
 - `Hub.start_agent()` returns once the agent has registered, so an ask right after it reaches the
   agent, and refuses a name already running instead of taking down the agent that holds it.
-- `llm-gent serve` stops its agents on a SIGTERM that arrives while they are starting; before, it
-  exited at once and left their processes running.
-- `llm-gent stop` waits for the gateway's reply instead of reporting a failed connection after 30 s,
-  and `serve` applies `server.response_timeout`; before, a route always waited 60 s for the hub.
+- `llm-gent stop` waits for the gateway's reply instead of reporting a failed connection after 30 s.
+- `llm-gent serve` applies `server.response_timeout` to a route's wait for the hub, before always
+  60 s; an agent still has 60 s to answer an ask.
 
 ## [0.4.1] - 2026-11-01
 
