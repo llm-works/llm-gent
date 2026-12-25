@@ -4,7 +4,8 @@
 """Structured output for a plain LLM call: the schema instruction, and parsing the reply.
 
 :meth:`~llm_gent.core.llm.caller.Caller.chat` with ``output_schema=`` adds
-the instruction to the request's system message, asks for a JSON object, and
+the instruction to the request's system message, sends the schema as the
+response format, and
 validates the reply against the schema after cleaning the usual model
 quirks (code fences, trailing text) with :class:`JSONCleaner`.
 """
@@ -12,6 +13,7 @@ quirks (code fences, trailing text) with :class:`JSONCleaner`.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from appinfra.log import Logger
@@ -21,8 +23,19 @@ from .backend import StructuredOutputError
 from .json_cleaner import JSONCleaner
 
 
-RESPONSE_FORMAT: dict[str, Any] = {"response_format": {"type": "json_object"}}
-"""The request body that asks the backend for a JSON object."""
+_NAME_INVALID = re.compile(r"[^a-zA-Z0-9_-]")
+
+
+def response_format(schema: type[BaseModel]) -> dict[str, Any]:
+    """The request body that asks the backend for JSON matching ``schema``."""
+    # OpenAI allows names matching ^[a-zA-Z0-9_-]{1,64}$; a generic model is named "Box[str]".
+    name = _NAME_INVALID.sub("_", schema.__name__)[:64]
+    return {
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": name, "schema": schema.model_json_schema()},
+        }
+    }
 
 
 def with_schema_instruction(

@@ -58,6 +58,7 @@ def core(lg, services, registry, bus):
         llm_config=DotDict({"model": "test"}),
         bus=bus,
         bus_config=WorkerBusConfig(),
+        stop_timeout=7.0,
     )
 
 
@@ -131,7 +132,7 @@ class TestCoreStart:
 
         core.start("test-agent")
 
-        services.remove.assert_called_once_with(task.name)
+        services.remove.assert_called_once_with(task.name, timeout=7.0)
         assert "test-agent" not in core._channels
         bus.remove_agent_transport.assert_called_once_with("test-agent")
 
@@ -165,7 +166,7 @@ class TestCoreStop:
         info = core.stop("test-agent")
 
         assert info.status == State.STOPPED.value
-        services.remove.assert_called_once_with("test-agent")
+        services.remove.assert_called_once_with("test-agent", timeout=7.0)
         services.remove.return_value.join.assert_called_once_with()
         services.remove.return_value.kill.assert_not_called()
         bus.remove_agent_transport.assert_called_with("test-agent")

@@ -78,11 +78,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub`/`Core` ask
   pass the agent's own `ask` keywords; `Handler.on_ask` takes them and `on_step`.
 - Breaking: injected agents run as services of an appinfra `Services`, `execution: process` in a
-  process of their own (`Target.ISOLATED`). `Core` takes the `Services` it spawns them on, and
-  `ManagedAgentRunner` the service's `stopping` signal (`StopSignal`). `llm_gent.runtime.State`
-  is llm-gent's own enum, with the same status strings; the `AgentState` alias is removed.
+  process of their own (`Target.ISOLATED`). `Core` requires the `Services` it spawns them on and a
+  `stop_timeout`, `ManagedAgentRunner` the `service` it runs in.
+  `llm_gent.runtime.State` is llm-gent's own enum, with the same status strings; the `AgentState`
+  alias is removed.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
+- A stopped agent has the new hub setting `stop_timeout` (default 30 s) to end; then its process is
+  killed, a thread left running. An agent's start has no time limit.
 - `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
   heartbeat runs as a service on its `Services`.
 - Agent runners wait on their bus channel instead of polling it, so a request is handled as it
@@ -94,7 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   negative, NaN or infinite interval fails the agent's start with `ValueError`.
 - Breaking: `AgentRunner` is an appinfra `Service`: `services.spawn(runner).wait_ready()` returns
   once it is registered, and `task.join()` replaces the blocking `run()`, now the service's run.
-  `start()` and `stop()` are removed; `request_shutdown()` ends a live run, `remove()` the service.
+  `start()` and `stop()` are removed: `request_shutdown()` or `remove()` ends the service.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;
@@ -121,10 +124,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `GROUP BY` error: the count kept the listing's `ORDER BY`.
 - Structured output keeps a reply that already matches the schema; a schema with defaulted fields
   no longer has a valid reply unwrapped into an invalid one.
+- Structured output (`output_schema=`) sends the schema as a `json_schema` response format instead
+  of asking for any JSON object, so it works on Anthropic backends and is enforced where supported.
+  Anthropic refuses a schema with a `dict` field.
 - The serve API's routes failed every request with "Request must have an 'id' attribute": they
   passed the IPC channel the request id where it takes the request.
 - `Hub.start_agent()` returns once the agent has registered, so an ask right after it reaches the
   agent, and refuses a name already running instead of taking down the agent that holds it.
+- `llm-gent stop` waits for the gateway's reply instead of reporting a failed connection after 30 s.
+- `llm-gent serve` applies `server.response_timeout` to a route's wait for the hub, before always
+  60 s; an agent still has 60 s to answer an ask.
 
 ## [0.4.1] - 2026-11-01
 

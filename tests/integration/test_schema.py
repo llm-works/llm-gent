@@ -12,7 +12,8 @@ in the presence of that state.
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager
 
 import pytest
 import sqlalchemy
@@ -20,6 +21,7 @@ from alembic import command
 from appinfra.db.pg import PG
 from appinfra.log import Logger
 from sqlalchemy import text
+from sqlalchemy.orm import DeclarativeBase
 
 from llm_gent.schema import (
     _VERSION_TABLE_NAME,
@@ -31,16 +33,30 @@ from llm_gent.schema import (
 pytestmark = pytest.mark.integration
 
 
+class _NoTables(DeclarativeBase):
+    """Declares nothing: a schema made from it is empty."""
+
+
 @pytest.fixture
-def pg_with_fake_kelt(pg_isolated: PG, pg_test_logger: Logger) -> Generator[PG, None, None]:
+def pg_empty(pg_migrate_factory: Callable[..., AbstractContextManager[PG]]) -> Iterator[PG]:
+    """A PG on an empty schema of this test's own.
+
+    ``pg_isolated``'s schema is the worker's, where other tests run kelt's migrations.
+    """
+    with pg_migrate_factory(_NoTables) as pg:
+        yield pg
+
+
+@pytest.fixture
+def pg_with_fake_kelt(pg_empty: PG) -> PG:
     """A schema-isolated PG with a pre-planted ``alembic_version_kelt`` row.
 
     Simulates a database where llm-kelt was migrated first; llm-gent's
     :meth:`SchemaManager.ensure_schema` must run on top of that without
     touching the kelt bookkeeping row.
     """
-    schema = pg_isolated._schema_mgr.schema
-    with pg_isolated.session() as session:
+    schema = pg_empty._schema_mgr.schema
+    with pg_empty.session() as session:
         session.execute(
             text(
                 f'CREATE TABLE IF NOT EXISTS "{schema}".alembic_version_kelt '
@@ -53,8 +69,7 @@ def pg_with_fake_kelt(pg_isolated: PG, pg_test_logger: Logger) -> Generator[PG, 
                 f"VALUES ('fake-kelt-006') ON CONFLICT DO NOTHING"
             )
         )
-    yield pg_isolated
-    # Cleanup happens via pg_isolated's schema drop; nothing to undo here.
+    return pg_empty
 
 
 class TestKeltCoexistence:
@@ -136,23 +151,23 @@ def _at_001(pg: PG, lg: Logger) -> SchemaManager:
 
 class TestUpgrade:
     def test_upgrade_from_001_replaces_the_history_tables(
-        self, pg_isolated: PG, pg_test_logger: Logger
+        self, pg_empty: PG, pg_test_logger: Logger
     ) -> None:
         """A database at revision 001 upgrades in-process to the appinfra.cas tables."""
-        mgr = _at_001(pg_isolated, pg_test_logger)
-        assert {"gent_flow_name", "gent_flow_object", "gent_flow_ref"} <= _tables(pg_isolated)
+        mgr = _at_001(pg_empty, pg_test_logger)
+        assert {"gent_flow_name", "gent_flow_object", "gent_flow_ref"} <= _tables(pg_empty)
         assert mgr.get_status().state == SchemaState.NEEDS_UPGRADE
 
         assert mgr.ensure_schema().state == SchemaState.CURRENT
-        tables = _tables(pg_isolated)
+        tables = _tables(pg_empty)
         assert {"gent_cas_object", "gent_cas_ref"} <= tables
         assert not tables & {"gent_flow_name", "gent_flow_object", "gent_flow_ref"}
 
     def test_upgrade_runs_on_the_managers_engine(
-        self, pg_isolated: PG, pg_test_logger: Logger, monkeypatch: pytest.MonkeyPatch
+        self, pg_empty: PG, pg_test_logger: Logger, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         """env.py builds no engine of its own; the upgrade runs on the manager's connection."""
-        mgr = _at_001(pg_isolated, pg_test_logger)
+        mgr = _at_001(pg_empty, pg_test_logger)
 
         def no_engine(*args: object, **kwargs: object) -> None:
             raise AssertionError("the upgrade built its own engine")

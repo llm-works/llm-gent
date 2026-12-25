@@ -68,6 +68,8 @@ class HubConfig:
     max_restarts: int = 3
     restart_window: float = 300.0
     shutdown_grace_secs: float = 5.0
+    # Seconds an agent has to end after its stop; then its process is killed, a thread left running
+    stop_timeout: float = 30.0
 
 
 class Hub:
@@ -108,7 +110,7 @@ class Hub:
         self._registry = Registry(dead_timeout=config.dead_timeout)
         self._runtime = Runtime(lg)  # started by start()
         self._services: Services | None = None  # started by start()
-        self._injected: set[str] = set()  # names of the agents spawned as services
+        self._injected: set[str] = set()  # names of the injected agents, starting ones too
         self._channels: dict[str, Correlator[Any]] = {}
 
     @property
@@ -143,17 +145,17 @@ class Hub:
         1. End the heartbeat service (no more challenges).
         2. Broadcast ShutdownNotice so agents can clean up.
         3. Wait the grace period, or until every agent has unregistered.
-        4. Stop the injected agent services, all at once, within the
-           Services' stop_timeout; then clean up after each agent.
+        4. Stop the injected agents, all at once, and clean up after each.
         5. Tear down bus, then the services' runtime.
+
+        Takes at most the grace period, ``stop_timeout`` and a few seconds.
         """
         self._end_heartbeat()
         self._broadcast_shutdown(reason)
 
         self._await_agents_leaving()
 
-        if self._services is not None:
-            self._services.cancel().join()
+        self._stop_services()
         for name in list(self._injected):
             try:
                 self.stop_agent(name)  # its service has ended: cleanup only
@@ -162,8 +164,25 @@ class Hub:
 
         self._bus.stop()
         self._services = None
-        self._runtime.shutdown()
+        self._runtime.cancel().join()
         self._lg.info("hub stopped")
+
+    def _stop_services(self) -> None:
+        """End the injected agents' services, all at once, then the Services."""
+        if self._services is None:
+            return
+        timeout = self._config.stop_timeout
+        runs = []
+        # One by one: a cancel of the Services gives each service only a share of its timeout
+        for name in list(self._injected):
+            try:
+                runs.append(self._services.remove(name, timeout=timeout))
+            except Exception as e:
+                self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
+        for run in runs:
+            if run is not None:
+                run.join()
+        self._services.cancel(timeout).join()
 
     def _await_agents_leaving(self) -> None:
         """Wait out the grace period, or until every agent has unregistered."""
@@ -179,7 +198,7 @@ class Hub:
         """Remove the heartbeat service and wait until its last round is out."""
         if self._services is None:
             return
-        task = self._services.remove(HeartbeatService.NAME)  # bounded by stop_timeout
+        task = self._services.remove(HeartbeatService.NAME)
         if task is not None:
             task.join()
 
@@ -231,15 +250,17 @@ class Hub:
             raise ValueError(f"agent name {name} is taken")
         config["name"] = name
         entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
+        self._injected.add(name)  # before its start, so a stop() meanwhile ends it with the others
 
+        self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
             self._create_channel(name)
             self._spawn_service(name, config, llm_config, learn_config)
         except Exception:
+            self._injected.discard(name)
             self._cleanup_agent_resources(name)
             self._registry.unregister(name)
             raise
-        self._injected.add(name)
 
         self._lg.info("agent started", extra={"agent": name})
         return entry
@@ -283,7 +304,13 @@ class Hub:
             max_restarts=self._config.max_restarts,
             window=self._config.restart_window,
         )
-        return spawn_agent(self._started_services(), make, target=target_of(config), restart=policy)
+        return spawn_agent(
+            self._started_services(),
+            make,
+            target=target_of(config),
+            restart=policy,
+            stop_timeout=self._config.stop_timeout,
+        )
 
     def _started_services(self) -> Services:
         """The hub's services; RuntimeError before start() or after stop()."""
@@ -301,7 +328,7 @@ class Hub:
         self._injected.discard(name)
         try:
             if injected:
-                stop_agent(self._started_services(), name)
+                stop_agent(self._started_services(), name, self._config.stop_timeout)
         finally:
             self._cleanup_agent_resources(name)
             was_registered = self._registry.unregister(name)

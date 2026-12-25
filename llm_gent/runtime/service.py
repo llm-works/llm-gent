@@ -45,35 +45,37 @@ def spawn_agent(
     *,
     target: Target,
     restart: RestartPolicy | None,
+    stop_timeout: float,
 ) -> ServiceTask:
-    """Spawn an agent service on ``services`` and wait until it runs.
+    """Spawn an agent service on ``services`` and wait, without a limit, until it runs.
 
     ``service`` is the service, or a factory that makes one for each run.
+    ``stop_timeout`` bounds its removal after a failed start.
 
     Raises:
         DuplicateServiceError: Another service holds the name; it runs on.
-        NotReadyError: The agent did not run, e.g. caused by a ``SetupError``,
-            or ``StartTimeoutError`` past the Services' ``start_timeout``; it
-            has left ``services`` by then.
+        NotReadyError: The agent did not run, e.g. caused by a ``SetupError``;
+            it has left ``services`` by then.
     """
     task = services.spawn(service, target=target, restart=restart)
     assert task.name is not None, "a service's task is named after it"
     try:
-        task.wait_ready()  # bounded by the Services' start_timeout
+        task.wait_ready()  # no timeout: it could not tell a slow start from a hung one
     except DuplicateServiceError:
         raise  # refused before it started: the name is another service's
     except Exception:
-        stop_agent(services, task.name)  # drops a restart due, too
+        stop_agent(services, task.name, stop_timeout)  # drops a restart due, too
         raise
     return task
 
 
-def stop_agent(services: Services, name: str) -> None:
+def stop_agent(services: Services, name: str, timeout: float) -> None:
     """End agent service ``name`` for good and wait until its run has ended.
 
-    A run that has not ended within the Services' ``stop_timeout`` is killed.
+    Past ``timeout`` seconds its process is killed; a thread is left running.
     """
-    task = services.remove(name)  # cancels, then kills past Config.stop_timeout
+    # Given here, not left to the runtime's stop_timeout: the runtime may be shared
+    task = services.remove(name, timeout=timeout)
     if task is not None:
         task.join()
 
@@ -131,7 +133,7 @@ class AgentService(Service):
                 lg=self._lg,
                 agent=self._agent,
                 bus_config=self._bus_config,
-                stopping=self.stopping,
+                service=self,
                 schedule_interval=schedule_interval,
             )
             self._runner.connect()  # ready once registered: the hub can route to it

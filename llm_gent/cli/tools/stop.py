@@ -6,6 +6,7 @@
 import argparse
 from typing import Any
 
+import httpx
 from appinfra.app.tools import ToolConfig
 
 from .gateway import GatewayTool
@@ -27,7 +28,9 @@ class StopTool(GatewayTool):
 
     def run(self, **kwargs: Any) -> int:
         name = self.args.name
-        data = self._request("POST", f"/agents/{name}/stop", timeout=30.0, agent=name)
+        # The gateway limits its wait for the agent to end, by settings not known here
+        timeout = httpx.Timeout(10.0, read=None)
+        data = self._request("POST", f"/agents/{name}/stop", timeout=timeout, agent=name)
         if data is None:
             return 1
 

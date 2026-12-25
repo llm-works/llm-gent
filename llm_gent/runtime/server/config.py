@@ -204,6 +204,7 @@ class HubConfigYAML(BaseModel):
           health_check_interval: 30
           max_restarts: 3
           restart_window: 300
+          stop_timeout: 30
     """
 
     router_port: int = Field(default=5555, ge=1, le=65535)
@@ -226,6 +227,14 @@ class HubConfigYAML(BaseModel):
 
     restart_window: float = Field(default=300.0, gt=0)
     """Seconds in which ``max_restarts`` restarts are counted."""
+
+    stop_timeout: float = Field(default=30.0, gt=0)
+    """Seconds an agent has to end after its stop.
+
+    Past them its process is killed; a thread is left running. A stop over REST is answered
+    only once the agent has ended or its time is up: keep ``server.response_timeout`` higher.
+    A service manager's stop limit for the server should be at least 10 seconds higher, too.
+    """
 
 
 class AgentServerConfig(BaseModel):

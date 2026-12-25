@@ -149,6 +149,7 @@ class ServeTool(Tool):
             health_check_interval=hub_yaml.health_check_interval,
             max_restarts=hub_yaml.max_restarts,
             restart_window=hub_yaml.restart_window,
+            stop_timeout=hub_yaml.stop_timeout,
         )
 
     def _log_startup(self, config: AgentServerConfig, hub: Hub) -> None:
@@ -193,11 +194,7 @@ class ServeTool(Tool):
             do_shutdown()
 
     def _install_signal_handlers(self, do_shutdown: Callable[[], None]) -> None:
-        """Install signal handlers for graceful shutdown.
-
-        Note: do_shutdown() calls core.shutdown() which uses bounded timeouts
-        (5s graceful + 2s terminate + kill) per agent, so this won't hang indefinitely.
-        """
+        """Have SIGTERM and SIGINT call ``do_shutdown``, bounded as ``Hub.stop()`` is."""
 
         def shutdown_handler(signum: int, frame: Any) -> None:
             self.lg.info("shutdown signal received")
@@ -218,6 +215,7 @@ class ServeTool(Tool):
             ServerBuilder(self.lg, "agent-gateway")
             .with_config(config.server)
             .subprocess.with_ipc()
+            .with_response_timeout(config.server.response_timeout)
             .done()
             .routes.with_router(Lazy("llm_gent.runtime.server.management:create_management_routes"))
             .done()
