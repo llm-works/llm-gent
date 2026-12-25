@@ -232,7 +232,7 @@ class TestInjectedAgentService:
         hub.start_agent("svc-agent", _agent_config(execution) | {"module": __name__})
         task = hub._services.current("svc-agent", timeout=1.0)
 
-        hub._broadcast_shutdown("test")
+        send_until(lambda: hub._broadcast_shutdown("test"), lambda wait: task.join(timeout=wait))
 
         assert hub._services.current("svc-agent", after=task, timeout=10.0) is None
         assert task.state is TaskState.FAILED  # by its own error, not cancelled
