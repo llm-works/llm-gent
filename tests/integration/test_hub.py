@@ -9,9 +9,11 @@ from typing import Any
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import Correlator, Target, TaskState
+from appinfra.runtime import Correlator, Target, TaskState, this_task
 from appinfra.service import Service
 
+from llm_gent.agents.default import Agent
+from llm_gent.agents.default import Factory as DefaultFactory
 from llm_gent.bus.protocol import RegisterRequest, UnregisterRequest
 from llm_gent.bus.transport import ZMQWorkerBus
 from llm_gent.hub import Hub, HubConfig
@@ -154,6 +156,20 @@ class _DeafService(Service):
         threading.Event().wait(10.0)  # runs out only if the stop limit does not hold
 
 
+class _FailsOnItsStop(Agent):
+    """An agent whose own loop raises once it is told to stop."""
+
+    def run(self) -> None:
+        this_task().stop.wait()
+        raise RuntimeError("failed after its stop")
+
+
+class Factory(DefaultFactory):
+    """Makes this module one that an agent's config can name."""
+
+    agent_class = _FailsOnItsStop
+
+
 class TestInjectedAgentService:
     """An injected agent runs as a service on the hub's runtime until it is stopped."""
 
@@ -209,6 +225,17 @@ class TestInjectedAgentService:
         hub.stop()
 
         assert task.process.detail().exitcode == -signal.SIGKILL
+
+    @pytest.mark.parametrize("execution", ["thread", "process"])
+    def test_an_agent_failing_after_the_shutdown_notice_is_not_restarted(self, hub, execution):
+        """The notice ends the agent for good, though the hub restarts one that failed."""
+        hub.start_agent("svc-agent", _agent_config(execution) | {"module": __name__})
+        task = hub._services.current("svc-agent", timeout=1.0)
+
+        hub._broadcast_shutdown("test")
+
+        assert hub._services.current("svc-agent", after=task, timeout=10.0) is None
+        assert task.state is TaskState.FAILED  # by its own error, not cancelled
 
     @pytest.mark.parametrize("execution", ["thread", "process"])
     def test_start_agent_returns_once_the_agent_has_registered(self, hub, execution):

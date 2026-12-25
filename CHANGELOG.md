@@ -79,7 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   pass the agent's own `ask` keywords; `Handler.on_ask` takes them and `on_step`.
 - Breaking: injected agents run as services of an appinfra `Services`, `execution: process` in a
   process of their own (`Target.ISOLATED`). `Core` requires the `Services` it spawns them on and a
-  `stop_timeout`, `ManagedAgentRunner` the service's `stopping` signal (`StopSignal`).
+  `stop_timeout`, `ManagedAgentRunner` the `service` it runs in.
   `llm_gent.runtime.State` is llm-gent's own enum, with the same status strings; the `AgentState`
   alias is removed.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
@@ -97,7 +97,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   negative, NaN or infinite interval fails the agent's start with `ValueError`.
 - Breaking: `AgentRunner` is an appinfra `Service`: `services.spawn(runner).wait_ready()` returns
   once it is registered, and `task.join()` replaces the blocking `run()`, now the service's run.
-  `start()` and `stop()` are removed; `request_shutdown()` ends a live run, `remove()` the service.
+  `start()` and `stop()` are removed: `request_shutdown()` or `remove()` ends the service.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;

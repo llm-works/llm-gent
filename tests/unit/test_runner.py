@@ -61,11 +61,28 @@ def bus_config():
     return WorkerBusConfig()
 
 
+class StubService(Service):
+    """A service whose run has begun, on no runtime; it notes that it was retired."""
+
+    name = "stub"
+
+    def __init__(self) -> None:
+        self.stopping = StopSignal()
+        self.retired = False
+
+    def run(self) -> None:
+        """Nothing: the tests drive the runner themselves."""
+
+    def retire(self) -> None:
+        self.retired = True
+        self.stopping.set()
+
+
 @pytest.fixture
 def managed_runner(mock_agent, bus_config):
     """Create ManagedAgentRunner (not connected to bus)."""
     lg = MagicMock()
-    return ManagedAgentRunner(lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal())
+    return ManagedAgentRunner(lg=lg, agent=mock_agent, bus_config=bus_config, service=StubService())
 
 
 class MockHandler:
@@ -116,6 +133,7 @@ def ext_runner(handler, bus_config):
         metadata={"version": "1.0"},
     )
     runner.stopping = StopSignal()  # appinfra sets it as a run begins
+    runner.retire = MagicMock(side_effect=runner.stopping.set)  # works in a run only
     return runner
 
 
@@ -194,9 +212,8 @@ class TestRunningProperty:
         """Runner is not stopped initially (its signal is not set)."""
         assert ext_runner._running is True
 
-    def test_request_shutdown_sets_the_signal(self, ext_runner):
+    def test_running_false_once_shut_down(self, ext_runner):
         ext_runner.request_shutdown()
-        assert ext_runner._stop.is_set()
         assert ext_runner._running is False
 
 
@@ -600,7 +617,7 @@ class TestManagedAgentRunner:
         """Runner initializes with bus config."""
         lg = MagicMock()
         runner = ManagedAgentRunner(
-            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal()
+            lg=lg, agent=mock_agent, bus_config=bus_config, service=StubService()
         )
 
         assert runner._agent is mock_agent
@@ -614,7 +631,7 @@ class TestManagedAgentRunner:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=60.0,
         )
 
@@ -627,7 +644,7 @@ class TestManagedAgentRunner:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=0,
         )
 
@@ -635,19 +652,19 @@ class TestManagedAgentRunner:
 
 
 class TestManagedAgentRunnerStopping:
-    """The service's signal stops the runner's loops."""
+    """The service's signal stops the runner's loops; a shutdown retires the service."""
 
-    def _runner(self, mock_agent, bus_config, stopping):
+    def _runner(self, mock_agent, bus_config, service):
         return ManagedAgentRunner(
-            lg=MagicMock(), agent=mock_agent, bus_config=bus_config, stopping=stopping
+            lg=MagicMock(), agent=mock_agent, bus_config=bus_config, service=service
         )
 
     def test_stops_running_once_the_signal_is_set(self, mock_agent, bus_config):
-        stopping = StopSignal()
-        runner = self._runner(mock_agent, bus_config, stopping)
+        service = StubService()
+        runner = self._runner(mock_agent, bus_config, service)
         assert runner._running is True
 
-        stopping.set()
+        service.stopping.set()
 
         assert runner._running is False
 
@@ -660,31 +677,33 @@ class TestManagedAgentRunnerStopping:
         ],
         ids=["request_shutdown", "notice", "request"],
     )
-    def test_a_shutdown_sets_the_services_signal(self, mock_agent, bus_config, stop):
-        """The run returns with stopping set: appinfra does not restart it."""
-        stopping = StopSignal()
-        runner = self._runner(mock_agent, bus_config, stopping)
+    def test_a_shutdown_retires_the_service(self, mock_agent, bus_config, stop):
+        """Setting its signal alone would leave the restart policy in force."""
+        service = StubService()
+        runner = self._runner(mock_agent, bus_config, service)
 
         stop(runner)
 
-        assert stopping.is_set()
+        assert service.retired
 
     def test_framework_loop_waits_on_the_signal(self, mock_agent, bus_config):
         """A wait for a request ends on the signal; the loop then ends before waiting again."""
-        stopping = StopSignal()
-        runner = self._runner(mock_agent, bus_config, stopping)
+        service = StubService()
+        runner = self._runner(mock_agent, bus_config, service)
 
-        with patch.object(runner, "_serve_next", side_effect=lambda *_: stopping.set()) as poll:
+        with patch.object(
+            runner, "_serve_next", side_effect=lambda *_: service.stopping.set()
+        ) as poll:
             runner._run_framework_loop()
 
-        poll.assert_called_once_with(None, stopping)  # message-only: no bound
+        poll.assert_called_once_with(None, service.stopping)  # message-only: no bound
 
     def test_framework_loop_waits_until_the_next_cycle(self, mock_agent, bus_config):
         runner = ManagedAgentRunner(
             lg=MagicMock(),
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=60.0,
         )
         runner._ticker = MagicMock()
@@ -702,16 +721,16 @@ class TestManagedAgentRunnerStopping:
         mock_agent.run_once.assert_called_once()
 
     def test_no_cycle_runs_once_stopped_during_the_wait(self, mock_agent, bus_config):
-        stopping = StopSignal()
+        service = StubService()
         runner = ManagedAgentRunner(
             lg=MagicMock(),
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=stopping,
+            service=service,
             schedule_interval=0,
         )
 
-        with patch.object(runner, "_serve_next", side_effect=lambda *_: stopping.set()):
+        with patch.object(runner, "_serve_next", side_effect=lambda *_: service.stopping.set()):
             runner._run_framework_loop()
 
         mock_agent.run_once.assert_not_called()
@@ -781,7 +800,7 @@ class TestManagedAgentLoop:
     def test_the_run_fails_with_the_serving_error(
         self, managed_runner, mock_agent, task, scope_cls
     ):
-        """Once agent.run() returns, a failure to serve fails the run; stopping stays unset."""
+        """Once agent.run() returns, a failure to serve fails the run; the service lives on."""
         error = ChanClosedError()
         task.stop = StopSignal()
 
@@ -796,7 +815,7 @@ class TestManagedAgentLoop:
             managed_runner._run_agent_loop()
 
         assert raised.value is error
-        assert not managed_runner._stop.is_set()  # a stopped run is never restarted
+        assert not managed_runner._service.retired  # so that it can be restarted
 
 
 class TestManagedLifecycle:
@@ -828,7 +847,7 @@ class TestManagedGetStats:
         mock_agent.cycle_count = 42
         lg = MagicMock()
         runner = ManagedAgentRunner(
-            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal()
+            lg=lg, agent=mock_agent, bus_config=bus_config, service=StubService()
         )
 
         stats = runner._get_stats()
@@ -863,7 +882,7 @@ class TestManagedRunLoop:
         mock_agent.run = MagicMock()  # Agent has a run() method
         lg = MagicMock()
         runner = ManagedAgentRunner(
-            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal()
+            lg=lg, agent=mock_agent, bus_config=bus_config, service=StubService()
         )
 
         with patch.object(runner, "_run_agent_loop") as mock_agent_loop:
@@ -875,7 +894,7 @@ class TestManagedRunLoop:
         del mock_agent.run  # Remove run attribute
         lg = MagicMock()
         runner = ManagedAgentRunner(
-            lg=lg, agent=mock_agent, bus_config=bus_config, stopping=StopSignal()
+            lg=lg, agent=mock_agent, bus_config=bus_config, service=StubService()
         )
 
         with patch.object(runner, "_run_framework_loop") as mock_fw_loop:
@@ -892,7 +911,7 @@ class TestManagedRequestHandling:
             success=True, content="Test answer", session="s-new"
         )
         runner = ManagedAgentRunner(
-            lg=MagicMock(), agent=chat_agent, bus_config=bus_config, stopping=StopSignal()
+            lg=MagicMock(), agent=chat_agent, bus_config=bus_config, service=StubService()
         )
         req = AskRequest(question="What?")
 
@@ -914,7 +933,7 @@ class TestManagedRequestHandling:
         """Ask request returns error response on exception."""
         chat_agent.ask.side_effect = RuntimeError("LLM failed")
         runner = ManagedAgentRunner(
-            lg=MagicMock(), agent=chat_agent, bus_config=bus_config, stopping=StopSignal()
+            lg=MagicMock(), agent=chat_agent, bus_config=bus_config, service=StubService()
         )
         req = AskRequest(question="What?")
 
@@ -1012,7 +1031,7 @@ class TestManagedScheduling:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=0,
         )
 
@@ -1029,7 +1048,7 @@ class TestManagedScheduling:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=60.0,
         )
         runner._ticker.try_tick = MagicMock(return_value=True)
@@ -1044,7 +1063,7 @@ class TestManagedScheduling:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=60.0,
         )
         runner._ticker.try_tick = MagicMock(return_value=False)
@@ -1073,7 +1092,7 @@ class TestManagedExecutionMode:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=0,
         )
         assert runner._get_execution_mode() == "continuous"
@@ -1085,7 +1104,7 @@ class TestManagedExecutionMode:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=30.0,
         )
         assert runner._get_execution_mode() == "scheduled"
@@ -1105,7 +1124,7 @@ class TestManagedNextCycleIn:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=60.0,
         )
         runner._ticker.time_until_next_tick = MagicMock(return_value=5.0)
@@ -1119,7 +1138,7 @@ class TestManagedNextCycleIn:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=60.0,
         )
         runner._ticker.time_until_next_tick = MagicMock(return_value=-1.0)
@@ -1133,7 +1152,7 @@ class TestManagedNextCycleIn:
             lg=lg,
             agent=mock_agent,
             bus_config=bus_config,
-            stopping=StopSignal(),
+            service=StubService(),
             schedule_interval=0,
         )
         assert runner._next_cycle_in() == 0.0
@@ -1184,15 +1203,15 @@ class TestAgentRunnerService:
         assert ext_runner.name == "ext-agent"
         assert ext_runner.default_target is Target.LOCAL
 
-    def test_its_signal_is_the_services(self, ext_runner):
+    def test_a_shutdown_retires_the_runner(self, ext_runner):
         ext_runner.request_shutdown()
-        assert ext_runner.stopping.is_set()
+        ext_runner.retire.assert_called_once_with()
 
     def test_a_shutdown_before_any_run_is_a_clear_error(self, handler, bus_config):
-        """appinfra sets ``stopping`` as a run begins: before that there is no run to stop."""
+        """There is no run to end yet."""
         runner = AgentRunner(MagicMock(), handler, "ext-agent", bus_config)
 
-        with pytest.raises(RuntimeError, match="ext-agent is not running"):
+        with pytest.raises(RuntimeError, match="'ext-agent' is not running"):
             runner.request_shutdown()
 
     def test_setup_connects_and_registers(self, ext_runner):

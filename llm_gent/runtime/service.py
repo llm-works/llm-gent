@@ -133,7 +133,7 @@ class AgentService(Service):
                 lg=self._lg,
                 agent=self._agent,
                 bus_config=self._bus_config,
-                stopping=self.stopping,
+                service=self,
                 schedule_interval=schedule_interval,
             )
             self._runner.connect()  # ready once registered: the hub can route to it

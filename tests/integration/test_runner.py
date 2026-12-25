@@ -22,7 +22,7 @@ from llm_gent.bus.protocol import FeedbackRequest, Message
 from llm_gent.bus.transport import WorkerBusConfig
 from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner
 
-from ..unit.test_runner import MockHandler
+from ..unit.test_runner import MockHandler, StubService
 from ._ports import start_on_free_ports, worker_config
 from .test_hub import _start_hub
 
@@ -64,7 +64,7 @@ def _run_own_loop() -> tuple[list[str], list[str]]:
     )
     agent = _OwnLoopAgent(channel, replies)
     runner = ManagedAgentRunner(
-        lg=this_task().lg, agent=agent, bus_config=WorkerBusConfig(), stopping=StopSignal()
+        lg=this_task().lg, agent=agent, bus_config=WorkerBusConfig(), service=StubService()
     )
     runner._channel = channel
     runner._run_agent_loop()  # returns once the poller task has ended
@@ -92,12 +92,14 @@ class _StopAwareAgent:
 
 
 def _run_until_stopped(agent: _StopAwareAgent, serving_ended: StopSignal) -> None:
-    """In a task: an agent's own loop, with the run task's stop as the runner's stopping."""
+    """In a task: an agent's own loop, with the run task's stop as the service's stopping."""
     channel: Correlator[Any] = Correlator(
         lambda _m, _t: None, key=lambda m: m.id, failed=lambda _: False, final=lambda _: True
     )
+    service = StubService()
+    service.stopping = this_task().stop
     runner = ManagedAgentRunner(
-        lg=this_task().lg, agent=agent, bus_config=WorkerBusConfig(), stopping=this_task().stop
+        lg=this_task().lg, agent=agent, bus_config=WorkerBusConfig(), service=service
     )
     runner._channel = channel
     serve = runner._serve_requests
@@ -170,7 +172,7 @@ class TestAgentRunnerService:
         assert hub.registry.get("ext-agent") is None
 
     def test_request_shutdown_ends_the_service_without_a_restart(self, hub, services, test_logger):
-        """The run sets its own stop and returns: told stopped, even "always" does not restart it."""
+        """The runner retires and its run returns: even "always" does not restart it."""
         hub, ports = hub
         runner = AgentRunner(test_logger, MockHandler(), "ext-agent", worker_config(ports))
         task = services.spawn(runner, restart=RestartPolicy(on="always", max_restarts=3))

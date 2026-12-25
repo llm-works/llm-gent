@@ -15,7 +15,7 @@ Three classes:
 
 from __future__ import annotations
 
-from abc import ABC, abstractmethod
+from abc import ABC
 from typing import TYPE_CHECKING, Any
 
 from appinfra.runtime import Correlator, Scope, StoppedError, StopSignal, Target, this_task
@@ -66,6 +66,8 @@ class BaseAgentRunner(ABC):
     channel. Subclasses run it until ``_stop``, the service's ``stopping``, is set.
     """
 
+    _service: Service  # whose run this is; set by the subclass
+
     def __init__(
         self,
         lg: Logger,
@@ -89,9 +91,9 @@ class BaseAgentRunner(ABC):
         return self._agent_id
 
     @property
-    @abstractmethod
     def _stop(self) -> StopSignal:
         """The signal that ends the run: the service's ``stopping``."""
+        return self._service.stopping
 
     @property
     def _running(self) -> bool:
@@ -99,12 +101,12 @@ class BaseAgentRunner(ABC):
         return not self._stop.is_set()
 
     def request_shutdown(self) -> None:
-        """End the current run (thread-safe); its service is not restarted.
+        """End the service for good (thread-safe): not restarted, however its run ends.
 
-        To stop a service that is not running, pending restarts included, remove
-        it from its Services.
+        Raises:
+            RuntimeError: Before its first run.
         """
-        self._stop.set()
+        self._service.retire()
 
     def _on_stopped(self) -> None:
         """Hook called after the runner stops. Override for cleanup."""
@@ -215,7 +217,7 @@ class BaseAgentRunner(ABC):
                 "grace_secs": notice.grace_period_secs,
             },
         )
-        self._stop.set()
+        self.request_shutdown()
 
     # -------------------------------------------------------------------------
     # Request serving and dispatch
@@ -288,7 +290,7 @@ class BaseAgentRunner(ABC):
             self._handler.on_shutdown()
         except Exception as e:
             self._lg.warning("handler on_shutdown failed", extra={"exception": e})
-        self._stop.set()
+        self.request_shutdown()
         return ShutdownResponse(id=request.id)
 
     # -------------------------------------------------------------------------
@@ -364,10 +366,10 @@ class ManagedAgentRunner(BaseAgentRunner):
 
     Wraps an Agent instance, adapting it to the Handler protocol.
     Adds scheduled execution via appinfra's Ticker and supports
-    agent-controlled loops via agent.run(). ``stopping`` is the signal of the
-    service the runner runs in: its loops end once it is set, and a shutdown
-    notice, a shutdown request or :meth:`request_shutdown` sets it, which
-    ends the service without a restart.
+    agent-controlled loops via agent.run(). ``service`` is the one the runner
+    runs in: its loops end once the service's ``stopping`` is set, and a
+    shutdown notice, a shutdown request or :meth:`request_shutdown` ends the
+    service for good.
     """
 
     def __init__(
@@ -375,7 +377,7 @@ class ManagedAgentRunner(BaseAgentRunner):
         lg: Logger,
         agent: RunnableAgent,
         bus_config: WorkerBusConfig,
-        stopping: StopSignal,
+        service: Service,
         schedule_interval: float | None = None,
     ) -> None:
         super().__init__(
@@ -385,7 +387,7 @@ class ManagedAgentRunner(BaseAgentRunner):
             bus_config=bus_config,
         )
         self._agent = agent
-        self._stopping = stopping
+        self._service = service
         self._serve_error: Exception | None = None  # why request serving failed, for the run
         self._schedule_interval = schedule_interval
 
@@ -398,11 +400,6 @@ class ManagedAgentRunner(BaseAgentRunner):
             )
         else:
             self._ticker = None
-
-    @property
-    def _stop(self) -> StopSignal:
-        """The service's ``stopping``, given at construction."""
-        return self._stopping
 
     def connect(self) -> None:
         """Join the bus and register with the hub: the service's setup."""
@@ -481,7 +478,7 @@ class ManagedAgentRunner(BaseAgentRunner):
             while not stop.is_set():
                 self._serve_next(None, stop)
         except Exception as e:
-            # Not the service's stopping: a stopped run is never restarted
+            # The run raises it once agent.run() returns, for the restart policy to act on
             self._serve_error = e
             self._lg.warning(
                 "request serving ended", extra={"agent": self._agent_id, "exception": e}
@@ -556,23 +553,12 @@ class AgentRunner(BaseAgentRunner, Service):
             capabilities=capabilities,
             metadata=metadata,
         )
+        self._service = self
 
     @property
     def name(self) -> str:
         """The service's name: the agent's id."""
         return self._agent_id
-
-    @property
-    def _stop(self) -> StopSignal:
-        """The service's ``stopping``, set by appinfra as a run begins.
-
-        Raises:
-            RuntimeError: Before its first run.
-        """
-        stopping: StopSignal | None = getattr(self, "stopping", None)
-        if stopping is None:
-            raise RuntimeError(f"runner {self._agent_id} is not running: spawn it on a Services")
-        return stopping
 
     @classmethod
     def connect(

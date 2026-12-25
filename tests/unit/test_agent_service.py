@@ -154,13 +154,13 @@ class TestSetup:
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
     @patch("llm_gent.runtime.service.PlatformFactory")
-    def test_the_runner_stops_on_the_services_token(
+    def test_the_runner_gets_the_service_it_runs_in(
         self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
     ):
-        """The runner gets the token the runtime stops the service with."""
+        """It stops on the service's signal, and ends the service on a shutdown."""
         service.setup()
 
-        assert mock_runner_cls.call_args.kwargs["stopping"] is service.stopping
+        assert mock_runner_cls.call_args.kwargs["service"] is service
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
