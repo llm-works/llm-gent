@@ -114,10 +114,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the move.
 - Breaking: a process has one bus, an appinfra service that alone uses the ZMQ sockets; its agents
   and the hub talk to it over a `Chan` each, `bus.client(name)`. `Hub` and `Core` take no
-  `bus_config`. An ask that fails raises `RuntimeError`, at once if the agent is not on the bus.
+  `bus_config`.
+- Breaking: an ask raises `KeyError` for an unknown agent, `RuntimeError` for a failed response (at
+  once if the agent is not on the bus), `TimeoutError` when none comes in time, and
+  `ChanClosedError` if the bus has stopped.
+- Breaking: a bus is spawned on a `Services`, the hub's after `bind()`; `start()` and `stop()` are
+  removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`, `remove_agent_transport()`,
+  `set_route_validator()` and `register_async_request()`.
 - Breaking: a program outside the hub spawns one `ZMQWorkerBus`, made from a config or by
   `ZMQWorkerBus.discover(lg, hub_url)`, and gives it to each `AgentRunner`. Removed:
   `AgentRunner.connect()` and the bus configs' `recv_timeout_ms`.
+- Breaking: an agent sends with its client's `submit()`, `stream()` and `publish()`. Removed from
+  `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()` and
+  `publish_heartbeat()`.
 - Breaking: a runner's `relay()` returns the other agent's own response; `RelayRequest` and
   `RelayResponse` are removed. Agents no longer get join and leave notices.
 
