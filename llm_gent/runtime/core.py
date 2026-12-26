@@ -22,7 +22,7 @@ from .service import AgentService, spawn_agent, stop_agent, target_of
 if TYPE_CHECKING:
     from appinfra.log import Logger
 
-    from ..bus.transport import ZMQCoordinatorBus
+    from ..bus.transport import Holder, ZMQCoordinatorBus
     from .registry import AgentRegistry
 
 
@@ -57,6 +57,7 @@ class Core:
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
+        self._holders: dict[str, Holder] = {}  # the agents started, as the bus knows them
 
     @property
     def registry(self) -> AgentRegistry:
@@ -127,7 +128,7 @@ class Core:
             handle.error = str(e)
             self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
         finally:
-            self._bus.forget(name)  # one that was killed has not unregistered
+            self._bus.forget(self._holders[name])  # one that was killed has not unregistered
 
         return AgentInfo.from_handle(handle)
 
@@ -209,4 +210,6 @@ class Core:
             restart=None,
             stop_timeout=self._stop_timeout,
         )
+        # Now, not at the stop: its run may end before that, and another agent take the name
+        self._holders[handle.name] = self._bus.holder(handle.name)
         self._lg.debug("agent service started", extra={"agent": handle.name})

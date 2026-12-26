@@ -13,6 +13,7 @@ All agent operations go through the Hub: start, stop, ask, feedback.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -105,6 +106,8 @@ class Hub:
         self._runtime = Runtime(lg)  # started by start()
         self._services: Services | None = None  # started by start()
         self._injected: set[str] = set()  # names of the injected agents, starting ones too
+        # Re-entrant, as a signal handler may call stop() on the thread that holds it
+        self._giving_up = threading.RLock()
 
     @property
     def registry(self) -> Registry:
@@ -316,22 +319,31 @@ class Hub:
         Args:
             name: Agent name.
         """
+        injected = name in self._injected
         try:
-            if name in self._injected:
+            if injected:
                 stop_agent(self._started_services(), name, self._config.stop_timeout)
         finally:
-            self._bus.forget(name)  # one that was killed has not unregistered
-            was_registered = self._registry.unregister(name)
-            self._injected.discard(name)  # last: the name is another program's to take from here
-            if was_registered:
+            self._give_up_name(name, injected)
+
+    def _give_up_name(self, name: str, injected: bool) -> None:
+        """Take a stopped agent off bus and registry, unless another stop of it has done so."""
+        with self._giving_up:
+            if injected and name not in self._injected:
+                return  # the name may be another program's by now
+            self._bus.forget(self._bus.holder(name))  # one that was killed has not unregistered
+            if self._registry.unregister(name):
                 self._publish_membership(AgentLeft(agent_id=name, reason="shutdown"))
+            self._injected.discard(name)  # last: the name is another program's to take from here
             self._lg.info("agent stopped", extra={"agent": name})
 
     def cleanup_dead_agents(self) -> list[str]:
         """Remove dead agents from registry and bus, and publish their leaving."""
+        # Before the cleanup: a name it frees may be another program's at once
+        holders = {a.id: self._bus.holder(a.id) for a in self._registry.list_agents()}
         dead = self._registry.cleanup_dead()
         for agent_id in dead:
-            self._bus.forget(agent_id)
+            self._bus.forget(holders[agent_id])
             self._publish_membership(AgentLeft(agent_id=agent_id, reason="dead"))
         return dead
 

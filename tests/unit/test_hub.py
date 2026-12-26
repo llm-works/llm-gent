@@ -239,12 +239,28 @@ class TestHubMembership:
         entry = hub.registry.register("dead-agent")
         # Make agent dead by backdating heartbeat
         entry.last_heartbeat = datetime.now(UTC) - timedelta(seconds=200)
+        hub.registry.register("live-agent")
+        # Its holder is looked up before the cleanup: after it, another may have the name
+        hub._bus.holder.side_effect = lambda name: MagicMock(entry=hub.registry.get(name))
 
         removed = hub.cleanup_dead_agents()
 
         assert removed == ["dead-agent"]
-        hub._bus.forget.assert_called_once_with("dead-agent")
+        (forgotten,) = [c.args[0].entry for c in hub._bus.forget.call_args_list]
+        assert forgotten is entry
         assert _notices(hub) == [AgentLeft(agent_id="dead-agent", reason="dead")]
+
+    def test_the_leaving_is_published_before_the_name_is_free(self, hub):
+        """The notice on its next holder comes after it."""
+        hub.registry.register("a")
+        hub._injected.add("a")
+        taken = []
+        hub._bus.publish.side_effect = lambda *_: taken.append("a" in hub._injected)
+
+        hub.stop_agent("a")  # it was killed: it has not unregistered
+
+        assert _notices(hub) == [AgentLeft(agent_id="a", reason="shutdown")]
+        assert taken == [True]
 
 
 class TestHubShutdown:
@@ -821,6 +837,24 @@ class TestHubStopAgent:
 
         assert [r.error for r in refused] == ["agent name a is taken"]
         assert hub._handle_bus_request(RegisterRequest(agent_id="a"), b"id1").success
+
+    def test_a_second_stop_leaves_the_names_next_holder(self, hub):
+        """Of two stops at once, one gives the name up; the other's cleanup comes after that."""
+        hub.registry.register("a")
+        hub._injected.add("a")
+        ends = hub._services.remove.return_value.join
+
+        def other_stop_is_done():
+            ends.side_effect = None
+            hub.stop_agent("a")
+            assert hub._handle_bus_request(RegisterRequest(agent_id="a"), b"id1").success
+
+        ends.side_effect = other_stop_is_done
+
+        hub.stop_agent("a")
+
+        assert hub.registry.get("a") is not None
+        hub._bus.forget.assert_called_once()
 
 
 class TestHubGetInsights:

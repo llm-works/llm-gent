@@ -161,10 +161,11 @@ class TestCoreStop:
         """Stop removes the agent's service, waits for it to end and sets STOPPED."""
         _register_agent(registry)
         core.start("test-agent")
+        bus.holder.assert_called_once_with("test-agent")
 
         info = core.stop("test-agent")
 
-        bus.forget.assert_called_once_with("test-agent")  # it may have been killed
+        bus.forget.assert_called_once_with(bus.holder.return_value)  # it may have been killed
         assert info.status == State.STOPPED.value
         services.remove.assert_called_once_with("test-agent", timeout=7.0)
         services.remove.return_value.join.assert_called_once_with()

@@ -118,11 +118,11 @@ class _Local:
 
 
 @dataclass
-class _Forget:
-    """Agent ``name`` is to be dropped, if it is still the one ``agent`` stands for."""
+class Holder:
+    """Who held the name ``name`` when the bus was asked; ``agent`` is None if nobody did."""
 
     name: str
-    agent: _Local | bytes
+    agent: _Local | bytes | None
 
 
 class _Bus(AsyncService):
@@ -216,7 +216,7 @@ class _Bus(AsyncService):
         elif isinstance(item, Finished):
             self._calls.pop(item.call, None)
         # `is`, as two runs of an agent in another program are equal: both are that program's id
-        elif isinstance(item, _Forget) and self._agents.get(item.name) is item.agent:
+        elif isinstance(item, Holder) and self._agents.get(item.name) is item.agent:
             await self._drop(item.name, f"agent {item.name} was removed from the bus")
 
     # -------------------------------------------------------------------------
@@ -447,18 +447,19 @@ class ZMQCoordinatorBus(_Bus):
         """Have ``handler`` answer the requests agents send to the hub."""
         self._request_handler = handler
 
-    def forget(self, name: str) -> None:
-        """Drop agent ``name``, wherever it is: requests to it fail, also those it has not answered.
+    def holder(self, name: str) -> Holder:
+        """Who holds ``name`` now, to give to :meth:`forget`."""
+        return Holder(name, self._agents.get(name))
+
+    def forget(self, holder: Holder) -> None:
+        """Drop an agent, wherever it is: requests to it fail, also those it has not answered.
 
         For an agent that has ended, or is taken for dead, without
-        unregistering; its name is free again. One that registers under
-        the name after this call stays.
+        unregistering; its name is free again. If another holds the name
+        by now, that one stays.
         """
-        agent = self._agents.get(name)
-        if agent is None:
-            return
         with contextlib.suppress(ChanClosedError):  # stopped: it knows no agent any more
-            self._chan.post(_Forget(name, agent))
+            self._chan.post(holder)
 
     def broadcast(self, message: Message) -> None:
         """Send ``message`` to every agent."""

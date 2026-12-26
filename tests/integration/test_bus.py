@@ -44,13 +44,14 @@ from llm_gent.bus.transport import (
     ZMQCoordinatorBus,
     ZMQWorkerBus,
 )
-from llm_gent.runtime import AgentRunner, Answer
+from llm_gent.runtime import AgentRegistry, AgentRunner, Answer, Core
 from tests.integration._ports import (
     coordinator_config,
     start_on_free_ports,
     worker_config,
 )
 from tests.integration._zmq import holds, send_until
+from tests.integration.test_hub import _echo_config
 
 
 pytestmark = pytest.mark.integration
@@ -384,7 +385,7 @@ class TestNames:
         """The hub had forgotten its agent, and so refuses to unregister it."""
         left, inbox = swarm.join(swarm.programs[0], "a")
         ask = AskRequest(question="hi")
-        swarm.hub.forget("a")
+        swarm.hub.forget(swarm.hub.holder("a"))
         assert not swarm.hub.client(HUB).submit("a", ask, LIMIT).success  # it is forgotten
         assert not left.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT).success
         inbox.close()
@@ -399,12 +400,27 @@ class TestNames:
 
         def forget_first(request: Request, peer: bytes | None) -> Response:
             if isinstance(request, RegisterRequest):
-                swarm.hub.forget(request.agent_id)  # taken once this registration is through
+                holder = swarm.hub.holder(request.agent_id)
+                swarm.hub.forget(holder)  # taken once this registration is through
             return _register(request, peer)
 
         swarm.hub.on_request(forget_first)
         swarm.join(swarm.programs[0], "a")
         serve(swarm.join(swarm.programs[0], "a")[1], _echo)
+
+        response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
+        assert (response.success, response.error) == (True, None)
+
+    def test_a_stopped_core_agents_name_stays_with_its_next_holder(self, swarm, serve, test_logger):
+        """The Core's agent has ended before the stop: the name was free for another program's."""
+        agents = AgentRegistry(test_logger)
+        agents.register("a", _echo_config("a", "thread"))
+        core = Core(test_logger, swarm.services, agents, None, swarm.hub, stop_timeout=LIMIT)
+        assert core.start("a").status == "running"
+        swarm.services.remove("a").join()
+        serve(swarm.join(swarm.programs[0], "a")[1], _echo)
+
+        core.stop("a")
 
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
         assert (response.success, response.error) == (True, None)

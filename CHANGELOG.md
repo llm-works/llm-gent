@@ -127,7 +127,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   program's registration under it fails, as does one under the name `hub`.
 - Breaking: a bus is spawned on a `Services`, the hub's after `bind()`, and runs once; `start()` and
   `stop()` are removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`,
-  `remove_agent_transport()` (now `forget()`), `set_route_validator()` and
+  `remove_agent_transport()` (now `forget(bus.holder(name))`), `set_route_validator()` and
   `register_async_request()`. An `on_request` handler gets the sender's ZMQ identity or None.
 - Breaking: a program outside the hub spawns one `ZMQWorkerBus`, made from a config or by
   `ZMQWorkerBus.discover(lg, hub_url)`, and gives it to each `AgentRunner`. Removed:
