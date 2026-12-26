@@ -394,6 +394,21 @@ class TestNames:
         response = swarm.programs[0].client("asker").submit("a", ask, LIMIT)
         assert (response.success, response.error) == (True, None)
 
+    def test_an_agent_that_registers_after_a_forget_stays(self, swarm, serve):
+        """The bus takes a forget() late: the name was free, or another run's, when it was called."""
+
+        def forget_first(request: Request, peer: bytes | None) -> Response:
+            if isinstance(request, RegisterRequest):
+                swarm.hub.forget(request.agent_id)  # taken once this registration is through
+            return _register(request, peer)
+
+        swarm.hub.on_request(forget_first)
+        swarm.join(swarm.programs[0], "a")
+        serve(swarm.join(swarm.programs[0], "a")[1], _echo)
+
+        response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
+        assert (response.success, response.error) == (True, None)
+
     def test_an_agent_leaves_its_own_bus_without_the_hubs_answer(self, swarm):
         """The hub is down: what waits for the agent in its program still fails at once."""
         agent, inbox = swarm.join(swarm.programs[0], "a")

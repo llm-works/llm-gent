@@ -143,7 +143,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: `BusError`, `BusTimeoutError` and `BusConnectionError` are removed; nothing raised them.
 - Breaking: `HTTPServer` has an appinfra `inbox` in place of `request_queue` and `response_queue`:
   each request is answered by its key. The server's subprocess calls the `router_factory`, which
-  has to pickle, as a module's function does.
+  has to pickle, as a module's function does; an agent's own `create_routes` has to be a
+  `staticmethod`.
 
 ### Fixed
 

@@ -119,9 +119,10 @@ class _Local:
 
 @dataclass
 class _Forget:
-    """Agent ``name`` is to be dropped, whoever holds the name."""
+    """Agent ``name`` is to be dropped, if it is still the one ``agent`` stands for."""
 
     name: str
+    agent: _Local | bytes
 
 
 class _Bus(AsyncService):
@@ -214,7 +215,8 @@ class _Bus(AsyncService):
             await self._publish(item)
         elif isinstance(item, Finished):
             self._calls.pop(item.call, None)
-        elif isinstance(item, _Forget):
+        # `is`, as two runs of an agent in another program are equal: both are that program's id
+        elif isinstance(item, _Forget) and self._agents.get(item.name) is item.agent:
             await self._drop(item.name, f"agent {item.name} was removed from the bus")
 
     # -------------------------------------------------------------------------
@@ -449,10 +451,14 @@ class ZMQCoordinatorBus(_Bus):
         """Drop agent ``name``, wherever it is: requests to it fail, also those it has not answered.
 
         For an agent that has ended, or is taken for dead, without
-        unregistering; its name is free again.
+        unregistering; its name is free again. One that registers under
+        the name after this call stays.
         """
+        agent = self._agents.get(name)
+        if agent is None:
+            return
         with contextlib.suppress(ChanClosedError):  # stopped: it knows no agent any more
-            self._chan.post(_Forget(name))
+            self._chan.post(_Forget(name, agent))
 
     def broadcast(self, message: Message) -> None:
         """Send ``message`` to every agent."""
@@ -543,7 +549,8 @@ class ZMQWorkerBus(_Bus):
         cfg = self._config
         ctx = zmq.asyncio.Context()
         sockets = _Sockets(ctx, *(ctx.socket(k) for k in (zmq.DEALER, zmq.PUB, zmq.SUB)))
-        sockets.rpc.setsockopt(zmq.SNDHWM, 0)  # no limit: past one, a send fails
+        # No limit: past one, a send fails; requests pile up while the hub is away
+        sockets.rpc.setsockopt(zmq.SNDHWM, 0)
         sockets.rpc.setsockopt_string(zmq.IDENTITY, uuid4().hex)  # the same after a reconnect
         sockets.sub.setsockopt(zmq.SUBSCRIBE, b"")
         self._sockets = sockets

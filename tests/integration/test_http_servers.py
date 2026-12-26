@@ -3,6 +3,7 @@
 
 """Real requests to the web servers: an agent's own, and the one of ``llm-gent serve``."""
 
+import contextlib
 import threading
 from collections.abc import Generator
 from concurrent.futures import ThreadPoolExecutor
@@ -10,6 +11,7 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from fastapi import APIRouter
 
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.traits.builtin.http import HTTPConfig, HTTPTrait
@@ -30,23 +32,44 @@ class _Handler:
         return SimpleNamespace(id="r-1", content=f"about {query}", model="m", tokens_used=3)
 
 
+def _own_routes() -> APIRouter:
+    """Routes an agent brings itself: "/own"."""
+    router = APIRouter()
+    router.add_api_route("/own", lambda: "its own")
+    return router
+
+
+@contextlib.contextmanager
+def _served(agent: SimpleNamespace) -> Generator[httpx.Client]:
+    """A client of the agent's server, which runs meanwhile."""
+
+    def serve(port: int) -> HTTPTrait:
+        trait = HTTPTrait(agent, HTTPConfig(port=port), _Handler())  # type: ignore[arg-type]
+        trait.on_start()
+        return trait
+
+    trait = serve_on_a_free_port(serve)
+    try:
+        with httpx.Client(base_url=trait.url or "", timeout=10.0) as client:
+            yield client
+    finally:
+        trait.on_stop()
+
+
 class TestAnAgentsServer:
     """``HTTPTrait`` serves the agent it belongs to."""
 
     @pytest.fixture
     def http(self, test_logger) -> Generator[httpx.Client]:
         """A client of the agent's server."""
-        agent = SimpleNamespace(name="a", lg=test_logger)
-
-        def serve(port: int) -> HTTPTrait:
-            trait = HTTPTrait(agent, HTTPConfig(port=port), _Handler())  # type: ignore[arg-type]
-            trait.on_start()
-            return trait
-
-        trait = serve_on_a_free_port(serve)
-        with httpx.Client(base_url=trait.url or "", timeout=10.0) as client:
+        with _served(SimpleNamespace(name="a", lg=test_logger)) as client:
             yield client
-        trait.on_stop()
+
+    def test_routes_of_the_agents_own_are_served(self, test_logger):
+        agent = SimpleNamespace(name="a", lg=test_logger, create_routes=_own_routes)
+
+        with _served(agent) as client:
+            assert client.get("/own").json() == "its own"
 
     def test_its_health_names_the_agent(self, http):
         assert http.get("/v1/health").json()["agent_name"] == "a"
@@ -69,17 +92,18 @@ class TestServe:
     def http(self, test_logger, monkeypatch) -> Generator[httpx.Client]:
         """A client of the server, whose hub has one agent, "a"."""
         monkeypatch.setattr(ServeTool, "lg", test_logger)
-        hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
-        hub.start_agent("a", _echo_config("a", "thread"))
-        server, url = _start_server(ports)
-        stopped = threading.Event()
-        with ThreadPoolExecutor(1) as pool, httpx.Client(base_url=url, timeout=10.0) as client:
-            loop = pool.submit(ServeTool()._ipc_loop, hub, server.inbox, stopped.is_set)
-            yield client
-            stopped.set()
-            loop.result(10.0)
-        server.stop()
-        hub.stop()
+        with contextlib.ExitStack() as started:  # stops what has started, also when a step fails
+            hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
+            started.callback(hub.stop)
+            hub.start_agent("a", _echo_config("a", "thread"))
+            server, url = _start_server(ports)
+            started.callback(server.stop)
+            stopped = threading.Event()
+            with ThreadPoolExecutor(1) as pool, httpx.Client(base_url=url, timeout=10.0) as client:
+                loop = pool.submit(ServeTool()._ipc_loop, hub, server.inbox, stopped.is_set)
+                yield client
+                stopped.set()
+                loop.result(10.0)
 
     def test_its_agents_are_listed(self, http):
         assert [a["name"] for a in http.get("/agents").json()["agents"]] == ["a"]

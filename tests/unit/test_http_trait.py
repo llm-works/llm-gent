@@ -158,6 +158,18 @@ class TestHTTPTrait:
 
         assert not trait.is_running
 
+    def test_routes_bound_to_the_agent_are_refused(self):
+        """The server's process calls create_routes: the agent would have to go there with it."""
+
+        class RoutesOfItsOwn:
+            name, lg = "a", MagicMock()
+
+            def create_routes(self) -> None:
+                """Never called."""
+
+        with pytest.raises(TypeError, match=r"RoutesOfItsOwn\.create_routes has to be a static"):
+            HTTPTrait(RoutesOfItsOwn())  # type: ignore[arg-type]
+
 
 class TestHTTPTraitOwnership:
     """Server-ownership contract: trait-built owns; injected does not."""
