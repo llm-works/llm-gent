@@ -7,6 +7,7 @@ import os
 import queue
 import signal
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -298,6 +299,59 @@ class TestAskOfAKilledAgent:
             next(chunks)
 
 
+class TestOverlappingStartsAndStops:
+    """Two threads start and stop "a": after that it is the hub's agent, or not there at all.
+
+    How the calls fall differs each time, so each test repeats them.
+    """
+
+    REPEATS = 20
+
+    @pytest.fixture
+    def other(self):
+        """The other thread."""
+        with ThreadPoolExecutor(1) as pool:
+            yield pool
+
+    def _check(self, hub: Hub) -> None:
+        """If "a" is there, it answers, and its stop ends its service."""
+        if hub.registry.get("a") is not None:
+            assert hub.ask("a", "hello", timeout=10.0).response == "a: hello"
+            hub.stop_agent("a")
+        assert hub._services.current("a", timeout=5.0) is None
+
+    def test_a_restart_while_the_first_start_waits(self, hub, other):
+        for _ in range(self.REPEATS):
+            first = other.submit(hub.start_agent, "a", _echo_config("a", "thread"))
+            while hub.registry.get("a") is None and not first.done():
+                pass  # it has yet to begin
+
+            hub.stop_agent("a")
+            hub.start_agent("a", _echo_config("a", "thread"))
+
+            first.exception(10.0)  # it has ended, whether it was ready before the stop or not
+            assert hub.registry.get("a") is not None
+            self._check(hub)
+
+    def test_two_stops_then_a_restart(self, hub, other, monkeypatch):
+        """Both stops are called before the restart, so its agent stays."""
+        stops, turn = queue.Queue[str](), hub._turn
+        for _ in range(self.REPEATS):
+            hub.start_agent("a", _echo_config("a", "thread"))
+
+            with monkeypatch.context() as patched:
+                patched.setattr(hub, "_turn", lambda name: stops.put(name) or turn(name))
+                second = other.submit(hub.stop_agent, "a")
+                hub.stop_agent("a")
+                for _ in range(2):
+                    stops.get(timeout=10.0)  # each has seen which start it is to end
+            hub.start_agent("a", _echo_config("a", "thread"))
+
+            second.result(10.0)
+            assert hub.registry.get("a") is not None
+            self._check(hub)
+
+
 class TestInjectedAgentService:
     """An injected agent runs as a service on the hub's runtime until it is stopped."""
 
@@ -335,14 +389,14 @@ class TestInjectedAgentService:
 
         assert task.state is TaskState.STOPPED
         assert hub.registry.get("svc-agent") is None
-        assert hub._injected == set()
+        assert hub._injected == {}
 
     def test_hub_stop_kills_a_process_agent_past_its_limit(self, hub):
         hub._config.stop_timeout = 0.05
         task = spawn_agent(
             hub._services, _DeafService(), target=Target.ISOLATED, restart=None, stop_timeout=0.05
         )
-        hub._injected.add("deaf")
+        hub._injected["deaf"] = object()
 
         hub.stop()
 

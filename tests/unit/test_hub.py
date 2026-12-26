@@ -105,7 +105,7 @@ class TestHubRequestHandling:
 
     def test_another_program_does_not_get_an_injected_agents_name(self, hub):
         """Nor between two runs of the agent, when nobody holds the name on the bus."""
-        hub._injected.add("agent-1")
+        hub._injected["agent-1"] = object()
         req = RegisterRequest(agent_id="agent-1", capabilities=["other"])
 
         resp = hub._handle_bus_request(req, b"id1")
@@ -114,7 +114,7 @@ class TestHubRequestHandling:
         assert hub.registry.get("agent-1") is None
 
     def test_an_injected_agent_registers_under_its_name(self, hub):
-        hub._injected.add("agent-1")
+        hub._injected["agent-1"] = object()
 
         resp = hub._handle_bus_request(RegisterRequest(agent_id="agent-1"), None)
 
@@ -223,7 +223,7 @@ class TestHubMembership:
     def test_stop_agent_publishes_no_second_notice(self, hub):
         """stop_agent publishes AgentLeft only if the agent was still registered."""
         hub.registry.register("worker-1")
-        hub._injected.add("worker-1")
+        hub._injected["worker-1"] = object()
 
         # Simulate runner's UnregisterRequest already removed the agent
         hub.registry.unregister("worker-1")
@@ -253,7 +253,7 @@ class TestHubMembership:
     def test_the_leaving_is_published_before_the_name_is_free(self, hub):
         """The notice on its next holder comes after it."""
         hub.registry.register("a")
-        hub._injected.add("a")
+        hub._injected["a"] = object()
         taken = []
         hub._bus.publish.side_effect = lambda *_: taken.append("a" in hub._injected)
 
@@ -329,7 +329,7 @@ class TestHubShutdown:
         """Every agent is told to stop before any is waited for, and the Services cancelled last."""
         order = MagicMock()
         hub._bus, hub._services = order.bus, order.services
-        hub._injected.update({"agent-1", "agent-2"})
+        hub._injected.update({"agent-1": object(), "agent-2": object()})
 
         hub.stop()
 
@@ -348,7 +348,7 @@ class TestHubShutdown:
         """Agents unregister over the bus, and their leaving is published on it."""
         order = MagicMock()
         hub._bus, hub._services, hub._runtime = order.bus, order.services, order.runtime
-        hub._injected.add("agent-1")
+        hub._injected["agent-1"] = object()
         hub.registry.register("agent-1")
 
         hub.stop()
@@ -556,7 +556,7 @@ class TestHubStopExtended:
             if name == "bad-agent":
                 raise RuntimeError("boom")
 
-        hub._injected.add("bad-agent")
+        hub._injected["bad-agent"] = object()
         hub._services.remove.side_effect = remove
         hub.registry.register("bad-agent")
         services = hub._services
@@ -617,7 +617,7 @@ class TestHubStartAgent:
             assert entry is not None
             assert entry.agent_type == AgentType.INJECTED
             mock_spawn.assert_called_once()
-            assert hub._injected == {"test-agent"}
+            assert set(hub._injected) == {"test-agent"}
 
     def test_a_stopped_agent_is_no_longer_injected(self, hub):
         """The hub records injected agents by name; stop_agent takes the name out."""
@@ -628,7 +628,7 @@ class TestHubStartAgent:
 
         hub.stop_agent("test-agent")
 
-        assert hub._injected == set()
+        assert hub._injected == {}
         hub._services.remove.assert_called_once_with("test-agent", timeout=7.0)
 
     def test_a_name_already_injected_is_refused_and_its_agent_kept(self, hub):
@@ -646,7 +646,7 @@ class TestHubStartAgent:
 
         spawn.assert_not_called()
         assert hub.registry.get("test-agent") is entry
-        assert hub._injected == {"test-agent"}
+        assert set(hub._injected) == {"test-agent"}
 
     @pytest.mark.parametrize("name", ["hub", "hub-bus", "hub-heartbeat"])
     def test_the_hubs_own_names_are_refused_before_anything_is_made(self, hub, name):
@@ -690,7 +690,7 @@ class TestHubStartAgent:
 
         # Agent should be unregistered after failure
         assert hub.registry.get("bad-agent") is None
-        assert hub._injected == set()
+        assert hub._injected == {}
 
     def test_another_program_is_refused_the_name_until_a_failed_start_is_cleaned_up(self, hub):
         """Registered before the cleanup, its agent would be unregistered by it."""
@@ -710,6 +710,23 @@ class TestHubStartAgent:
             hub.start_agent("a", DotDict({}))
 
         assert [r.error for r in refused] == ["agent name a is taken"]
+
+    def test_a_failed_start_leaves_the_names_next_holder(self, hub):
+        """A stop has given the name up meanwhile, and another program has taken it."""
+        from appinfra import DotDict
+
+        def stopped_meanwhile(*_):
+            hub.stop_agent("a")
+            assert hub._handle_bus_request(RegisterRequest(agent_id="a"), b"id1").success
+            raise RuntimeError("it was stopped")
+
+        with (
+            patch.object(hub, "_spawn_service", side_effect=stopped_meanwhile),
+            pytest.raises(RuntimeError, match="it was stopped"),
+        ):
+            hub.start_agent("a", DotDict({}))
+
+        assert hub.registry.get("a") is not None
 
 
 class TestHubSpawnService:
@@ -790,7 +807,7 @@ class TestHubStopAgent:
     def test_stop_agent_with_runner(self, hub):
         """stop_agent stops its service, unregisters, publishes a notice."""
         hub.registry.register("agent-1")
-        hub._injected.add("agent-1")
+        hub._injected["agent-1"] = object()
 
         hub.stop_agent("agent-1")
 
@@ -812,7 +829,7 @@ class TestHubStopAgent:
         """stop_agent cleans up even if stopping its service raises."""
         hub.registry.register("agent-1")
         hub._services.remove.side_effect = RuntimeError("stop failed")
-        hub._injected.add("agent-1")
+        hub._injected["agent-1"] = object()
 
         with pytest.raises(RuntimeError, match="stop failed"):
             hub.stop_agent("agent-1")
@@ -824,7 +841,7 @@ class TestHubStopAgent:
     def test_another_program_is_refused_the_name_until_the_stop_is_done(self, hub):
         """The agent has unregistered, but its service, and the cleanup after it, are to come."""
         hub.registry.register("a")
-        hub._injected.add("a")
+        hub._injected["a"] = object()
         refused = []
 
         def ending():
@@ -841,7 +858,7 @@ class TestHubStopAgent:
     def test_a_second_stop_leaves_the_names_next_holder(self, hub):
         """Of two stops at once, one gives the name up; the other's cleanup comes after that."""
         hub.registry.register("a")
-        hub._injected.add("a")
+        hub._injected["a"] = object()
         ends = hub._services.remove.return_value.join
 
         def other_stop_is_done():
@@ -855,6 +872,28 @@ class TestHubStopAgent:
 
         assert hub.registry.get("a") is not None
         hub._bus.forget.assert_called_once()
+
+    def test_a_stop_leaves_an_agent_started_after_it_was_called(self, hub):
+        """Another stop and a restart get their turns before it."""
+        from appinfra import DotDict
+
+        turn = hub._turn
+
+        def after_a_restart(name):
+            hub._turn = turn
+            hub.stop_agent("a")
+            hub.start_agent("a", DotDict({}))
+            return turn(name)
+
+        with patch.object(hub, "_spawn_service"):
+            hub.start_agent("a", DotDict({}))
+            hub._turn = after_a_restart
+
+            hub.stop_agent("a")
+
+        assert hub.registry.get("a") is not None
+        assert "a" in hub._injected
+        hub._services.remove.assert_called_once()  # by the other stop
 
 
 class TestHubGetInsights:

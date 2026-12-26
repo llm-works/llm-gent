@@ -183,6 +183,20 @@ class TestCoreStop:
         assert info.status == State.FAILED.value
         assert info.error == "stop failed"
 
+    @pytest.mark.parametrize("failure", [None, RuntimeError("stop failed")])
+    @patch("llm_gent.runtime.core.AgentService")
+    def test_a_stopped_agent_leaves_nothing_behind(
+        self, mock_svc_cls, core, registry, services, failure
+    ):
+        """Else each name ever started would keep an entry."""
+        _register_agent(registry)
+        core.start("test-agent")
+        services.remove.side_effect = failure
+
+        core.stop("test-agent")
+
+        assert core._holders == {}
+
 
 # =============================================================================
 # Ask / Feedback tests

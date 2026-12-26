@@ -57,7 +57,7 @@ class Core:
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
-        self._holders: dict[str, Holder] = {}  # the agents started, as the bus knows them
+        self._holders: dict[str, Holder] = {}  # the running agents, as the bus knows them
 
     @property
     def registry(self) -> AgentRegistry:
@@ -128,7 +128,8 @@ class Core:
             handle.error = str(e)
             self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
         finally:
-            self._bus.forget(self._holders[name])  # one that was killed has not unregistered
+            if holder := self._holders.pop(name, None):  # None: another stop has taken it
+                self._bus.forget(holder)  # one that was killed has not unregistered
 
         return AgentInfo.from_handle(handle)
 

@@ -54,6 +54,10 @@ if TYPE_CHECKING:
     from appinfra.log import Logger
 
 
+#: Seconds a stop waits for its turn before it ends, again if need be, the start that has it.
+_TURN_SECS = 0.1
+
+
 @dataclass
 class HubConfig:
     """Configuration for the swarm hub."""
@@ -105,9 +109,10 @@ class Hub:
         self._registry = Registry(dead_timeout=config.dead_timeout)
         self._runtime = Runtime(lg)  # started by start()
         self._services: Services | None = None  # started by start()
-        self._injected: set[str] = set()  # names of the injected agents, starting ones too
-        # Re-entrant, as a signal handler may call stop() on the thread that holds it
-        self._giving_up = threading.RLock()
+        # The injected agents by name, starting ones too: a token of the start each came from
+        self._injected: dict[str, object] = {}
+        # By agent name; re-entrant, as a signal handler may call stop() on the thread that has one
+        self._turns: dict[str, threading.RLock] = {}
 
     @property
     def registry(self) -> Registry:
@@ -247,30 +252,44 @@ class Hub:
         Raises:
             ValueError: The name is taken: by a running agent or by the hub.
         """
-        if self._name_taken(name):
-            raise ValueError(f"agent name {name} is taken")
+        self._require_free(name)  # at once: a start or stop of it under way may take long
+        with self._turn(name):
+            self._require_free(name)
+            entry = self._start_injected(name, config, llm_config, learn_config)
+        self._lg.info("agent started", extra={"agent": name})
+        return entry
+
+    def _start_injected(
+        self, name: str, config: DotDict, llm_config: Any | None, learn_config: Any | None
+    ) -> AgentEntry:
+        """Take the name and start the agent's service; if that fails, give the name up."""
         config["name"] = name
-        self._injected.add(name)  # before its start, so a stop() meanwhile ends it with the others
+        start = object()
+        self._injected[name] = start  # first, so a stop() meanwhile ends it with the others
         entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
 
         self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
             self._spawn_service(name, config, llm_config, learn_config)
         except Exception:
-            self._registry.unregister(name)
-            self._injected.discard(name)  # last: the name is another program's to take from here
+            if self._injected.get(name) is start:  # else a signal's stop() here gave it up
+                self._registry.unregister(name)
+                del self._injected[name]  # last: the name is another program's to take from here
             raise
-
-        self._lg.info("agent started", extra={"agent": name})
         return entry
 
-    def _name_taken(self, name: str) -> bool:
-        """True if an injected or registered agent, the hub or a service of its own holds *name*."""
-        return (
+    def _turn(self, name: str) -> threading.RLock:
+        """What a start or stop of agent *name* holds: they take turns."""
+        return self._turns.setdefault(name, threading.RLock())
+
+    def _require_free(self, name: str) -> None:
+        """ValueError if an agent, the hub or a service of its own holds *name*."""
+        if (
             name in self._injected
             or self._registry.get(name) is not None
             or name in (HUB, ZMQCoordinatorBus.name, HeartbeatService.NAME)
-        )
+        ):
+            raise ValueError(f"agent name {name} is taken")
 
     def _spawn_service(
         self, name: str, config: DotDict, llm_config: Any | None, learn_config: Any | None
@@ -314,28 +333,43 @@ class Hub:
         return self._services
 
     def stop_agent(self, name: str) -> None:
-        """Stop an injected agent.
+        """Stop an injected agent; a start of it that still waits fails.
+
+        An agent started under the name after the call is left alone.
 
         Args:
             name: Agent name.
         """
-        injected = name in self._injected
+        start = self._injected.get(name)
+        turn = self._turn(name)
+        while not turn.acquire(timeout=_TURN_SECS):  # a start has it until its agent runs: end that
+            if self._injected.get(name) is not start:
+                return  # another stop has ended it
+            if self._services is not None:
+                self._services.remove(name, timeout=self._config.stop_timeout)
         try:
-            if injected:
+            if self._injected.get(name) is start:
+                self._stop_in_turn(name, start)
+        finally:
+            turn.release()
+
+    def _stop_in_turn(self, name: str, start: object | None) -> None:
+        """End the service of the agent from *start* and give its name up, also if that fails."""
+        try:
+            if start is not None:
                 stop_agent(self._started_services(), name, self._config.stop_timeout)
         finally:
-            self._give_up_name(name, injected)
+            self._give_up_name(name, start)
 
-    def _give_up_name(self, name: str, injected: bool) -> None:
+    def _give_up_name(self, name: str, start: object | None) -> None:
         """Take a stopped agent off bus and registry, unless another stop of it has done so."""
-        with self._giving_up:
-            if injected and name not in self._injected:
-                return  # the name may be another program's by now
-            self._bus.forget(self._bus.holder(name))  # one that was killed has not unregistered
-            if self._registry.unregister(name):
-                self._publish_membership(AgentLeft(agent_id=name, reason="shutdown"))
-            self._injected.discard(name)  # last: the name is another program's to take from here
-            self._lg.info("agent stopped", extra={"agent": name})
+        if self._injected.get(name) is not start:
+            return  # a signal's stop(), on this thread: the name may be another program's by now
+        self._bus.forget(self._bus.holder(name))  # one that was killed has not unregistered
+        if self._registry.unregister(name):
+            self._publish_membership(AgentLeft(agent_id=name, reason="shutdown"))
+        self._injected.pop(name, None)  # last: the name is another program's to take from here
+        self._lg.info("agent stopped", extra={"agent": name})
 
     def cleanup_dead_agents(self) -> list[str]:
         """Remove dead agents from registry and bus, and publish their leaving."""
