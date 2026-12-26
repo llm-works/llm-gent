@@ -3,9 +3,11 @@
 
 """Tests for the swarm hub coordinator."""
 
+import errno
 from unittest.mock import MagicMock, call, patch
 
 import pytest
+import zmq
 from appinfra.runtime import Runtime, Target
 from appinfra.service import Config as ServicesConfig
 from appinfra.service import RestartPolicy
@@ -13,19 +15,18 @@ from appinfra.service import RestartPolicy
 from llm_gent.bus.protocol import (
     AgentJoined,
     AgentLeft,
+    AskProgress,
+    AskRequest,
     AskResponse,
     ErrorReport,
     ErrorRequest,
     HeartbeatRequest,
     HeartbeatResponse,
     RegisterRequest,
-    RelayRequest,
-    RelayResponse,
     Response,
     ShutdownNotice,
     UnregisterRequest,
 )
-from llm_gent.bus.transport import WorkerBusConfig
 from llm_gent.core.agent import AskStep
 from llm_gent.hub import Hub, HubConfig
 from llm_gent.hub.heartbeat import HeartbeatService
@@ -48,8 +49,9 @@ def hub(lg):
     start() is not called: the services stand in for the ones it would start.
     """
     config = HubConfig(max_restarts=3, shutdown_grace_secs=0.0, stop_timeout=7.0)
-    h = Hub(lg, config, bus_config=WorkerBusConfig())
+    h = Hub(lg, config)
     h._bus = MagicMock()
+    h._client = MagicMock()
     h._runtime = MagicMock(spec=Runtime)  # a call it no longer has fails here
     h._services = MagicMock()
     return h
@@ -178,6 +180,19 @@ class TestHubHeartbeat:
         assert entry is not None
         assert entry.stats.ticks == 10
 
+    def test_a_heartbeat_response_without_stats_keeps_the_last_ones(self, hub):
+        """A busy agent's bus answers for it: it is alive, its stats come later."""
+        from llm_gent.bus.protocol import AgentStats
+
+        entry = hub.registry.register("worker-1")
+        hub.registry.heartbeat("worker-1", AgentStats(ticks=10))
+        before = entry.last_heartbeat
+
+        hub._handle_heartbeat_response(HeartbeatResponse(id="r2", agent_id="worker-1"))
+
+        assert entry.stats.ticks == 10
+        assert entry.last_heartbeat > before
+
     def test_heartbeat_p2p_updates_registry(self, hub):
         """Agent-initiated p2p heartbeat updates registry and returns response."""
         from llm_gent.bus.protocol import AgentStats, HeartbeatRequest
@@ -295,9 +310,10 @@ class TestHubShutdown:
     def test_stop_with_zero_grace_skips_wait(self, hub):
         """Hub with 0 grace period doesn't sleep."""
         hub._config.shutdown_grace_secs = 0.0
-        hub.stop()
+        with patch.object(hub.registry, "wait_empty") as wait:
+            hub.stop()
         hub._bus.broadcast.assert_called_once()
-        hub._bus.stop.assert_called_once()
+        wait.assert_not_called()
 
     def test_stop_gives_every_agent_the_whole_stop_timeout_at_once(self, hub):
         """Every agent is told to stop before any is waited for, and the Services cancelled last."""
@@ -318,8 +334,8 @@ class TestHubShutdown:
         assert max(told) < joined[0]
         assert joined[1] < calls.index("services.cancel")
 
-    def test_stop_ends_the_services_before_cleaning_up_each_agent(self, hub):
-        """stop() ends every service, then cleans up per agent, the bus, and the runtime last."""
+    def test_stop_ends_the_bus_after_the_agents_and_the_runtime_last(self, hub):
+        """Agents unregister over the bus, and their leaving is broadcast on it."""
         order = MagicMock()
         hub._bus, hub._services, hub._runtime = order.bus, order.services, order.runtime
         hub._injected.add("agent-1")
@@ -327,12 +343,15 @@ class TestHubShutdown:
 
         hub.stop()
 
-        calls = [c[0] for c in order.mock_calls]
-        order.services.cancel.assert_called_once_with(7.0)
-        cancelled = calls.index("services.cancel().join")
-        assert cancelled < calls.index("bus.remove_agent_transport")
-        assert cancelled < calls.index("bus.stop")
-        assert calls[-1] == "runtime.cancel().join"
+        order.services.cancel.assert_called_once_with(7.0)  # the bus is one of the services
+        cancelled = order.mock_calls.index(call.services.cancel(7.0))
+        assert order.mock_calls.index(call.services.remove("agent-1", timeout=7.0)) < cancelled
+        left = [
+            i for i, c in enumerate(order.mock_calls) if c.args and isinstance(c.args[0], AgentLeft)
+        ]
+        assert len(left) == 1
+        assert left[0] < cancelled
+        assert order.mock_calls[-1][0] == "runtime.cancel().join"
         assert hub._services is None
         assert hub.registry.get("agent-1") is None
 
@@ -342,7 +361,6 @@ class TestHubShutdown:
 
         services = hub._services
         with (
-            patch.object(hub, "_create_channel"),
             patch.object(hub, "_spawn_service", side_effect=KeyboardInterrupt),
             pytest.raises(KeyboardInterrupt),
         ):
@@ -356,105 +374,87 @@ class TestHubShutdown:
 
 
 class TestHubAskFeedback:
-    """Tests for ask/feedback via channels."""
+    """Tests for ask/feedback over the bus."""
 
-    def test_ask_uses_channel(self, hub):
-        """Ask submits request through channel."""
-        from llm_gent.bus.protocol import AskResponse
+    @pytest.fixture
+    def client(self, hub):
+        """What the hub asks agent-1, which is registered, through."""
+        hub.registry.register("agent-1")
+        return hub._client
 
-        mock_channel = MagicMock()
-        mock_channel.submit.return_value = AskResponse(id="x", response="hello", session="s-1")
-        hub._channels["agent-1"] = mock_channel
+    def test_ask_goes_over_the_bus(self, hub, client):
+        client.submit.return_value = AskResponse(id="x", response="hello", session="s-1")
 
-        result = hub.ask("agent-1", "question", session="s-1", kwargs={"job": "j-1"})
+        result = hub.ask("agent-1", "question", session="s-1", kwargs={"job": "j-1"}, timeout=5.0)
+
         assert result == Answer(response="hello", session="s-1")
-        sent = mock_channel.submit.call_args[0][0]
+        name, sent, timeout = client.submit.call_args.args
+        assert (name, timeout) == ("agent-1", 5.0)
         assert (sent.session, sent.kwargs, sent.stream) == ("s-1", {"job": "j-1"}, False)
 
-    def test_ask_stream_yields_the_steps_then_the_answer(self, hub):
-        from llm_gent.bus.protocol import AskProgress, AskResponse
-
-        mock_channel = MagicMock()
-        mock_channel.stream.return_value = iter(
+    def test_ask_stream_yields_the_steps_then_the_answer(self, hub, client):
+        client.stream.return_value = iter(
             [
                 AskProgress(id="x", name="model_call", data={"iteration": 1}),
                 AskResponse(id="x", response="hello", session="s-1"),
             ]
         )
-        hub._channels["agent-1"] = mock_channel
 
         items = list(hub.ask_stream("agent-1", "question", timeout=5.0))
 
         assert items == [AskStep("model_call", {"iteration": 1}), Answer("hello", "s-1")]
-        assert mock_channel.stream.call_args[0][0].stream is True
-        assert mock_channel.stream.call_args[1] == {"timeout": 5.0}
+        name, sent, timeout = client.stream.call_args.args
+        assert (name, sent.stream, timeout) == ("agent-1", True, 5.0)
 
-    def test_ask_stream_failure_raises_after_the_steps(self, hub):
-        from llm_gent.bus.protocol import AskProgress, AskResponse
-
-        mock_channel = MagicMock()
-        mock_channel.stream.return_value = iter(
+    def test_ask_stream_failure_raises_after_the_steps(self, hub, client):
+        client.stream.return_value = iter(
             [
                 AskProgress(id="x", name="model_call"),
                 AskResponse(id="x", success=False, error="oops"),
             ]
         )
-        hub._channels["agent-1"] = mock_channel
         stream = hub.ask_stream("agent-1", "question")
 
         assert next(stream) == AskStep("model_call")
         with pytest.raises(RuntimeError, match="ask failed: oops"):
             next(stream)
 
-    def test_ask_unknown_agent_raises(self, hub):
-        """Ask raises KeyError for unknown agent."""
-        with pytest.raises(KeyError, match="No channel"):
-            hub.ask("ghost", "question")
+    def test_an_unknown_agent_raises(self, hub):
+        """At once: forward() does not wait for its first chunk to be taken."""
+        for send in (
+            lambda: hub.ask("ghost", "question"),
+            lambda: hub.forward("ghost", AskRequest(question="question")),
+            lambda: hub.feedback("ghost", "msg"),
+        ):
+            with pytest.raises(KeyError, match="Agent not found: ghost"):
+                send()
 
-    def test_feedback_uses_channel(self, hub):
-        """Feedback submits request through channel."""
-        mock_channel = MagicMock()
-        hub._channels["agent-1"] = mock_channel
-
+    def test_feedback_goes_over_the_bus(self, hub, client):
         hub.feedback("agent-1", "good job")
-        mock_channel.submit.assert_called_once()
 
-    def test_ask_failure_raises_runtime_error(self, hub):
+        name, sent, _ = client.submit.call_args.args
+        assert (name, sent.message) == ("agent-1", "good job")
+
+    def test_ask_failure_raises_runtime_error(self, hub, client):
         """Ask raises RuntimeError when agent returns failure response."""
-        mock_channel = MagicMock()
-        mock_channel.submit.return_value = AskResponse(id="x", success=False, error="oops")
-        hub._channels["agent-1"] = mock_channel
+        client.submit.return_value = AskResponse(id="x", success=False, error="oops")
 
         with pytest.raises(RuntimeError, match="ask failed: oops"):
             hub.ask("agent-1", "question")
 
-    def test_ask_answered_with_another_response_raises(self, hub):
+    def test_ask_answered_with_another_response_raises(self, hub, client):
         """A runner that does not know the ask answers with a plain Response: its error is raised."""
-        mock_channel = MagicMock()
-        mock_channel.submit.return_value = Response(
-            id="x", success=False, error="unknown request type"
-        )
-        hub._channels["agent-1"] = mock_channel
+        client.submit.return_value = Response(id="x", success=False, error="unknown request type")
 
         with pytest.raises(RuntimeError, match="unknown request type"):
             hub.ask("agent-1", "question")
 
-    def test_feedback_failure_raises_runtime_error(self, hub):
+    def test_feedback_failure_raises_runtime_error(self, hub, client):
         """Feedback raises RuntimeError when agent returns failure."""
-        mock_channel = MagicMock()
-        resp = MagicMock()
-        resp.success = False
-        resp.error = "bad feedback"
-        mock_channel.submit.return_value = resp
-        hub._channels["agent-1"] = mock_channel
+        client.submit.return_value = Response(id="x", success=False, error="bad feedback")
 
-        with pytest.raises(RuntimeError, match="feedback failed"):
+        with pytest.raises(RuntimeError, match="feedback failed: bad feedback"):
             hub.feedback("agent-1", "msg")
-
-    def test_feedback_unknown_agent_raises(self, hub):
-        """Feedback raises KeyError for unknown agent."""
-        with pytest.raises(KeyError, match="No channel"):
-            hub.feedback("ghost", "msg")
 
 
 class TestHubBroadcastPublish:
@@ -484,8 +484,7 @@ class TestHubBusProperty:
 class TestHubStart:
     """Tests for Hub.start()."""
 
-    def test_start_configures_bus(self, hub):
-        """start() starts the services and bus, wires up handlers, starts the heartbeats."""
+    def test_start_runs_the_bus_with_its_handlers_on_the_hubs_services(self, hub):
         with patch("llm_gent.hub.hub.Services") as services_cls:
             hub.start()
 
@@ -495,12 +494,17 @@ class TestHubStart:
         )
         services = services_cls.start.return_value
         assert hub._services is services
-        hub._bus.start.assert_called_once()
-        hub._bus.on_request.assert_called_once()
-        hub._bus.set_route_validator.assert_called_once()
-        hub._bus.register_async_request.assert_called_once_with("relay_request")
+        hub._bus.on_request.assert_called_once_with(hub._handle_bus_request)
         hub._bus.subscribe.assert_called_once_with("heartbeat", hub._handle_heartbeat_response)
-        services.spawn.assert_called_once()
+        assert services.spawn.call_args_list[0] == call(hub._bus)
+
+    def test_a_port_in_use_fails_the_start_before_anything_runs(self, hub):
+        hub._bus.bind.side_effect = zmq.ZMQError(errno.EADDRINUSE)
+
+        with pytest.raises(zmq.ZMQError):
+            hub.start()
+
+        hub._runtime.start.assert_not_called()
 
     def test_heartbeat_is_a_service_on_the_bus_at_the_configured_interval(self, hub):
         """The heartbeat runs as a HeartbeatService on the hub's Services."""
@@ -549,11 +553,13 @@ class TestHubStopExtended:
         hub._injected.add("bad-agent")
         hub._services.remove.side_effect = remove
         hub.registry.register("bad-agent")
+        services = hub._services
 
         hub.stop()
 
-        # Should still have called bus.stop despite the error
-        hub._bus.stop.assert_called_once()
+        # The other services and the runtime still end despite the error
+        services.cancel.assert_called_once_with(7.0)
+        hub._runtime.cancel.assert_called_once_with()
         # Warning logged for the failing agent
         lg.warning.assert_called()
 
@@ -579,93 +585,6 @@ class TestBroadcastErrorPaths:
         assert "failed to broadcast membership notice" in lg.warning.call_args[0][0]
 
 
-class TestHubRelay:
-    """Tests for _handle_relay and _relay_error."""
-
-    def test_relay_target_not_found(self, hub):
-        """Relay returns error when target agent has no channel."""
-        req = RelayRequest(
-            from_agent="a", to_agent="missing", inner_type="ask_request", inner_payload={}
-        )
-        resp = hub._handle_relay(req)
-
-        assert resp.success is False
-        assert "not found" in resp.error
-
-    def test_relay_unknown_inner_type(self, hub):
-        """Relay returns error for unknown inner message type."""
-        hub._channels["target"] = MagicMock()
-        req = RelayRequest(
-            from_agent="a", to_agent="target", inner_type="nonexistent_type", inner_payload={}
-        )
-        resp = hub._handle_relay(req)
-
-        assert resp.success is False
-        assert "Unknown inner message type" in resp.error
-
-    def test_relay_success(self, hub):
-        """Relay forwards inner message to target channel and returns response."""
-        mock_channel = MagicMock()
-        inner_resp = MagicMock()
-        inner_resp.message_type = "ask_response"
-        inner_resp.model_dump.return_value = {"response": "hi"}
-        mock_channel.submit.return_value = inner_resp
-        hub._channels["target"] = mock_channel
-
-        req = RelayRequest(
-            from_agent="sender",
-            to_agent="target",
-            inner_type="ask_request",
-            inner_payload={"question": "hello"},
-        )
-        resp = hub._handle_relay(req)
-
-        assert resp.success is True
-        assert resp.from_agent == "target"
-        assert resp.inner_type == "ask_response"
-        assert resp.inner_payload == {"response": "hi"}
-
-    def test_relay_submit_exception(self, hub):
-        """Relay catches exception from channel.submit and returns error."""
-        mock_channel = MagicMock()
-        mock_channel.submit.side_effect = TimeoutError("timed out")
-        hub._channels["target"] = mock_channel
-
-        req = RelayRequest(
-            from_agent="sender",
-            to_agent="target",
-            inner_type="ask_request",
-            inner_payload={"question": "hello"},
-        )
-        resp = hub._handle_relay(req)
-
-        assert resp.success is False
-        assert "timed out" in resp.error
-
-    def test_relay_dispatched_from_bus_request(self, hub):
-        """RelayRequest is dispatched through _handle_bus_request."""
-        hub._channels["target"] = MagicMock()
-        hub._channels["target"].submit.return_value = MagicMock(
-            message_type="ask_response",
-            model_dump=MagicMock(return_value={}),
-        )
-        req = RelayRequest(
-            from_agent="a", to_agent="target", inner_type="ask_request", inner_payload={}
-        )
-        resp = hub._handle_bus_request(req, "sender-id")
-        assert isinstance(resp, RelayResponse)
-
-    def test_relay_error_creates_error_response(self, hub):
-        """_relay_error creates a RelayResponse with failure fields."""
-        req = RelayRequest(from_agent="a", to_agent="b", inner_type="ask_request", inner_payload={})
-        resp = hub._relay_error(req, "some error")
-
-        assert resp.success is False
-        assert resp.error == "some error"
-        assert resp.from_agent == "b"
-        assert resp.inner_type == "error"
-
-
 class TestHeartbeatResponseOldProtocol:
     """Tests for heartbeat response handler edge cases."""
 
@@ -683,18 +602,14 @@ class TestHubStartAgent:
     """Tests for start_agent lifecycle."""
 
     def test_start_agent_registers_and_starts(self, hub):
-        """start_agent registers agent, creates channel, spawns its service."""
+        """start_agent registers agent, spawns its service."""
         from appinfra import DotDict
 
-        with (
-            patch.object(hub, "_create_channel") as mock_ch,
-            patch.object(hub, "_spawn_service") as mock_spawn,
-        ):
+        with patch.object(hub, "_spawn_service") as mock_spawn:
             entry = hub.start_agent("test-agent", DotDict({}))
 
             assert entry is not None
             assert entry.agent_type == AgentType.INJECTED
-            mock_ch.assert_called_once_with("test-agent")
             mock_spawn.assert_called_once()
             assert hub._injected == {"test-agent"}
 
@@ -702,7 +617,7 @@ class TestHubStartAgent:
         """The hub records injected agents by name; stop_agent takes the name out."""
         from appinfra import DotDict
 
-        with patch.object(hub, "_create_channel"), patch.object(hub, "_spawn_service"):
+        with patch.object(hub, "_spawn_service"):
             hub.start_agent("test-agent", DotDict({}))
 
         hub.stop_agent("test-agent")
@@ -714,36 +629,31 @@ class TestHubStartAgent:
         """A second start must not overwrite or clean up the running agent's state."""
         from appinfra import DotDict
 
-        with patch.object(hub, "_create_channel"), patch.object(hub, "_spawn_service"):
+        with patch.object(hub, "_spawn_service"):
             entry = hub.start_agent("test-agent", DotDict({}))
-        channel = hub._channels["test-agent"] = MagicMock()
 
         with (
-            patch.object(hub, "_create_channel") as create,
             patch.object(hub, "_spawn_service") as spawn,
             pytest.raises(ValueError, match="test-agent is taken"),
         ):
             hub.start_agent("test-agent", DotDict({}))
 
-        create.assert_not_called()
         spawn.assert_not_called()
         assert hub.registry.get("test-agent") is entry
-        assert hub._channels["test-agent"] is channel
         assert hub._injected == {"test-agent"}
 
-    def test_the_heartbeats_name_is_refused_before_anything_is_made(self, hub):
+    @pytest.mark.parametrize("name", ["hub", "hub-bus", "hub-heartbeat"])
+    def test_the_hubs_own_names_are_refused_before_anything_is_made(self, hub, name):
         from appinfra import DotDict
 
         with (
-            patch.object(hub, "_create_channel") as create,
             patch.object(hub, "_spawn_service") as spawn,
-            pytest.raises(ValueError, match="hub-heartbeat is taken"),
+            pytest.raises(ValueError, match=f"{name} is taken"),
         ):
-            hub.start_agent(HeartbeatService.NAME, DotDict({}))
+            hub.start_agent(name, DotDict({}))
 
-        create.assert_not_called()
         spawn.assert_not_called()
-        assert hub.registry.get(HeartbeatService.NAME) is None
+        assert hub.registry.get(name) is None
 
     def test_a_connected_external_agents_name_is_refused_and_its_entry_kept(self, hub):
         """The entry stays the external agent's: not overwritten, not unregistered."""
@@ -752,13 +662,11 @@ class TestHubStartAgent:
         hub.registry.register("ext", capabilities=["search"])
 
         with (
-            patch.object(hub, "_create_channel") as create,
             patch.object(hub, "_spawn_service") as spawn,
             pytest.raises(ValueError, match="ext is taken"),
         ):
             hub.start_agent("ext", DotDict({}))
 
-        create.assert_not_called()
         spawn.assert_not_called()
         entry = hub.registry.get("ext")
         assert entry.agent_type == AgentType.EXTERNAL
@@ -769,31 +677,14 @@ class TestHubStartAgent:
         from appinfra import DotDict
 
         with (
-            patch.object(hub, "_create_channel"),
             patch.object(hub, "_spawn_service", side_effect=RuntimeError("no runner")),
-            patch.object(hub, "_cleanup_agent_resources") as mock_cleanup,
+            pytest.raises(RuntimeError, match="no runner"),
         ):
-            with pytest.raises(RuntimeError, match="no runner"):
-                hub.start_agent("bad-agent", DotDict({}))
+            hub.start_agent("bad-agent", DotDict({}))
 
-            mock_cleanup.assert_called_once_with("bad-agent")
-            # Agent should be unregistered after failure
-            assert hub.registry.get("bad-agent") is None
-            assert hub._injected == set()
-
-    def test_start_agent_cleanup_on_channel_failure(self, hub):
-        """start_agent cleans up on channel creation failure."""
-        from appinfra import DotDict
-
-        with (
-            patch.object(hub, "_create_channel", side_effect=RuntimeError("zmq fail")),
-            patch.object(hub, "_cleanup_agent_resources") as mock_cleanup,
-        ):
-            with pytest.raises(RuntimeError, match="zmq fail"):
-                hub.start_agent("bad-agent", DotDict({}))
-
-            mock_cleanup.assert_called_once_with("bad-agent")
-            assert hub.registry.get("bad-agent") is None
+        # Agent should be unregistered after failure
+        assert hub.registry.get("bad-agent") is None
+        assert hub._injected == set()
 
 
 class TestHubSpawnService:
@@ -825,7 +716,7 @@ class TestHubSpawnService:
         appinfra counts the restarts."""
         from appinfra import DotDict
 
-        hub = Hub(lg, HubConfig(max_restarts=2, restart_window=60.0), bus_config=WorkerBusConfig())
+        hub = Hub(lg, HubConfig(max_restarts=2, restart_window=60.0))
         hub._services = MagicMock()
 
         hub._spawn_service("agent-1", DotDict({}), None, None)
@@ -846,6 +737,8 @@ class TestHubSpawnService:
 
         assert first is not second
         assert mock_svc.call_args.kwargs["agent_name"] == "agent-1"
+        assert mock_svc.call_args.kwargs["bus"] is hub._bus.client.return_value
+        hub._bus.client.assert_called_with("agent-1")
 
     def test_a_service_that_does_not_start_leaves_the_services(self, hub):
         """A failed start removes the spawned service, then raises how it failed."""
@@ -866,28 +759,13 @@ class TestHubSpawnService:
             hub._spawn_service("agent-1", DotDict({}), None, None)
 
 
-class TestHubCreateChannel:
-    """Tests for _create_channel."""
-
-    def test_create_channel_stores_channel(self, hub):
-        """_create_channel creates the agent's transport and stores its correlator."""
-        mock_transport = MagicMock()
-        hub._bus.create_agent_transport.return_value = mock_transport
-
-        hub._create_channel("agent-1")
-
-        hub._bus.create_agent_transport.assert_called_once_with("agent-1")
-        assert hub._channels["agent-1"] is mock_transport.correlator
-
-
 class TestHubStopAgent:
     """Tests for stop_agent."""
 
     def test_stop_agent_with_runner(self, hub):
-        """stop_agent stops its service, cleans up, unregisters, broadcasts."""
+        """stop_agent stops its service, unregisters, broadcasts."""
         hub.registry.register("agent-1")
         hub._injected.add("agent-1")
-        hub._channels["agent-1"] = MagicMock()
         hub._bus.broadcast.reset_mock()
 
         hub.stop_agent("agent-1")
@@ -895,7 +773,6 @@ class TestHubStopAgent:
         hub._services.remove.assert_called_once_with("agent-1", timeout=7.0)
         hub._services.remove.return_value.join.assert_called_once()
         assert "agent-1" not in hub._injected
-        assert "agent-1" not in hub._channels
         assert hub.registry.get("agent-1") is None
         # AgentLeft broadcast
         left_calls = [
@@ -946,18 +823,3 @@ class TestHubGetInsights:
         """get_insights returns empty list for unknown agent."""
         insights = hub.get_insights("ghost")
         assert insights == []
-
-
-class TestRequireChannel:
-    """Tests for _require_channel."""
-
-    def test_require_channel_found(self, hub):
-        """_require_channel returns channel when it exists."""
-        mock_channel = MagicMock()
-        hub._channels["agent-1"] = mock_channel
-        assert hub._require_channel("agent-1") is mock_channel
-
-    def test_require_channel_not_found(self, hub):
-        """_require_channel raises KeyError when channel missing."""
-        with pytest.raises(KeyError, match="No channel"):
-            hub._require_channel("ghost")

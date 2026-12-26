@@ -114,20 +114,11 @@ class ServeTool(Tool):
         """Create and configure the swarm hub."""
         from appinfra import DotDict
 
-        from ...bus.transport import WorkerBusConfig
         from ...hub import Hub
-
-        hub_yaml = config.hub
-        bus_config = WorkerBusConfig(
-            router_port=hub_yaml.router_port,
-            pub_port=hub_yaml.pub_port,
-            sub_port=hub_yaml.sub_port,
-        )
 
         return Hub(
             lg=self.lg,
-            config=self._hub_config(hub_yaml),
-            bus_config=bus_config,
+            config=self._hub_config(config.hub),
             llm_config=DotDict(config.llm),
             learn_config=learn_config,
             variables=self._parse_env_vars(),

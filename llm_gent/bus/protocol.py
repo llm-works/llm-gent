@@ -32,7 +32,7 @@ class MessageTier(StrEnum):
     Inspired by FIX protocol session/application separation:
     - SYSTEM: infrastructure (heartbeat, registration, shutdown)
     - APPLICATION: business logic (ask, feedback, errors)
-    - CUSTOM: agent-defined protocols (relay, collaboration)
+    - CUSTOM: agent-defined protocols (collaboration)
     """
 
     SYSTEM = "system"
@@ -192,15 +192,16 @@ class HeartbeatRequest(Request):
 class HeartbeatResponse(Response):
     """Heartbeat response from agent (broadcast) or hub (p2p).
 
-    When responding to a broadcast, agent sets agent_id, round_id, and stats.
-    When hub acknowledges a p2p heartbeat, hub sets agent_id and ack_time.
+    When responding to a broadcast, agent sets agent_id, round_id, and stats;
+    its bus, answering for it at once, leaves stats unset. When hub
+    acknowledges a p2p heartbeat, hub sets agent_id and ack_time.
     """
 
     message_type: ClassVar[str] = "heartbeat_response"
 
     agent_id: str = ""
     round_id: str = ""
-    stats: AgentStats = Field(default_factory=AgentStats)
+    stats: AgentStats | None = None
     ack_time: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 
@@ -368,42 +369,13 @@ class AgentLeft(Message):
     reason: str = "voluntary"  # voluntary | dead | shutdown
 
 
-# -- Relay (agent-to-agent via hub) --
-
-
-class RelayRequest(Request):
-    """Agent asks hub to forward a request to another agent.
-
-    The hub forwards the inner payload to the target agent,
-    waits for the response, and returns it to the sender.
-    """
-
-    message_type: ClassVar[str] = "relay_request"
-    tier: ClassVar[MessageTier] = MessageTier.CUSTOM
-
-    from_agent: str
-    to_agent: str
-    inner_type: str
-    inner_payload: dict[str, Any] = Field(default_factory=dict)
-
-
-class RelayResponse(Response):
-    """Hub returns the target agent's response to the sender."""
-
-    message_type: ClassVar[str] = "relay_response"
-    tier: ClassVar[MessageTier] = MessageTier.CUSTOM
-
-    from_agent: str
-    inner_type: str
-    inner_payload: dict[str, Any] = Field(default_factory=dict)
-
-
 # =============================================================================
 # Message registry
 # =============================================================================
 
 
 MESSAGE_REGISTRY: dict[str, type[Message]] = {
+    "response": Response,
     "register_request": RegisterRequest,
     "register_response": RegisterResponse,
     "heartbeat_request": HeartbeatRequest,
@@ -422,6 +394,4 @@ MESSAGE_REGISTRY: dict[str, type[Message]] = {
     "shutdown_notice": ShutdownNotice,
     "agent_joined": AgentJoined,
     "agent_left": AgentLeft,
-    "relay_request": RelayRequest,
-    "relay_response": RelayResponse,
 }

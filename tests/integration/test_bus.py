@@ -1,323 +1,363 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Integration tests for ZMQ bus communication.
+"""The bus on a real runtime, its programs connected over real ZMQ sockets on localhost."""
 
-These tests start real ZMQ sockets on localhost and test actual
-message passing between coordinator and worker bus instances.
-"""
-
+import contextlib
 import errno
+import queue
 import socket
 import threading
+from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from typing import Any
 
 import pytest
 import zmq
-from appinfra.runtime import Correlator
+from appinfra.runtime import Chan, ChanClosedError, Runtime, Target
+from appinfra.service import Config as ServicesConfig
+from appinfra.service import Services
 
+from llm_gent.bus.client import HUB, Call, Client
 from llm_gent.bus.protocol import (
     AgentStats,
+    AskProgress,
+    AskRequest,
+    AskResponse,
+    FeedbackRequest,
     HeartbeatRequest,
     HeartbeatResponse,
     Message,
     RegisterRequest,
     RegisterResponse,
+    Request,
     Response,
     UnregisterRequest,
+    UnregisterResponse,
 )
-from llm_gent.bus.transport import ZMQCoordinatorBus, ZMQWorkerBus
+from llm_gent.bus.transport import HEARTBEAT, ZMQCoordinatorBus, ZMQWorkerBus
 from tests.integration._ports import (
     coordinator_config,
     start_on_free_ports,
     worker_config,
 )
-from tests.integration._zmq import send_until
+from tests.integration._zmq import holds, send_until
 
 
 pytestmark = pytest.mark.integration
 
+LIMIT = 10.0
+"""Seconds a wait may take before the test fails."""
 
-def _start_coordinator(lg: Any, ports: list[int]) -> tuple[ZMQCoordinatorBus, list[int]]:
-    """A started coordinator bus bound to ``ports``."""
-    coord = ZMQCoordinatorBus(lg, coordinator_config(ports))
-    coord.start()
-    return coord, ports
+
+def _register(request: Request, _: str | None) -> Response:
+    """A hub that takes every registration."""
+    if isinstance(request, RegisterRequest):
+        return RegisterResponse(id=request.id, agent_id=request.agent_id)
+    if isinstance(request, UnregisterRequest):
+        return UnregisterResponse(id=request.id, agent_id=request.agent_id)
+    return Response(id=request.id, success=False, error="unknown")
+
+
+@dataclass
+class _Swarm:
+    """The hub's bus, on ``services``, and the buses of two other programs, each on its own."""
+
+    services: Services
+    hub: ZMQCoordinatorBus
+    programs: list[ZMQWorkerBus]
+    programs_services: list[Services]
+
+    def join(self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str) -> tuple[Client, Chan[Any]]:
+        """Register agent ``name`` on ``bus``; its client and its Chan."""
+        client, inbox = bus.client(name), Chan[Any](None)
+        response = client.submit(HUB, RegisterRequest(agent_id=name), LIMIT, inbox=inbox)
+        assert response.success
+        return client, inbox
+
+
+def _bound_bus(lg: Any, ports: list[int]) -> tuple[ZMQCoordinatorBus, list[int]]:
+    bus = ZMQCoordinatorBus(lg, coordinator_config(ports))
+    bus.bind()
+    return bus, ports
+
+
+def _started_services(runtime: Runtime) -> Services:
+    return Services.start(runtime, ServicesConfig(target=Target.LOCAL))
 
 
 @pytest.fixture
-def bus_pair():
-    """Create coordinator + worker bus pair.
-
-    No parent transport is created -- agent→hub requests go through the
-    coordinator's on_request handler. The worker's DEALER transport has a
-    correlator for request/reply, and queues requests until it has connected.
-    """
-    from unittest.mock import MagicMock
-
-    lg = MagicMock()
-    coord, ports = start_on_free_ports(lambda p: _start_coordinator(lg, p))
-    worker = ZMQWorkerBus(lg, "test-worker", worker_config(ports))
-    worker.start()
-
-    assert worker.transport is not None
-    child_channel: Correlator[Any] = worker.transport.correlator
-
-    yield coord, worker, child_channel
-
-    child_channel.close()
-    worker.stop()
-    coord.stop()
+def swarm(test_logger) -> Generator[_Swarm, None, None]:
+    hub, ports = start_on_free_ports(lambda p: _bound_bus(test_logger, p))
+    hub.on_request(_register)
+    programs = [ZMQWorkerBus(test_logger, worker_config(ports)) for _ in range(2)]
+    with Runtime(test_logger) as hubs, Runtime(test_logger) as first, Runtime(test_logger) as last:
+        services = _started_services(hubs)
+        services.spawn(hub).wait_ready()
+        others = [_started_services(first), _started_services(last)]
+        for other, bus in zip(others, programs, strict=True):
+            other.spawn(bus).wait_ready()
+        yield _Swarm(services, hub, programs, others)
 
 
-class TestRequestResponse:
-    """Tests for RPC-style request/response over channels backed by ZMQ."""
+@pytest.fixture
+def serve() -> Generator[Callable[..., None], None, None]:
+    """Answers what comes to an agent's Chan, on a thread each, until the test ends."""
+    served: list[tuple[Chan[Any], threading.Thread]] = []
 
-    def test_worker_register_with_coordinator(self, bus_pair):
-        """Worker sends register request via channel, coordinator responds."""
-        coord, worker, child_ch = bus_pair
+    def start(inbox: Chan[Any], reply: Callable[[Call], None]) -> None:
+        def run() -> None:
+            for item in inbox:
+                if isinstance(item, Call):
+                    reply(item)
 
-        def handle_request(req, sender_id):
-            if isinstance(req, RegisterRequest):
-                return RegisterResponse(id=req.id, agent_id=req.agent_id)
-            return Response(id=req.id, success=False, error="unknown")
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        served.append((inbox, thread))
 
-        coord.on_request(handle_request)
+    yield start
+    for inbox, thread in served:
+        inbox.close()
+        thread.join(LIMIT)
 
-        req = RegisterRequest(agent_id="test-worker", capabilities=["test"])
-        resp = child_ch.submit(req, timeout=5.0)
 
-        assert isinstance(resp, RegisterResponse)
+def _echo(call: Call) -> None:
+    """Answer an ask with its question, two steps ahead of it if streamed."""
+    request = call.request
+    assert isinstance(request, AskRequest)
+    if request.stream:
+        for step in ("one", "two"):
+            call.answer(AskProgress(id=request.id, name=step))
+    call.answer(AskResponse(id=request.id, response=request.question, session=call.source))
 
-    def test_worker_unregister(self, bus_pair):
-        """Worker sends unregister via channel."""
-        from llm_gent.bus.protocol import UnregisterResponse
 
-        coord, worker, child_ch = bus_pair
+class TestRequests:
+    """Requests between the hub and agents of its process, or of another program."""
 
-        def handle_request(req, sender_id):
-            if isinstance(req, UnregisterRequest):
-                return UnregisterResponse(id=req.id, agent_id=req.agent_id)
-            return RegisterResponse(id=req.id, agent_id="unknown")
+    def test_an_agent_registers_and_unregisters_from_another_program(self, swarm):
+        client, _ = swarm.join(swarm.programs[0], "a")
 
-        coord.on_request(handle_request)
+        response = client.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT)
 
-        req = UnregisterRequest(agent_id="test-worker")
-        resp = child_ch.submit(req, timeout=5.0)
-        assert resp.success is True
+        assert isinstance(response, UnregisterResponse)
 
-    def test_timeout_when_no_handler(self, bus_pair):
-        """Channel submit times out if coordinator has no handler."""
-        _, _, child_ch = bus_pair
+    def test_a_failed_response_arrives_as_one(self, swarm):
+        client = swarm.programs[0].client("a")
 
-        req = RegisterRequest(agent_id="test")
+        response = client.submit(HUB, FeedbackRequest(message="?"), LIMIT)
+
+        assert (response.success, response.error) == (False, "unknown")
+
+    def test_a_hub_handler_that_raises_fails_the_request(self, swarm):
+        def broken(request: Request, _: str | None) -> Response:
+            raise ValueError("broken handler")
+
+        swarm.hub.on_request(broken)
+
+        response = swarm.programs[0].client("a").submit(HUB, FeedbackRequest(message="?"), LIMIT)
+
+        assert not response.success
+        assert "broken handler" in (response.error or "")
+
+    @pytest.mark.parametrize("asker", ["hub", "same program", "other program"])
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_an_agent_is_asked_wherever_it_and_the_asker_are(self, swarm, serve, home, asker):
+        """The hub's process and two other programs: the asker names the agent, no more."""
+        bus = swarm.hub if home == "hub" else swarm.programs[0]
+        askers = {"hub": swarm.hub, "same program": bus, "other program": swarm.programs[1]}
+        serve(swarm.join(bus, "echo")[1], _echo)
+        client = askers[asker].client("asker")
+        ask = AskRequest(question="hi", stream=True)
+
+        *steps, last = client.stream("echo", ask, LIMIT)
+
+        assert [s.name for s in steps] == ["one", "two"]
+        assert (last.response, last.session) == ("hi", "asker")
+
+    @pytest.mark.parametrize("where", ["hub", "program"])
+    def test_asking_an_agent_nobody_knows_fails_at_once(self, swarm, where):
+        bus = swarm.hub if where == "hub" else swarm.programs[0]
+
+        response = bus.client("asker").submit("nobody", AskRequest(question="hi"), LIMIT)
+
+        assert response.error == "agent nobody is not on the bus"
+
+    def test_an_agent_that_unregistered_is_not_asked(self, swarm):
+        client, inbox = swarm.join(swarm.programs[0], "a")
+        client.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT)
+
+        response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
+
+        assert not response.success
+        assert len(inbox) == 0
+
+    def test_an_agent_whose_chan_is_closed_is_not_on_the_bus(self, swarm):
+        _, inbox = swarm.join(swarm.hub, "a")
+        inbox.close()
+
+        response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
+
+        assert response.error == "agent a is not on the bus"
+
+    def test_an_agent_whose_program_has_gone_is_not_on_the_bus(self, swarm):
+        """Its program ended without unregistering it: asking it fails, and does not wait."""
+        swarm.join(swarm.programs[0], "a")
+        swarm.programs_services[0].remove(swarm.programs[0].name).join()
+        client = swarm.hub.client(HUB)
+
+        def refused() -> bool:
+            with contextlib.suppress(TimeoutError):  # the hub's socket has not noticed yet
+                response = client.submit("a", AskRequest(question="hi"), 0.05)
+                return response.error == "agent a is not on the bus"
+            return False
+
+        send_until(lambda: None, holds(refused))
+        assert swarm.hub._asked == {}
+
+    def test_a_caller_that_gives_up_leaves_nothing_behind(self, swarm, serve):
+        """The request to another program is forgotten; the next one is answered."""
+        _, inbox = swarm.join(swarm.programs[0], "a")
+        client = swarm.hub.client(HUB)
         with pytest.raises(TimeoutError):
-            child_ch.submit(req, timeout=0.5)
+            client.submit("a", AskRequest(question="unread"), 0.01)
+
+        serve(inbox, _echo)
+
+        assert client.submit("a", AskRequest(question="hi"), LIMIT).response == "hi"
+        assert swarm.hub._asked == {}
 
 
-class TestPubSub:
-    """Tests for publish/subscribe messaging (no channels needed)."""
+class TestStop:
+    """What still waits when a bus stops fails, instead of waiting for its limit."""
 
-    def test_coordinator_broadcasts_to_worker(self, bus_pair):
-        """Coordinator broadcasts, worker receives via subscription."""
-        coord, worker, _ = bus_pair
-        received: list[Message] = []
-        event = threading.Event()
+    def test_requests_waiting_for_an_agent_elsewhere_fail(self, swarm):
+        _, inbox = swarm.join(swarm.programs[0], "a")
+        client = swarm.hub.client(HUB)
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
+            inbox.recv(LIMIT)  # it has arrived, and is never answered
 
-        def on_broadcast(msg):
-            received.append(msg)
-            event.set()
+            swarm.services.remove(swarm.hub.name).join()
 
-        worker.subscribe("broadcast", on_broadcast)
+            assert asked.result(LIMIT).error == "the bus has stopped"
 
-        send_until(lambda: coord.broadcast(HeartbeatResponse(id="bc", agent_id="hub")), event.wait)
+    def test_a_request_after_the_stop_is_refused(self, swarm):
+        swarm.services.remove(swarm.hub.name).join()
 
-        assert isinstance(received[0], HeartbeatResponse)
-
-    def test_worker_heartbeat_received_by_coordinator(self, bus_pair):
-        """Worker publishes heartbeat response, coordinator receives it."""
-        coord, worker, _ = bus_pair
-        received: list[Message] = []
-        event = threading.Event()
-
-        def on_heartbeat(msg):
-            received.append(msg)
-            event.set()
-
-        coord.subscribe("heartbeat", on_heartbeat)
-
-        send_until(lambda: worker.publish_heartbeat({"ticks": 5, "errors": 0}), event.wait)
-
-        assert isinstance(received[0], HeartbeatResponse)
-        assert received[0].stats.ticks == 5
-
-    def test_topic_publish_subscribe(self, bus_pair):
-        """Worker publishes to custom topic, coordinator receives."""
-        coord, worker, _ = bus_pair
-        received: list[Message] = []
-        event = threading.Event()
-
-        coord.subscribe("status.updates", lambda msg: (received.append(msg), event.set()))
-
-        msg = HeartbeatRequest(agent_id="agent-1", stats=AgentStats(ticks=1))
-        send_until(lambda: worker.publish("status.updates", msg), event.wait)
-
-        assert isinstance(received[0], HeartbeatRequest)
+        with pytest.raises(ChanClosedError):
+            swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
 
 
-class TestMultiWorker:
-    """Tests with multiple workers."""
+def _got(messages: queue.Queue[Message], count: int = 1) -> Callable[[float], bool]:
+    """An ``arrived`` for ``send_until``: ``count`` messages are there."""
 
-    @pytest.fixture
-    def multi_bus(self):
-        """Create coordinator + 3 workers with channels."""
-        from unittest.mock import MagicMock
+    def arrived(wait: float) -> bool:
+        with messages.not_empty:
+            return messages.not_empty.wait_for(lambda: len(messages.queue) >= count, wait)
 
-        lg = MagicMock()
-        coord, ports = start_on_free_ports(lambda p: _start_coordinator(lg, p))
-
-        workers = []
-        channels = []
-        for i in range(3):
-            w = ZMQWorkerBus(lg, f"worker-{i}", worker_config(ports))
-            w.start()
-            workers.append(w)
-
-            assert w.transport is not None
-            ch: Correlator[Any] = w.transport.correlator
-            channels.append(ch)
-
-        yield coord, workers, channels
-
-        for ch in channels:
-            ch.close()
-        for w in workers:
-            w.stop()
-        coord.stop()
-
-    def test_all_workers_can_register(self, multi_bus):
-        """All workers register via their channels."""
-        coord, workers, channels = multi_bus
-        registered: list[str] = []
-        lock = threading.Lock()
-
-        def handle_request(req, sender_id):
-            if isinstance(req, RegisterRequest):
-                with lock:
-                    registered.append(req.agent_id)
-                return RegisterResponse(id=req.id, agent_id=req.agent_id)
-            return Response(id=req.id)
-
-        coord.on_request(handle_request)
-
-        for w, ch in zip(workers, channels, strict=True):
-            req = RegisterRequest(agent_id=w.agent_id, capabilities=["test"])
-            resp = ch.submit(req, timeout=5.0)
-            assert isinstance(resp, RegisterResponse)
-
-        assert set(registered) == {"worker-0", "worker-1", "worker-2"}
-
-    def test_broadcast_reaches_all_workers(self, multi_bus):
-        """Coordinator broadcast received by all workers."""
-        coord, workers, _ = multi_bus
-        counts: dict[str, int] = {}
-        lock = threading.Lock()
-        all_received = threading.Event()
-
-        def make_handler(agent_id):
-            def handler(msg):
-                with lock:
-                    counts[agent_id] = counts.get(agent_id, 0) + 1
-                    if len(counts) == 3:
-                        all_received.set()
-
-            return handler
-
-        for w in workers:
-            w.subscribe("broadcast", make_handler(w.agent_id))
-
-        send_until(
-            lambda: coord.broadcast(HeartbeatResponse(id="bc", agent_id="hub")), all_received.wait
-        )
-
-        assert len(counts) == 3
+    return arrived
 
 
-class TestAgentToAgent:
-    """Tests for agent-to-agent messaging routed through coordinator."""
+class TestPublish:
+    """Broadcasts and topics."""
 
-    @pytest.fixture
-    def two_workers(self):
-        """Create coordinator + 2 workers with transports registered."""
-        from unittest.mock import MagicMock
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_a_heartbeat_reaches_the_agent_and_is_answered_while_it_is_busy(self, swarm, home):
+        """Nothing reads the agent's Chan: its bus answers for it, with no stats."""
+        _, inbox = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")
+        answers: queue.Queue[Message] = queue.Queue()
+        swarm.hub.subscribe(HEARTBEAT, answers.put)
 
-        lg = MagicMock()
-        coord, ports = start_on_free_ports(lambda p: _start_coordinator(lg, p))
+        send_until(lambda: swarm.hub.broadcast(HeartbeatRequest(round_id="r")), _got(answers))
 
-        workers = []
-        for name in ("alice", "bob"):
-            w = ZMQWorkerBus(lg, name, worker_config(ports))
-            w.start()
-            workers.append(w)
-            # Register transport so coordinator can route to this agent
-            coord.create_agent_transport(name)
+        answer = answers.queue[0]
+        assert isinstance(answer, HeartbeatResponse)
+        assert (answer.agent_id, answer.round_id, answer.stats) == ("a", "r", None)
+        assert inbox.recv(LIMIT).round_id == "r"
 
-        yield coord, workers[0], workers[1]
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_an_agent_publishes_to_the_hub(self, swarm, home):
+        bus = swarm.hub if home == "hub" else swarm.programs[0]
+        got: queue.Queue[Message] = queue.Queue()
+        swarm.hub.subscribe("status", got.put)
+        message = HeartbeatResponse(id="1", agent_id="a", stats=AgentStats(ticks=5))
 
-        for w in workers:
-            w.stop()
-        coord.stop()
+        send_until(lambda: bus.client("a").publish("status", message), _got(got))
 
-    def test_agent_sends_to_agent(self, two_workers):
-        """Alice sends a message to Bob through the coordinator."""
-        coord, alice, bob = two_workers
-        received: list[Message] = []
+        assert got.queue[0] == message
 
-        # Bob's transport delivers to its correlator, whose recv() gets what no call waits on
-        assert bob.transport is not None
-        bob_channel: Correlator[Any] = bob.transport.correlator
+    def test_the_hub_publishes_a_topic_to_the_other_programs(self, swarm):
+        got: list[queue.Queue[Message]] = [queue.Queue(), queue.Queue()]
+        for program, messages in zip(swarm.programs, got, strict=True):
+            program.subscribe("news", messages.put)
 
-        def arrived(wait: float) -> bool:
-            """Bob receives via channel."""
-            try:
-                received.append(bob_channel.recv(timeout=wait))
-            except TimeoutError:
-                return False
-            return True
+        for messages in got:
+            send_until(
+                lambda: swarm.hub.publish("news", FeedbackRequest(message="hi")), _got(messages)
+            )
 
-        # Alice sends to Bob; the coordinator drops it until Bob has connected
-        msg = HeartbeatRequest(agent_id="alice", stats=AgentStats(ticks=99))
-        send_until(lambda: alice.send_to_agent("bob", msg), arrived)
+    def test_a_handler_that_raises_does_not_end_the_bus(self, swarm):
+        def broken(_: Message) -> None:
+            raise ValueError("broken handler")
 
-        assert isinstance(received[0], HeartbeatRequest)
-        assert received[0].stats.ticks == 99
+        swarm.hub.subscribe("status", broken)
+        swarm.hub.client("a").publish("status", FeedbackRequest(message="hi"))
+
+        swarm.join(swarm.hub, "a")  # still answered
 
 
-class TestFailedStart:
-    """A coordinator whose bind fails leaves no port bound."""
+class TestManyThreads:
+    """Threads asking at once each get their own reply."""
 
-    def test_ports_bound_before_the_failure_are_released(self):
+    THREADS, ASKS = 16, 4000
+
+    def _ask(self, client: Client, to: str) -> None:
+        """Ask ASKS times from THREADS threads."""
+
+        def ask(i: int) -> str:
+            response = client.submit(to, AskRequest(question=f"q{i}"), LIMIT)
+            assert isinstance(response, AskResponse)
+            return response.response
+
+        with ThreadPoolExecutor(self.THREADS) as pool:
+            assert list(pool.map(ask, range(self.ASKS))) == [f"q{i}" for i in range(self.ASKS)]
+
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_from_the_hub_to_an_agent(self, swarm, serve, home):
+        serve(swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "echo")[1], _echo)
+
+        self._ask(swarm.hub.client(HUB), "echo")
+
+    def test_from_an_agent_of_another_program(self, swarm, serve):
+        serve(swarm.join(swarm.hub, "echo")[1], _echo)
+        client, _ = swarm.join(swarm.programs[0], "asker")
+
+        self._ask(client, "echo")
+
+
+class TestFailedBind:
+    """A hub's bus whose bind fails leaves no port bound."""
+
+    def test_ports_bound_before_the_failure_are_released(self, test_logger):
         """Router and pub bind, sub finds its port taken: all three are free afterwards."""
-        from unittest.mock import MagicMock
-
         # Hold all 3 ports to minimize the race window.
         holders = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(3)]
         for s in holders:
             s.bind(("", 0))
         ports = [s.getsockname()[1] for s in holders]
 
-        # Release ports 0/1 just before start(); keep port 2 so SUB fails.
+        # Release ports 0/1 just before bind(); keep port 2 so SUB fails.
         holders[0].close()
         holders[1].close()
         try:
-            coord = ZMQCoordinatorBus(MagicMock(), coordinator_config(ports))
             with pytest.raises(zmq.ZMQError) as raised:
-                coord.start()
+                ZMQCoordinatorBus(test_logger, coordinator_config(ports)).bind()
             assert raised.value.errno == errno.EADDRINUSE
         finally:
             holders[2].close()
 
-        # Verify all 3 ports are free: the coordinator released the ones it bound.
+        # Verify all 3 ports are free: the bus released the ones it bound.
         for port in ports:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:

@@ -49,7 +49,7 @@ def start_on_free_ports(start: Callable[[list[int]], T], attempts: int = 5) -> T
     """``start(ports)`` with three free ports, again with fresh ones while a port is taken.
 
     ``start`` builds and starts what binds the ports; one whose bind fails
-    must leave nothing bound (as ``ZMQCoordinatorBus.start`` does).
+    must leave nothing bound (as ``ZMQCoordinatorBus.bind`` does).
 
     Raises:
         zmq.ZMQError: Every attempt found a port in use (the last error),

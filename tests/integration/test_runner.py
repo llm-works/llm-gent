@@ -7,8 +7,7 @@ from typing import Any
 
 import pytest
 from appinfra.runtime import (
-    Correlator,
-    Latest,
+    Chan,
     Runtime,
     StopSignal,
     Target,
@@ -18,8 +17,10 @@ from appinfra.runtime import (
 from appinfra.service import Config as ServicesConfig
 from appinfra.service import RestartPolicy, Services
 
-from llm_gent.bus.protocol import FeedbackRequest, Message
-from llm_gent.bus.transport import WorkerBusConfig
+from llm_gent.bus.client import HUB, Call, Client
+from llm_gent.bus.protocol import FeedbackRequest
+from llm_gent.bus.transport import ZMQWorkerBus
+from llm_gent.runtime import Answer
 from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner
 
 from ..unit.test_runner import MockHandler, StubService
@@ -36,14 +37,15 @@ class _OwnLoopAgent:
     name = "own-loop"
     cycle_count = 0
 
-    def __init__(self, channel: Correlator[Any], replies: Latest[list[Message]]) -> None:
+    def __init__(self, inbox: Chan[Any]) -> None:
         self.feedback: list[str] = []
-        self._channel = channel
-        self._replies = replies
+        self.reply = ""
+        self._inbox = inbox
 
     def run(self) -> None:
-        self._channel.deliver(FeedbackRequest(message="hello"))
-        self._replies.wait(lambda sent: len(sent) == 1, timeout=10.0)
+        replies = Chan[Any](None)
+        self._inbox.post(Call(HUB, self.name, FeedbackRequest(message="hello"), replies))
+        self.reply = type(replies.recv(10.0)).__name__
 
     def record_feedback(self, message: str) -> None:
         self.feedback.append(message)
@@ -52,23 +54,16 @@ class _OwnLoopAgent:
         pass
 
 
-def _run_own_loop() -> tuple[list[str], list[str]]:
-    """In a task: an agent's own loop, served by the runner; the feedback and replies."""
-    replies: Latest[list[Message]] = Latest([])
-
-    def send(message: Message, timeout: float | None) -> None:
-        replies.set([*replies.get(), message])
-
-    channel: Correlator[Any] = Correlator(
-        send, key=lambda m: m.id, failed=lambda _: False, final=lambda _: True
-    )
-    agent = _OwnLoopAgent(channel, replies)
+def _run_own_loop() -> tuple[list[str], str]:
+    """In a task: an agent's own loop, served by the runner; the feedback and the reply."""
+    inbox = Chan[Any](None)
+    agent = _OwnLoopAgent(inbox)
     runner = ManagedAgentRunner(
-        lg=this_task().lg, agent=agent, bus_config=WorkerBusConfig(), service=StubService()
+        lg=this_task().lg, agent=agent, bus=Client(agent.name, Chan(None)), service=StubService()
     )
-    runner._channel = channel
+    runner._inbox = inbox
     runner._run_agent_loop()  # returns once the poller task has ended
-    return agent.feedback, [type(m).__name__ for m in replies.get()]
+    return agent.feedback, agent.reply
 
 
 class _StopAwareAgent:
@@ -93,15 +88,12 @@ class _StopAwareAgent:
 
 def _run_until_stopped(agent: _StopAwareAgent, serving_ended: StopSignal) -> None:
     """In a task: an agent's own loop, with the run task's stop as the service's stopping."""
-    channel: Correlator[Any] = Correlator(
-        lambda _m, _t: None, key=lambda m: m.id, failed=lambda _: False, final=lambda _: True
-    )
     service = StubService()
     service.stopping = this_task().stop
     runner = ManagedAgentRunner(
-        lg=this_task().lg, agent=agent, bus_config=WorkerBusConfig(), service=service
+        lg=this_task().lg, agent=agent, bus=Client(agent.name, Chan(None)), service=service
     )
-    runner._channel = channel
+    runner._inbox = Chan(None)
     serve = runner._serve_requests
 
     def serve_then_mark() -> None:
@@ -138,27 +130,60 @@ class TestManagedAgentLoop:
     def test_requests_are_served_and_the_poller_ends_with_the_run(self, runtime, target):
         task = runtime.spawn(_run_own_loop, target=target)
 
-        assert task.wait(timeout=30.0) == (["hello"], ["FeedbackResponse"])
+        assert task.wait(timeout=30.0) == (["hello"], "FeedbackResponse")
 
 
 class TestAgentRunnerService:
-    """An external agent's runner, spawned on its own Services, joins and leaves a real hub."""
+    """External agents' runners, spawned on their program's Services, join and leave a real hub."""
 
     @pytest.fixture
-    def hub(self, test_logger):
+    def hub_on_ports(self, test_logger):
         hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
         yield hub, ports
         hub.stop()
+
+    @pytest.fixture
+    def hub(self, hub_on_ports):
+        return hub_on_ports[0]
 
     @pytest.fixture
     def services(self, test_logger):
         with Runtime(test_logger) as rt:
             yield Services.start(rt, ServicesConfig(target=Target.ISOLATED))
 
-    def test_ready_once_registered_and_unregistered_once_removed(self, hub, services, test_logger):
+    @pytest.fixture
+    def bus(self, hub_on_ports, services, test_logger):
+        """The program's bus, on its Services."""
+        bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
+        services.spawn(bus)
+        return bus
+
+    def test_the_hub_asks_every_agent_of_the_program(self, hub, services, bus, test_logger):
+        names = ("one", "two", "three")
+        handlers = {name: MockHandler() for name in names}
+        for name in names:
+            handlers[name].ask_response = f"from {name}"
+            services.spawn(AgentRunner(test_logger, handlers[name], name, bus)).wait_ready()
+
+        answers = [hub.ask(name, "hi", timeout=10.0) for name in names]
+        hub.feedback("two", "well done")
+
+        assert answers == [Answer(f"from {name}", "s-new") for name in names]
+        assert handlers["two"].feedback_calls == ["well done"]
+
+    def test_the_runners_unregister_before_the_bus_stops(self, hub, services, bus, test_logger):
+        """Stopping the Services at once: a runner still needs the bus as it ends."""
+        services.spawn(AgentRunner(test_logger, MockHandler(), "ext-agent", bus)).wait_ready()
+
+        services.cancel().join()
+
+        assert hub.registry.get("ext-agent") is None
+
+    def test_ready_once_registered_and_unregistered_once_removed(
+        self, hub, services, bus, test_logger
+    ):
         """It runs where its default_target says, LOCAL, whatever the Services' default."""
-        hub, ports = hub
-        runner = AgentRunner(test_logger, MockHandler(), "ext-agent", worker_config(ports))
+        runner = AgentRunner(test_logger, MockHandler(), "ext-agent", bus)
 
         task = services.spawn(runner)
         task.wait_ready()
@@ -171,10 +196,11 @@ class TestAgentRunnerService:
         assert task.state is TaskState.STOPPED
         assert hub.registry.get("ext-agent") is None
 
-    def test_request_shutdown_ends_the_service_without_a_restart(self, hub, services, test_logger):
+    def test_request_shutdown_ends_the_service_without_a_restart(
+        self, hub, services, bus, test_logger
+    ):
         """The runner retires and its run returns: even "always" does not restart it."""
-        hub, ports = hub
-        runner = AgentRunner(test_logger, MockHandler(), "ext-agent", worker_config(ports))
+        runner = AgentRunner(test_logger, MockHandler(), "ext-agent", bus)
         task = services.spawn(runner, restart=RestartPolicy(on="always", max_restarts=3))
         task.wait_ready()
 

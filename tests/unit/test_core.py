@@ -34,10 +34,14 @@ def registry(lg):
 
 @pytest.fixture
 def bus():
-    """Mock coordinator bus."""
-    mock_bus = MagicMock()
-    mock_bus.create_agent_transport.return_value = MagicMock()
-    return mock_bus
+    """Mock coordinator bus; its client() gives one mock client, whatever the name."""
+    return MagicMock()
+
+
+@pytest.fixture
+def client(bus):
+    """What the core asks agents through."""
+    return bus.client.return_value
 
 
 @pytest.fixture
@@ -49,15 +53,12 @@ def services():
 @pytest.fixture
 def core(lg, services, registry, bus):
     """Create a Core instance with mocked services and bus."""
-    from llm_gent.bus.transport import WorkerBusConfig
-
     return Core(
         lg=lg,
         services=services,
         registry=registry,
         llm_config=DotDict({"model": "test"}),
         bus=bus,
-        bus_config=WorkerBusConfig(),
         stop_timeout=7.0,
     )
 
@@ -97,7 +98,8 @@ class TestCoreStart:
         info = core.start("test-agent")
 
         assert info.status == State.RUNNING.value
-        bus.create_agent_transport.assert_called_once_with("test-agent")
+        bus.client.assert_called_with("test-agent")
+        assert mock_svc_cls.call_args.kwargs["bus"] is bus.client.return_value
         services.spawn.assert_called_once_with(
             mock_svc_cls.return_value, target=Target.LOCAL, restart=None
         )
@@ -124,8 +126,7 @@ class TestCoreStart:
         assert info.error == "boom"
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_start_failure_cleans_up_resources(self, mock_svc_cls, core, registry, bus, services):
-        """Failed start removes the service and cleans up channel and transport."""
+    def test_start_failure_removes_the_service(self, mock_svc_cls, core, registry, services):
         _register_agent(registry)
         task = services.spawn.return_value
         task.wait_ready.side_effect = RuntimeError("boom")
@@ -133,8 +134,6 @@ class TestCoreStart:
         core.start("test-agent")
 
         services.remove.assert_called_once_with(task.name, timeout=7.0)
-        assert "test-agent" not in core._channels
-        bus.remove_agent_transport.assert_called_once_with("test-agent")
 
 
 # =============================================================================
@@ -158,8 +157,8 @@ class TestCoreStop:
         assert info.status == State.CREATED.value
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_stop_running_agent(self, mock_svc_cls, core, registry, bus, services):
-        """Stop removes the agent's service, waits for it to end, sets STOPPED and cleans up."""
+    def test_stop_running_agent(self, mock_svc_cls, core, registry, services):
+        """Stop removes the agent's service, waits for it to end and sets STOPPED."""
         _register_agent(registry)
         core.start("test-agent")
 
@@ -169,10 +168,9 @@ class TestCoreStop:
         services.remove.assert_called_once_with("test-agent", timeout=7.0)
         services.remove.return_value.join.assert_called_once_with()
         services.remove.return_value.kill.assert_not_called()
-        bus.remove_agent_transport.assert_called_with("test-agent")
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_stop_failure_sets_failed(self, mock_svc_cls, core, registry, bus, services):
+    def test_stop_failure_sets_failed(self, mock_svc_cls, core, registry, services):
         """Stop failure sets FAILED state with error."""
         _register_agent(registry)
         core.start("test-agent")
@@ -204,48 +202,31 @@ class TestCoreAsk:
         with pytest.raises(RuntimeError, match="not running"):
             core.ask("test-agent", "question")
 
-    def test_ask_no_channel(self, core, registry):
-        """Ask raises RuntimeError if no channel for agent."""
+    def test_ask_success(self, core, registry, client):
+        """Ask returns the agent's response and its session."""
         handle = _register_agent(registry)
         handle.state = State.RUNNING
-
-        with pytest.raises(RuntimeError, match="No channel"):
-            core.ask("test-agent", "question")
-
-    def test_ask_success(self, core, registry):
-        """Ask returns the response and its session from the channel."""
-        handle = _register_agent(registry)
-        handle.state = State.RUNNING
-
-        mock_channel = MagicMock()
-        mock_channel.submit.return_value = AskResponse(id="x", response="hello", session="s-1")
-        core._channels["test-agent"] = mock_channel
+        client.submit.return_value = AskResponse(id="x", response="hello", session="s-1")
 
         result = core.ask("test-agent", "question")
         assert result == Answer(response="hello", session="s-1")
 
-    def test_ask_passes_the_session(self, core, registry):
+    def test_ask_passes_the_session(self, core, registry, client):
         """A session given to ask goes out on the request."""
         handle = _register_agent(registry)
         handle.state = State.RUNNING
-        mock_channel = MagicMock()
-        mock_channel.submit.return_value = AskResponse(id="x", response="hi", session="s-1")
-        core._channels["test-agent"] = mock_channel
+        client.submit.return_value = AskResponse(id="x", response="hi", session="s-1")
 
         core.ask("test-agent", "question", session="s-1", kwargs={"job": "j-1"})
 
-        sent = mock_channel.submit.call_args[0][0]
-        assert (sent.session, sent.kwargs) == ("s-1", {"job": "j-1"})
+        name, sent, _ = client.submit.call_args.args
+        assert (name, sent.session, sent.kwargs) == ("test-agent", "s-1", {"job": "j-1"})
 
-    def test_ask_answered_with_another_response_raises(self, core, registry):
+    def test_ask_answered_with_another_response_raises(self, core, registry, client):
         """A runner that does not know the ask answers with a plain Response: its error is raised."""
         handle = _register_agent(registry)
         handle.state = State.RUNNING
-        mock_channel = MagicMock()
-        mock_channel.submit.return_value = Response(
-            id="x", success=False, error="unknown request type"
-        )
-        core._channels["test-agent"] = mock_channel
+        client.submit.return_value = Response(id="x", success=False, error="unknown request type")
 
         with pytest.raises(RuntimeError, match="unknown request type"):
             core.ask("test-agent", "question")
@@ -266,17 +247,14 @@ class TestCoreFeedback:
         with pytest.raises(RuntimeError, match="not running"):
             core.feedback("test-agent", "message")
 
-    def test_feedback_success(self, core, registry):
-        """Feedback submits through channel."""
+    def test_feedback_success(self, core, registry, client):
+        """Feedback goes to the agent over the bus."""
         handle = _register_agent(registry)
         handle.state = State.RUNNING
-
-        mock_channel = MagicMock()
-        mock_channel.submit.return_value = FeedbackResponse(id="x")
-        core._channels["test-agent"] = mock_channel
+        client.submit.return_value = FeedbackResponse(id="x")
 
         core.feedback("test-agent", "good job")
-        mock_channel.submit.assert_called_once()
+        client.submit.assert_called_once()
 
 
 # =============================================================================

@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Tests for the bus module: protocol and registry (unit tests only)."""
+"""Tests for the bus module: protocol, discovery and registry (unit tests only)."""
 
 import threading
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -25,6 +26,7 @@ from llm_gent.bus.registry import (
     AgentRegistry,
     AgentType,
 )
+from llm_gent.bus.transport import WorkerBusConfig, ZMQWorkerBus
 
 
 pytestmark = pytest.mark.unit
@@ -188,8 +190,7 @@ class TestMessages:
             "shutdown_notice",
             "agent_joined",
             "agent_left",
-            "relay_request",
-            "relay_response",
+            "response",
         }
         assert set(MESSAGE_REGISTRY.keys()) == expected
 
@@ -202,8 +203,6 @@ class TestMessages:
             FeedbackResponse,
             HeartbeatRequest,
             MessageTier,
-            RelayRequest,
-            RelayResponse,
             ShutdownNotice,
             ShutdownRequest,
         )
@@ -219,13 +218,12 @@ class TestMessages:
         assert AskRequest.tier == MessageTier.APPLICATION
         assert FeedbackResponse.tier == MessageTier.APPLICATION
 
-        # Custom tier: agent-defined protocols
-        assert RelayRequest.tier == MessageTier.CUSTOM
-        assert RelayResponse.tier == MessageTier.CUSTOM
-
     def test_envelope_carries_tier(self):
         """Envelope includes tier from the message class."""
-        from llm_gent.bus.protocol import AskRequest, RelayRequest
+        from llm_gent.bus.protocol import AskRequest, MessageTier
+
+        class Vote(AskRequest):
+            tier = MessageTier.CUSTOM
 
         # System tier (default from Message base)
         env = HeartbeatRequest(agent_id="x").to_envelope()
@@ -236,8 +234,49 @@ class TestMessages:
         assert env.tier == "application"
 
         # Custom tier
-        env = RelayRequest(from_agent="a", to_agent="b", inner_type="t").to_envelope()
+        env = Vote(question="yes?").to_envelope()
         assert env.tier == "custom"
+
+
+# =============================================================================
+# Bus discovery tests
+# =============================================================================
+
+
+class TestDiscover:
+    """ZMQWorkerBus.discover() asks the hub's HTTP API for the bus config."""
+
+    @pytest.fixture
+    def urlopen(self):
+        """The HTTP request, patched; ``body`` is what the hub answers."""
+        with patch("urllib.request.urlopen") as urlopen:
+            urlopen.body = urlopen.return_value.__enter__.return_value.read
+            yield urlopen
+
+    @pytest.mark.parametrize("url", ["http://hub:8080", "http://hub:8080/"])
+    def test_the_bus_gets_the_hubs_config(self, urlopen, url):
+        """Fields it does not know are left out."""
+        urlopen.body.return_value = (
+            b'{"coordinator_host": "10.0.1.5", "router_port": 1, "pub_port": 2, "sub_port": 3,'
+            b' "unknown_field": "ignored"}'
+        )
+
+        bus = ZMQWorkerBus.discover(MagicMock(), url)
+
+        urlopen.assert_called_once_with("http://hub:8080/bus/config", timeout=5)
+        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+
+    def test_an_unreachable_hub_is_a_connection_error(self, urlopen):
+        urlopen.side_effect = OSError("refused")
+
+        with pytest.raises(ConnectionError, match="failed to fetch bus config"):
+            ZMQWorkerBus.discover(MagicMock(), "http://hub")
+
+    def test_an_answer_that_is_no_object_is_a_connection_error(self, urlopen):
+        urlopen.body.return_value = b'"just a string"'
+
+        with pytest.raises(ConnectionError, match="expected object, got str"):
+            ZMQWorkerBus.discover(MagicMock(), "http://hub")
 
 
 # =============================================================================

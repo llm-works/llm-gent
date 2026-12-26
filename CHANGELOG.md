@@ -112,14 +112,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: an agent's own tables are on its memory binding: `agent.require(MemoryTrait).storage`.
   `StorageTrait` and the `storage` trait name are removed; a config requiring `storage` raises,
   naming the move.
-- Breaking: requests over the bus go through each ZMQ transport's `correlator` (appinfra's
-  `Correlator`), in place of wrapping it in `BufferedChannel`. Error replies raise
-  `ChanResponseError` (was `ChannelResponseError`), a closed transport `ChanClosedError` and a
-  full one `TimeoutError`; the transports no longer have `recv()`. The hub drops a reply that
-  arrives after its request timed out.
+- Breaking: a process has one bus, an appinfra service that alone uses the ZMQ sockets; its agents
+  and the hub talk to it over a `Chan` each, `bus.client(name)`. `Hub` and `Core` take no
+  `bus_config`. An ask that fails raises `RuntimeError`, at once if the agent is not on the bus.
+- Breaking: a program outside the hub spawns one `ZMQWorkerBus`, made from a config or by
+  `ZMQWorkerBus.discover(lg, hub_url)`, and gives it to each `AgentRunner`. Removed:
+  `AgentRunner.connect()` and the bus configs' `recv_timeout_ms`.
+- Breaking: a runner's `relay()` returns the other agent's own response; `RelayRequest` and
+  `RelayResponse` are removed. Agents no longer get join and leave notices.
 
 ### Fixed
 
+- Several threads asking over the bus at once could lose replies or crash the process in libzmq
+  ("Assertion failed").
+- `Hub.ask`, `ask_stream` and `feedback` reach agents of programs outside the hub; before, they
+  raised `KeyError`.
 - `AtomicFactsBackend.get_unrated_count`, and so `llm-gent rate`, failed on Postgres with a
   `GROUP BY` error: the count kept the listing's `ORDER BY`.
 - Structured output keeps a reply that already matches the schema; a schema with defaulted fields

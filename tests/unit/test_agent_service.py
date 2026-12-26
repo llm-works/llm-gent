@@ -47,18 +47,18 @@ def llm_config():
 
 
 @pytest.fixture
-def bus_config():
+def bus():
     return MagicMock()
 
 
 @pytest.fixture
-def service(lg, config, llm_config, bus_config):
+def service(lg, config, llm_config, bus):
     svc = AgentService(
         lg=lg,
         agent_name="test-agent",
         config=config,
         llm_config=llm_config,
-        bus_config=bus_config,
+        bus=bus,
     )
     svc.stopping = StopSignal()  # as the runtime sets it before setup()
     return svc
@@ -70,14 +70,14 @@ def service(lg, config, llm_config, bus_config):
 
 
 class TestInit:
-    def test_stores_all_args(self, lg, llm_config, bus_config):
+    def test_stores_all_args(self, lg, llm_config, bus):
         cfg = DotDict({"key": "val"})
         svc = AgentService(
             lg=lg,
             agent_name="my-agent",
             config=cfg,
             llm_config=llm_config,
-            bus_config=bus_config,
+            bus=bus,
             learn_config="lc",
             variables={"v": "1"},
             factory_module="my.module",
@@ -85,7 +85,7 @@ class TestInit:
         assert svc._agent_name == "my-agent"
         assert svc._config is cfg
         assert svc._llm_config is llm_config
-        assert svc._bus_config is bus_config
+        assert svc._bus is bus
         assert svc._learn_config == "lc"
         assert svc._variables == {"v": "1"}
         assert svc._factory_module == "my.module"
@@ -233,7 +233,7 @@ class TestSetup:
     @patch("llm_gent.runtime.service.AgentService._load_factory")
     @patch("llm_gent.runtime.service.PlatformFactory")
     def test_passes_schedule_interval(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, lg, llm_config, bus_config
+        self, mock_platform_factory, mock_load_factory, mock_runner_cls, lg, llm_config, bus
     ):
         cfg = DotDict({"schedule": {"interval": "30"}})
         svc = AgentService(
@@ -241,7 +241,7 @@ class TestSetup:
             agent_name="a",
             config=cfg,
             llm_config=llm_config,
-            bus_config=bus_config,
+            bus=bus,
         )
         svc.stopping = StopSignal()
         mock_factory = MagicMock()
@@ -263,7 +263,7 @@ class TestSetup:
         mock_runner_cls,
         lg,
         llm_config,
-        bus_config,
+        bus,
         interval,
     ):
         """Past threading.TIMEOUT_MAX the runner's wait would raise OverflowError on every run."""
@@ -272,7 +272,7 @@ class TestSetup:
             agent_name="a",
             config=DotDict({"schedule": {"interval": interval}}),
             llm_config=llm_config,
-            bus_config=bus_config,
+            bus=bus,
         )
         svc.stopping = StopSignal()
 
@@ -472,14 +472,14 @@ class TestLoadFactory:
         fake_factory_cls.assert_called_once_with(platform=platform)
         assert result is fake_factory_cls.return_value
 
-    def test_uses_module_from_config(self, lg, llm_config, bus_config):
+    def test_uses_module_from_config(self, lg, llm_config, bus):
         cfg = DotDict({"module": "custom.agents"})
         svc = AgentService(
             lg=lg,
             agent_name="a",
             config=cfg,
             llm_config=llm_config,
-            bus_config=bus_config,
+            bus=bus,
         )
         fake_module = types.ModuleType("custom_agents")
         fake_module.Factory = MagicMock()
@@ -512,57 +512,55 @@ class TestLoadFactory:
 
 
 class TestExtractSchedule:
-    def _make_service(self, cfg, lg, llm_config, bus_config):
+    def _make_service(self, cfg, lg, llm_config, bus):
         """Create AgentService with the given config and standard defaults."""
         return AgentService(
             lg=lg,
             agent_name="a",
             config=cfg,
             llm_config=llm_config,
-            bus_config=bus_config,
+            bus=bus,
         )
 
-    def test_valid_interval(self, lg, llm_config, bus_config):
-        svc = self._make_service(
-            DotDict({"schedule": {"interval": 60}}), lg, llm_config, bus_config
-        )
+    def test_valid_interval(self, lg, llm_config, bus):
+        svc = self._make_service(DotDict({"schedule": {"interval": 60}}), lg, llm_config, bus)
         assert svc._extract_schedule() == 60.0
 
-    def test_string_interval(self, lg, llm_config, bus_config):
+    def test_string_interval(self, lg, llm_config, bus):
         svc = self._make_service(
             DotDict({"schedule": {"interval": "45"}}),
             lg,
             llm_config,
-            bus_config,
+            bus,
         )
         assert svc._extract_schedule() == 45.0
 
     def test_no_schedule(self, service):
         assert service._extract_schedule() is None
 
-    def test_schedule_without_interval(self, lg, llm_config, bus_config):
+    def test_schedule_without_interval(self, lg, llm_config, bus):
         svc = self._make_service(
             DotDict({"schedule": {"other": "value"}}),
             lg,
             llm_config,
-            bus_config,
+            bus,
         )
         assert svc._extract_schedule() is None
 
-    def test_non_numeric_interval(self, lg, llm_config, bus_config):
+    def test_non_numeric_interval(self, lg, llm_config, bus):
         svc = self._make_service(
             DotDict({"schedule": {"interval": "not-a-number"}}),
             lg,
             llm_config,
-            bus_config,
+            bus,
         )
         assert svc._extract_schedule() is None
 
-    def test_schedule_not_dict(self, lg, llm_config, bus_config):
+    def test_schedule_not_dict(self, lg, llm_config, bus):
         svc = self._make_service(
             DotDict({"schedule": "cron-string"}),
             lg,
             llm_config,
-            bus_config,
+            bus,
         )
         assert svc._extract_schedule() is None

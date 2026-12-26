@@ -44,7 +44,7 @@ class TestServeAsk:
 
     def test_an_unknown_agent_is_not_found(self):
         hub = MagicMock()
-        hub.forward.side_effect = KeyError("No channel for agent: a")
+        hub.forward.side_effect = KeyError("Agent not found: a")
 
         [reply] = _serve(hub, _ask())
 

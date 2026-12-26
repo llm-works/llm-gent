@@ -3,20 +3,30 @@
 
 """Integration tests for the Hub with real ZMQ bus."""
 
+import os
 import signal
 import threading
 from typing import Any
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import Correlator, Target, TaskState, this_task
-from appinfra.service import Service
+from appinfra.runtime import Runtime, Target, TaskState, this_task
+from appinfra.service import Config as ServicesConfig
+from appinfra.service import Service, Services
 
-from llm_gent.agents.default import Agent
+from llm_gent.agents.default import Agent, ChatAgent
 from llm_gent.agents.default import Factory as DefaultFactory
-from llm_gent.bus.protocol import RegisterRequest, UnregisterRequest
-from llm_gent.bus.transport import ZMQWorkerBus
+from llm_gent.bus.client import HUB
+from llm_gent.bus.protocol import (
+    AgentStats,
+    HeartbeatResponse,
+    RegisterRequest,
+    UnregisterRequest,
+)
+from llm_gent.bus.transport import HEARTBEAT, ZMQWorkerBus
+from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
 from llm_gent.hub import Hub, HubConfig
+from llm_gent.runtime import Answer
 from llm_gent.runtime.service import spawn_agent
 from tests.integration._ports import coordinator_config, start_on_free_ports, worker_config
 from tests.integration._zmq import holds, send_until
@@ -32,118 +42,82 @@ def _start_hub(lg: Any, ports: list[int]) -> tuple[Hub, list[int]]:
         health_check_interval=60.0,
         shutdown_grace_secs=0.0,
     )
-    hub = Hub(lg, hub_config, bus_config=worker_config(ports))
+    hub = Hub(lg, hub_config)
     hub.start()
     return hub, ports
 
 
 @pytest.fixture
-def hub_and_worker():
-    """Start a real Hub + worker bus with channel.
-
-    The worker's DEALER transport queues requests until it has connected.
-    """
-    from unittest.mock import MagicMock
-
-    lg = MagicMock()
-    hub, ports = start_on_free_ports(lambda p: _start_hub(lg, p))
-    worker = ZMQWorkerBus(lg, "test-worker", worker_config(ports))
-    worker.start()
-
-    assert worker.transport is not None
-    channel: Correlator[Any] = worker.transport.correlator
-
-    yield hub, worker, channel
-
-    channel.close()
-    worker.stop()
+def hub_on_ports(test_logger):
+    hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
+    yield hub, ports
     hub.stop()
 
 
-class TestHubRegistrationFlow:
-    """End-to-end registration flow through real bus."""
-
-    def test_worker_registers_with_hub(self, hub_and_worker):
-        """Worker registers via channel, appears in hub registry."""
-        hub, worker, channel = hub_and_worker
-
-        req = RegisterRequest(agent_id="test-worker", capabilities=["search"])
-        channel.submit(req, timeout=5.0)
-
-        info = hub.registry.get("test-worker")
-        assert info is not None
-        assert info.capabilities == ["search"]
-
-    def test_worker_unregisters_from_hub(self, hub_and_worker):
-        """Worker unregisters via channel, removed from hub registry."""
-        hub, worker, channel = hub_and_worker
-
-        channel.submit(RegisterRequest(agent_id="test-worker"), timeout=5.0)
-        assert hub.registry.count == 1
-
-        channel.submit(UnregisterRequest(agent_id="test-worker"), timeout=5.0)
-        assert hub.registry.count == 0
+@pytest.fixture
+def hub(hub_on_ports):
+    return hub_on_ports[0]
 
 
-class TestHubHeartbeatFlow:
-    """End-to-end heartbeat flow through real bus."""
-
-    def test_worker_heartbeat_updates_registry(self, hub_and_worker):
-        """Worker heartbeat via pub/sub updates registry stats."""
-        hub, worker, channel = hub_and_worker
-
-        channel.submit(RegisterRequest(agent_id="test-worker"), timeout=5.0)
-
-        def updated() -> bool:
-            info = hub.registry.get("test-worker")
-            return info is not None and info.stats.ticks == 42
-
-        send_until(lambda: worker.publish_heartbeat({"ticks": 42, "errors": 2}), holds(updated))
-
-
-class TestHubMultipleWorkers:
-    """Hub with multiple workers."""
+class TestAgentsOfAnotherProgram:
+    """Agents of a program outside the hub register over that program's one bus."""
 
     @pytest.fixture
-    def hub_and_workers(self):
-        from unittest.mock import MagicMock
+    def program(self, hub_on_ports, test_logger):
+        with Runtime(test_logger) as rt:
+            bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
+            Services.start(rt, ServicesConfig(target=Target.LOCAL)).spawn(bus).wait_ready()
+            yield bus
 
-        lg = MagicMock()
-        hub, ports = start_on_free_ports(lambda p: _start_hub(lg, p))
+    def test_every_one_registers(self, hub, program):
+        for name in ("a", "b", "c"):
+            req = RegisterRequest(agent_id=name, capabilities=[f"does-{name}"])
+            program.client(name).submit(HUB, req, 5.0)
 
-        workers = []
-        channels = []
-        for i in range(3):
-            w = ZMQWorkerBus(lg, f"worker-{i}", worker_config(ports))
-            w.start()
-            workers.append(w)
-            assert w.transport is not None
-            ch: Correlator[Any] = w.transport.correlator
-            channels.append(ch)
+        capabilities = {a.id: a.capabilities for a in hub.registry.list_agents()}
+        assert capabilities == {"a": ["does-a"], "b": ["does-b"], "c": ["does-c"]}
 
-        yield hub, workers, channels
+    def test_one_unregisters(self, hub, program):
+        for name in ("a", "b"):
+            program.client(name).submit(HUB, RegisterRequest(agent_id=name), 5.0)
 
-        for ch in channels:
-            ch.close()
-        for w in workers:
-            w.stop()
-        hub.stop()
+        program.client("a").submit(HUB, UnregisterRequest(agent_id="a"), 5.0)
 
-    def test_all_workers_register(self, hub_and_workers):
-        """All workers register and appear in registry."""
-        hub, workers, channels = hub_and_workers
+        assert [a.id for a in hub.registry.list_agents()] == ["b"]
 
-        for w, ch in zip(workers, channels, strict=True):
-            ch.submit(RegisterRequest(agent_id=w.agent_id, capabilities=["test"]), timeout=5.0)
+    def test_a_heartbeat_updates_the_registry(self, hub, program):
+        client = program.client("a")
+        client.submit(HUB, RegisterRequest(agent_id="a"), 5.0)
+        heartbeat = HeartbeatResponse(id="1", agent_id="a", stats=AgentStats(ticks=42))
 
-        assert hub.registry.count == 3
-        ids = {a.id for a in hub.registry.list_agents()}
-        assert ids == {"worker-0", "worker-1", "worker-2"}
+        def updated() -> bool:
+            info = hub.registry.get("a")
+            return info is not None and info.stats.ticks == 42
+
+        send_until(lambda: client.publish(HEARTBEAT, heartbeat), holds(updated))
 
 
 def _agent_config(execution: str) -> DotDict:
     """A default prompt agent's config, run on a thread or in a process of its own."""
     return DotDict({"identity": {"name": "svc-agent"}, "execution": execution})
+
+
+def _echo_config(name: str, execution: str) -> DotDict:
+    """The config of an :class:`_Echo` agent."""
+    return DotDict(
+        {"identity": {"name": name}, "execution": execution, "module": __name__, "echo": True}
+    )
+
+
+class _Echo(ChatAgent):
+    """Answers with its name and the question, reporting one step first."""
+
+    def ask(
+        self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
+    ) -> ExecutionResult:
+        if on_step is not None:
+            on_step(AskStep("thinking", {"about": question}))
+        return ExecutionResult(success=True, content=f"{self.name}: {question}", session="s")
 
 
 class _DeafService(Service):
@@ -169,15 +143,47 @@ class Factory(DefaultFactory):
 
     agent_class = _FailsOnItsStop
 
+    def _new_agent(self, agent_class: Any, config: DotDict) -> Any:
+        return super()._new_agent(_Echo if config.get("echo") else agent_class, config)
+
+
+@pytest.mark.parametrize("execution", ["thread", "process"])
+class TestAsks:
+    """The hub asks an agent it started, on a thread or in a process of its own."""
+
+    def test_an_ask_is_answered(self, hub, execution):
+        hub.start_agent("a", _echo_config("a", execution))
+
+        assert hub.ask("a", "hello", timeout=20.0) == Answer("a: hello", "s")
+
+    def test_a_streamed_ask_gives_the_steps_then_the_answer(self, hub, execution):
+        hub.start_agent("a", _echo_config("a", execution))
+
+        chunks = list(hub.ask_stream("a", "hello", timeout=20.0))
+
+        assert chunks == [AskStep("thinking", {"about": "hello"}), Answer("a: hello", "s")]
+
+    def test_a_stopped_agent_is_not_asked(self, hub, execution):
+        hub.start_agent("a", _echo_config("a", execution))
+        hub.stop_agent("a")
+
+        with pytest.raises(KeyError, match="Agent not found: a"):
+            hub.ask("a", "hello")
+
+
+def test_an_agent_whose_process_was_killed_is_asked_again_once_restarted(hub):
+    hub.start_agent("a", _echo_config("a", "process"))
+    first = hub._services.current("a", timeout=5.0)
+
+    os.kill(first.process.detail().pid, signal.SIGKILL)
+    first.join()
+    hub._services.current("a", after=first, timeout=30.0).wait_ready()
+
+    assert hub.ask("a", "hello", timeout=20.0).response == "a: hello"
+
 
 class TestInjectedAgentService:
     """An injected agent runs as a service on the hub's runtime until it is stopped."""
-
-    @pytest.fixture
-    def hub(self, test_logger):
-        hub, _ = start_on_free_ports(lambda p: _start_hub(test_logger, p))
-        yield hub
-        hub.stop()
 
     def test_thread_agent_runs_until_stopped(self, hub):
         hub.start_agent("svc-agent", _agent_config("thread"))

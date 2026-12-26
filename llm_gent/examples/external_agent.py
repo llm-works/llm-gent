@@ -10,10 +10,11 @@
 Usage:
     python -m llm_gent.examples.external_agent
 
-Requires a hub running (llm-gent serve) on the default bus ports. The runner is
-an appinfra Service on the agent's own Services: ready once registered with the
-hub, it answers the hub's heartbeats and dispatches requests to EchoHandler, and
-unregisters once stopped, on Ctrl+C, SIGTERM or the hub's shutdown notice.
+Requires a hub running (llm-gent serve) on the default bus ports. The program's
+one bus and each agent's runner are appinfra services on its own Services. A
+runner is ready once registered with the hub; it dispatches requests to
+EchoHandler, and unregisters once stopped, on Ctrl+C, SIGTERM or the hub's
+shutdown notice.
 """
 
 import sys
@@ -30,7 +31,7 @@ from appinfra.runtime import Runtime, Target
 from appinfra.service import Config as ServicesConfig
 from appinfra.service import Services
 
-from llm_gent.bus.transport import WorkerBusConfig
+from llm_gent.bus.transport import WorkerBusConfig, ZMQWorkerBus
 from llm_gent.core.agent import OnAskStep
 from llm_gent.runtime import AgentRunner, Answer
 
@@ -58,8 +59,10 @@ def run(lg: Logger, bus_config: WorkerBusConfig) -> None:
     """Join the hub as ``external-dummy`` until the runner stops."""
     with Runtime(lg) as rt:  # leaving the block stops what still runs
         services = Services.start(rt, ServicesConfig(target=Target.LOCAL))
+        bus = ZMQWorkerBus(lg, bus_config)  # one, however many agents the program has
+        services.spawn(bus)
         runner = AgentRunner(
-            lg, EchoHandler(), "external-dummy", bus_config, capabilities=["echo", "demo"]
+            lg, EchoHandler(), "external-dummy", bus, capabilities=["echo", "demo"]
         )
         task = services.spawn(runner)
         task.wait_ready()  # registered with the hub

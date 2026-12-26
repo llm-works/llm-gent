@@ -4,37 +4,36 @@
 """Agent runners for swarm participation.
 
 Three classes:
-    BaseAgentRunner (ABC): Shared bus plumbing — connect, register, heartbeat,
-        broadcast handling, serving requests from its channel, relay. Not exported.
+    BaseAgentRunner (ABC): Shared bus plumbing — register, heartbeat, broadcast
+        handling, serving requests from its Chan, relay. Not exported.
     ManagedAgentRunner: Internal runner for hub-managed agents. Wraps an Agent
         instance, adds scheduling (Ticker) and agent.run() delegation.
     AgentRunner: External runner for standalone agents joining the swarm, as
-        an appinfra Service. Takes a Handler. Use connect() classmethod to
-        discover bus config from the hub's HTTP API.
+        an appinfra Service. Takes a Handler and its program's bus.
 """
 
 from __future__ import annotations
 
+import contextlib
 from abc import ABC
 from typing import TYPE_CHECKING, Any
 
-from appinfra.runtime import Correlator, Scope, StoppedError, StopSignal, Target, this_task
+from appinfra.runtime import Chan, Scope, StoppedError, StopSignal, Target, this_task
 from appinfra.service import Service
 from appinfra.time import Ticker, TickerMode
 
+from ..bus.client import HUB, Call, Client
 from ..bus.protocol import (
-    AgentJoined,
-    AgentLeft,
+    AgentStats,
     AskProgress,
     AskRequest,
     AskResponse,
     FeedbackRequest,
     FeedbackResponse,
     HeartbeatRequest,
+    HeartbeatResponse,
     Message,
     RegisterRequest,
-    RelayRequest,
-    RelayResponse,
     Request,
     Response,
     ShutdownNotice,
@@ -42,6 +41,7 @@ from ..bus.protocol import (
     ShutdownResponse,
     UnregisterRequest,
 )
+from ..bus.transport import HEARTBEAT, ZMQWorkerBus
 from ..core.agent.chat import AskStep, Chat, OnAskStep
 from .handler import Answer, Handler
 
@@ -49,7 +49,6 @@ from .handler import Answer, Handler
 if TYPE_CHECKING:
     from appinfra.log import Logger
 
-    from ..bus.transport import WorkerBusConfig, ZMQWorkerBus
     from ..core.agent import RunnableAgent
 
 
@@ -61,9 +60,9 @@ if TYPE_CHECKING:
 class BaseAgentRunner(ABC):
     """ABC for swarm participants.
 
-    Handles all bus plumbing: ZMQ connect/disconnect, registration,
-    heartbeat responses, broadcast handling, and serving requests from its
-    channel. Subclasses run it until ``_stop``, the service's ``stopping``, is set.
+    Handles all bus plumbing: registration, heartbeat responses, broadcast
+    handling, and serving requests from the agent's own Chan. Subclasses run
+    it until ``_stop``, the service's ``stopping``, is set.
     """
 
     _service: Service  # whose run this is; set by the subclass
@@ -73,18 +72,17 @@ class BaseAgentRunner(ABC):
         lg: Logger,
         agent_id: str,
         handler: Handler,
-        bus_config: WorkerBusConfig,
+        bus: Client,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
         self._lg = lg
         self._agent_id = agent_id
         self._handler = handler
-        self._bus_config = bus_config
+        self._bus = bus
         self._capabilities = capabilities or []
         self._metadata = metadata or {}
-        self._bus: ZMQWorkerBus | None = None
-        self._channel: Correlator[Any] | None = None
+        self._inbox: Chan[Any] | None = None  # what the bus has for the agent, once registered
 
     @property
     def agent_id(self) -> str:
@@ -117,33 +115,17 @@ class BaseAgentRunner(ABC):
     # -------------------------------------------------------------------------
 
     def _connect_bus(self) -> None:
-        """Connect bus, create channel from DEALER transport, register with hub."""
-        from ..bus.transport import ZMQWorkerBus
-
-        self._bus = ZMQWorkerBus(self._lg, self._agent_id, self._bus_config)
-        self._bus.start()
-
-        # Request and reply go through the DEALER transport's correlator; the
-        # DEALER queues the registration until its connection is up
-        if self._bus.transport is None:
-            raise RuntimeError("bus transport not available after start")
-        self._channel = self._bus.transport.correlator
-
-        # Subscribe to broadcast topic for hub-initiated heartbeats
-        self._bus.subscribe("broadcast", self._handle_broadcast)
-        self._register_with_hub()
-
-    def _register_with_hub(self) -> None:
-        """Send registration request to the hub."""
-        if self._channel is None:
-            return
+        """Register with the hub, giving the bus the agent's Chan."""
+        self._inbox = Chan(None)
         req = RegisterRequest(
             agent_id=self._agent_id,
             capabilities=self._capabilities,
             metadata=self._metadata,
         )
         try:
-            self._channel.submit(req, timeout=5.0)
+            resp = self._bus.submit(HUB, req, timeout=5.0, inbox=self._inbox)
+            if not resp.success:
+                raise RuntimeError(f"registration refused: {resp.error}")
             self._lg.info("registered on bus", extra={"agent": self._agent_id})
         except Exception as e:
             self._lg.warning(
@@ -153,18 +135,16 @@ class BaseAgentRunner(ABC):
             raise
 
     def _disconnect_bus(self) -> None:
-        """Unregister and disconnect."""
-        import contextlib
-
-        if self._channel is not None:
-            with contextlib.suppress(Exception):
-                self._channel.submit(UnregisterRequest(agent_id=self._agent_id), timeout=2.0)
-            self._channel.close()
-            self._channel = None
-
-        if self._bus is not None:
-            self._bus.stop()
-            self._bus = None
+        """Unregister, then fail the requests that came too late to be served."""
+        if self._inbox is None:
+            return
+        with contextlib.suppress(Exception):
+            self._bus.submit(HUB, UnregisterRequest(agent_id=self._agent_id), timeout=2.0)
+        inbox, self._inbox = self._inbox, None
+        inbox.close()
+        for msg in inbox:
+            if isinstance(msg, Call):
+                msg.fail(f"agent {self._agent_id} has stopped")
 
     # -------------------------------------------------------------------------
     # Broadcast handling
@@ -176,27 +156,22 @@ class BaseAgentRunner(ABC):
         Responds to:
         - HeartbeatRequest: reply with stats on heartbeat topic.
         - ShutdownNotice: initiate graceful shutdown.
-        - AgentJoined/AgentLeft: log membership changes.
         """
         if isinstance(message, HeartbeatRequest):
             self._respond_heartbeat(message)
         elif isinstance(message, ShutdownNotice):
             self._handle_shutdown_notice(message)
-        elif isinstance(message, AgentJoined):
-            self._lg.info("agent joined swarm", extra={"agent_id": message.agent_id})
-        elif isinstance(message, AgentLeft):
-            self._lg.info("agent left swarm", extra={"agent_id": message.agent_id})
 
     def _respond_heartbeat(self, request: HeartbeatRequest) -> None:
         """Respond to hub heartbeat broadcast with agent stats."""
-        if self._bus is None:
-            return
         try:
-            self._bus.publish_heartbeat(
-                stats=self._get_stats(),
+            response = HeartbeatResponse(
+                id=request.id,
+                agent_id=self._agent_id,
                 round_id=request.round_id,
-                request_id=request.id,
+                stats=AgentStats(**self._get_stats()),
             )
+            self._bus.publish(HEARTBEAT, response)
         except Exception as e:
             self._lg.debug(
                 "heartbeat response failed",
@@ -224,38 +199,35 @@ class BaseAgentRunner(ABC):
     # -------------------------------------------------------------------------
 
     def _serve_next(self, timeout: float | None, stop: StopSignal) -> None:
-        """Handle the next request, waiting up to *timeout* seconds (None: no
-        bound) or until *stop* is set.
-
-        Raises:
-            ChanClosedError: The channel is closed: the bus is gone.
-        """
-        if self._channel is None:
+        """Handle the next request or broadcast, waiting up to *timeout* seconds
+        (None: no bound) or until *stop* is set."""
+        if self._inbox is None:
             raise RuntimeError("not connected to bus")
         try:
-            msg = self._channel.recv(timeout, stop=stop)
+            msg = self._inbox.recv(timeout, stop=stop)
         except (TimeoutError, StoppedError):
             return
-        if not isinstance(msg, Request):
+        if not isinstance(msg, Call):
+            self._handle_broadcast(msg)
             return
         try:
-            self._channel.send(self._handle_request(msg))
+            msg.answer(self._handle_request(msg))
         except Exception as e:
             self._lg.debug("reply failed", extra={"exception": e})
 
-    def _handle_request(self, request: Request) -> Response:
+    def _handle_request(self, call: Call) -> Response:
         """Dispatch incoming request to handler."""
+        request = call.request
         if isinstance(request, AskRequest):
-            return self._handle_ask(request)
+            return self._handle_ask(request, self._progress(call) if request.stream else None)
         if isinstance(request, FeedbackRequest):
             return self._handle_feedback(request)
         if isinstance(request, ShutdownRequest):
             return self._handle_shutdown(request)
         return Response(id=request.id, success=False, error="unknown request type")
 
-    def _handle_ask(self, request: AskRequest) -> AskResponse:
-        """Handle ask request via handler; a streamed ask sends its steps before the response."""
-        on_step = self._progress(request.id) if request.stream else None
+    def _handle_ask(self, request: AskRequest, on_step: OnAskStep | None) -> AskResponse:
+        """Handle ask request via handler; ``on_step`` takes the steps of a streamed one."""
         try:
             answer = self._handler.on_ask(
                 request.question, request.session, request.kwargs, on_step
@@ -264,14 +236,11 @@ class BaseAgentRunner(ABC):
         except Exception as e:
             return AskResponse(id=request.id, success=False, error=str(e))
 
-    def _progress(self, request_id: str) -> OnAskStep:
-        """Sends each step of the ask ``request_id`` as a chunk of its reply."""
-        channel = self._channel
-        if channel is None:
-            raise RuntimeError("not connected to bus")
+    def _progress(self, call: Call) -> OnAskStep:
+        """Sends each step of the ask as a chunk of its reply."""
 
         def on_step(step: AskStep) -> None:
-            channel.send(AskProgress(id=request_id, name=step.name, data=step.data))
+            call.answer(AskProgress(id=call.request.id, name=step.name, data=step.data))
 
         return on_step
 
@@ -297,38 +266,13 @@ class BaseAgentRunner(ABC):
     # Agent-to-agent relay
     # -------------------------------------------------------------------------
 
-    def relay(self, to_agent: str, message: Message, timeout: float = 30.0) -> RelayResponse:
-        """Send a request to another agent via the hub relay.
-
-        Args:
-            to_agent: Target agent name.
-            message: Request to relay.
-            timeout: Seconds to wait for response.
-
-        Returns:
-            RelayResponse containing the target agent's response.
+    def relay(self, to_agent: str, message: Request, timeout: float = 30.0) -> Response:
+        """Send a request to agent ``to_agent``; its response, also a failed one.
 
         Raises:
-            RuntimeError: If not connected to bus.
+            TimeoutError: No response came within ``timeout`` seconds.
         """
-        if self._channel is None:
-            raise RuntimeError("not connected to bus")
-
-        relay_req = RelayRequest(
-            from_agent=self._agent_id,
-            to_agent=to_agent,
-            inner_type=message.message_type,
-            inner_payload=message.model_dump(mode="json"),
-        )
-        resp = self._channel.submit(relay_req, timeout=timeout)
-        if isinstance(resp, RelayResponse):
-            return resp
-        # Shouldn't happen -- hub always returns RelayResponse
-        return RelayResponse(
-            id=relay_req.id,
-            from_agent=to_agent,
-            inner_type="response",
-        )
+        return self._bus.submit(to_agent, message, timeout)
 
 
 # =============================================================================
@@ -376,16 +320,11 @@ class ManagedAgentRunner(BaseAgentRunner):
         self,
         lg: Logger,
         agent: RunnableAgent,
-        bus_config: WorkerBusConfig,
+        bus: Client,
         service: Service,
         schedule_interval: float | None = None,
     ) -> None:
-        super().__init__(
-            lg=lg,
-            agent_id=agent.name,
-            handler=_AgentHandler(agent),
-            bus_config=bus_config,
-        )
+        super().__init__(lg=lg, agent_id=agent.name, handler=_AgentHandler(agent), bus=bus)
         self._agent = agent
         self._service = service
         self._serve_error: Exception | None = None  # why request serving failed, for the run
@@ -526,12 +465,12 @@ class AgentRunner(BaseAgentRunner, Service):
     """An external agent's gateway to the swarm, as an appinfra Service.
 
     Takes a Handler and keeps the agent on the bus: ready once registered
-    with the hub, it serves requests until stopped, then unregisters. The
-    agent spawns it on its own Services, and stops it with ``remove()``.
-    ``connect()`` discovers the bus config from the hub's HTTP API::
+    with the hub, it serves requests until stopped, then unregisters. A
+    program has one bus for all its agents, on the same Services; a runner
+    starts once the bus is ready and stops before it::
 
-        runner = AgentRunner.connect(lg, MyHandler(), "my-agent", "http://hub:8080")
-        services.spawn(runner).wait_ready()
+        services.spawn(bus := ZMQWorkerBus.discover(lg, "http://hub:8080"))
+        services.spawn(AgentRunner(lg, MyHandler(), "my-agent", bus)).wait_ready()
     """
 
     default_target = Target.LOCAL  # the handler lives in this process
@@ -541,7 +480,7 @@ class AgentRunner(BaseAgentRunner, Service):
         lg: Logger,
         handler: Handler,
         agent_id: str,
-        bus_config: WorkerBusConfig,
+        bus: ZMQWorkerBus,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> None:
@@ -549,85 +488,17 @@ class AgentRunner(BaseAgentRunner, Service):
             lg=lg,
             agent_id=agent_id,
             handler=handler,
-            bus_config=bus_config,
+            bus=bus.client(agent_id),
             capabilities=capabilities,
             metadata=metadata,
         )
+        self.depends_on = (bus.name,)
         self._service = self
 
     @property
     def name(self) -> str:
         """The service's name: the agent's id."""
         return self._agent_id
-
-    @classmethod
-    def connect(
-        cls,
-        lg: Logger,
-        handler: Handler,
-        agent_id: str,
-        hub_url: str,
-        capabilities: list[str] | None = None,
-        metadata: dict[str, Any] | None = None,
-    ) -> AgentRunner:
-        """Create a runner by discovering bus config from the hub's HTTP API.
-
-        Args:
-            lg: Logger instance.
-            handler: Handler implementation for request dispatch.
-            agent_id: Unique agent identifier.
-            hub_url: Hub's HTTP base URL (e.g., "http://localhost:8080").
-            capabilities: Agent capabilities to advertise.
-            metadata: Additional metadata for registration.
-
-        Returns:
-            An AgentRunner to spawn on a Services: ``services.spawn(runner).wait_ready()``.
-
-        Raises:
-            ConnectionError: If the hub is unreachable or returns an error.
-        """
-        url = f"{hub_url.rstrip('/')}/bus/config"
-        bus_config = cls._fetch_bus_config(url)
-        return cls(
-            lg=lg,
-            handler=handler,
-            agent_id=agent_id,
-            bus_config=bus_config,
-            capabilities=capabilities,
-            metadata=metadata,
-        )
-
-    @staticmethod
-    def _fetch_bus_config(url: str) -> WorkerBusConfig:
-        """Fetch and parse bus config from hub HTTP endpoint.
-
-        Raises:
-            ConnectionError: On network errors or malformed responses.
-        """
-        import urllib.request
-
-        try:
-            with urllib.request.urlopen(url, timeout=5) as resp:
-                import json
-
-                data = json.loads(resp.read())
-        except Exception as e:
-            raise ConnectionError(f"failed to fetch bus config from {url}: {e}") from e
-
-        if not isinstance(data, dict):
-            raise ConnectionError(
-                f"invalid bus config from {url}: expected object, got {type(data).__name__}"
-            )
-
-        import dataclasses
-
-        from ..bus.transport import WorkerBusConfig as _WBC
-
-        fields = {f.name for f in dataclasses.fields(_WBC)}
-        try:
-            return _WBC(**{k: v for k, v in data.items() if k in fields})
-        except (TypeError, ValueError) as e:
-            raise ConnectionError(f"invalid bus config from {url}: {e}") from e
 
     # -------------------------------------------------------------------------
     # Service
