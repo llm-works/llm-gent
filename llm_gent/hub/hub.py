@@ -246,8 +246,8 @@ class Hub:
         if self._name_taken(name):
             raise ValueError(f"agent name {name} is taken")
         config["name"] = name
-        entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
         self._injected.add(name)  # before its start, so a stop() meanwhile ends it with the others
+        entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
 
         self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
@@ -321,15 +321,17 @@ class Hub:
             if injected:
                 stop_agent(self._started_services(), name, self._config.stop_timeout)
         finally:
+            self._bus.forget(name)  # one that was killed has not unregistered
             was_registered = self._registry.unregister(name)
             if was_registered:
                 self._broadcast_membership(AgentLeft(agent_id=name, reason="shutdown"))
             self._lg.info("agent stopped", extra={"agent": name})
 
     def cleanup_dead_agents(self) -> list[str]:
-        """Remove dead agents from registry and broadcast departures."""
+        """Remove dead agents from registry and bus, and broadcast departures."""
         dead = self._registry.cleanup_dead()
         for agent_id in dead:
+            self._bus.forget(agent_id)
             self._broadcast_membership(AgentLeft(agent_id=agent_id, reason="dead"))
         return dead
 
@@ -426,10 +428,10 @@ class Hub:
     # Bus request handling (agent → hub)
     # =========================================================================
 
-    def _handle_bus_request(self, request: Request, sender_id: str | None) -> Response:
-        """Dispatch incoming bus requests from agents."""
+    def _handle_bus_request(self, request: Request, peer: bytes | None) -> Response:
+        """Dispatch incoming bus requests from agents, ``peer`` being their program if not this."""
         if isinstance(request, RegisterRequest):
-            return self._handle_register(request, sender_id)
+            return self._handle_register(request, peer)
         if isinstance(request, UnregisterRequest):
             return self._handle_unregister(request)
         if isinstance(request, HeartbeatRequest):
@@ -438,13 +440,16 @@ class Hub:
             return self._handle_error(request)
         return Response(id=request.id, success=False, error="unknown request type")
 
-    def _handle_register(self, req: RegisterRequest, sender_id: str | None) -> RegisterResponse:
+    def _handle_register(self, req: RegisterRequest, peer: bytes | None) -> Response:
         """Handle agent registration.
 
         Uses the registry's atomic register_or_merge to avoid TOCTOU races.
         Injected agents get capabilities/metadata merged; external agents
-        are registered normally.
+        are registered normally, but not under the name of an injected one.
         """
+        if peer is not None and req.agent_id in self._injected:  # it may be between two runs
+            error = f"agent name {req.agent_id} is taken"
+            return Response(id=req.id, success=False, error=error)
         is_new = self._registry.get(req.agent_id) is None
         entry = self._registry.register_or_merge(
             agent_id=req.agent_id,

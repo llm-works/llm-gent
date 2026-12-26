@@ -126,6 +126,8 @@ class Core:
             handle.state = State.FAILED
             handle.error = str(e)
             self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
+        finally:
+            self._bus.forget(name)  # one that was killed has not unregistered
 
         return AgentInfo.from_handle(handle)
 

@@ -192,16 +192,15 @@ class HeartbeatRequest(Request):
 class HeartbeatResponse(Response):
     """Heartbeat response from agent (broadcast) or hub (p2p).
 
-    When responding to a broadcast, agent sets agent_id, round_id, and stats;
-    its bus, answering for it at once, leaves stats unset. When hub
-    acknowledges a p2p heartbeat, hub sets agent_id and ack_time.
+    When responding to a broadcast, agent sets agent_id, round_id, and stats.
+    When hub acknowledges a p2p heartbeat, hub sets agent_id and ack_time.
     """
 
     message_type: ClassVar[str] = "heartbeat_response"
 
     agent_id: str = ""
     round_id: str = ""
-    stats: AgentStats | None = None
+    stats: AgentStats = Field(default_factory=AgentStats)
     ack_time: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
 

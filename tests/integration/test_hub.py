@@ -19,6 +19,7 @@ from llm_gent.agents.default import Factory as DefaultFactory
 from llm_gent.bus.client import HUB
 from llm_gent.bus.protocol import (
     AgentStats,
+    HeartbeatRequest,
     HeartbeatResponse,
     RegisterRequest,
     UnregisterRequest,
@@ -110,13 +111,15 @@ def _echo_config(name: str, execution: str) -> DotDict:
 
 
 class _Echo(ChatAgent):
-    """Answers with its name and the question, reporting one step first."""
+    """Answers with its name and the question, reporting one step first; to "hang", never."""
 
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
     ) -> ExecutionResult:
         if on_step is not None:
             on_step(AskStep("thinking", {"about": question}))
+        if question == "hang":
+            threading.Event().wait(60.0)  # its process is killed before
         return ExecutionResult(success=True, content=f"{self.name}: {question}", session="s")
 
 
@@ -180,6 +183,45 @@ def test_an_agent_whose_process_was_killed_is_asked_again_once_restarted(hub):
     hub._services.current("a", after=first, timeout=30.0).wait_ready()
 
     assert hub.ask("a", "hello", timeout=20.0).response == "a: hello"
+
+
+def test_a_busy_agent_in_a_process_of_its_own_answers_a_heartbeat(hub):
+    hub._config.stop_timeout = 0.05  # it runs past its stop
+    hub.start_agent("a", _echo_config("a", "process"))
+    chunks = hub.ask_stream("a", "hang", timeout=20.0)
+    next(chunks)
+    before = hub.registry.get("a").last_heartbeat
+
+    send_until(
+        lambda: hub.broadcast(HeartbeatRequest(round_id="r")),
+        holds(lambda: hub.registry.get("a").last_heartbeat > before),
+    )
+
+
+class TestAskOfAKilledAgent:
+    """An ask whose agent is killed meanwhile fails, instead of waiting for its limit."""
+
+    def test_it_fails_once_the_agent_is_stopped(self, hub):
+        """The agent runs past its stop limit in the ask, so its process is killed."""
+        hub._config.stop_timeout = 0.05
+        hub.start_agent("a", _echo_config("a", "process"))
+        chunks = hub.ask_stream("a", "hang", timeout=20.0)
+        assert next(chunks) == AskStep("thinking", {"about": "hang"})
+
+        hub.stop_agent("a")
+
+        with pytest.raises(RuntimeError, match="agent a was removed from the bus"):
+            next(chunks)
+
+    def test_it_fails_once_the_agent_has_restarted(self, hub):
+        hub.start_agent("a", _echo_config("a", "process"))
+        chunks = hub.ask_stream("a", "hang", timeout=20.0)
+        next(chunks)
+
+        os.kill(hub._services.current("a", timeout=5.0).process.detail().pid, signal.SIGKILL)
+
+        with pytest.raises(RuntimeError, match="agent a has registered anew"):
+            next(chunks)
 
 
 class TestInjectedAgentService:

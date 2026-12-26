@@ -3,6 +3,7 @@
 
 """Tests for agent runners (ManagedAgentRunner and AgentRunner)."""
 
+import asyncio
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -11,7 +12,7 @@ from appinfra.runtime import Chan, ChanClosedError, StoppedError, StopSignal, Ta
 from appinfra.service import Service
 
 from llm_gent.agents.default import ChatAgent
-from llm_gent.bus.client import HUB, Call
+from llm_gent.bus.client import HUB, Call, Mailbox
 from llm_gent.bus.protocol import (
     AgentStats,
     AskProgress,
@@ -68,7 +69,27 @@ def bus():
 
 def _call(request: Request) -> Call:
     """``request`` on its way to an agent."""
-    return Call("asker", "test-agent", request, Chan(None))
+    return Call("asker", "test-agent", request, Chan(None), caller="asker-1")
+
+
+def _mailbox() -> Mailbox:
+    """An agent's Chans, as the bus posts to them."""
+    return Mailbox(requests=Chan(None), broadcasts=Chan(None))
+
+
+@pytest.fixture
+def task():
+    """this_task(), patched: the task a runner runs on."""
+    with patch("llm_gent.runtime.runner.this_task") as this_task:
+        yield this_task.return_value
+
+
+@pytest.fixture
+def scope_cls():
+    """Scope, patched: its instance is what entering it gives."""
+    with patch("llm_gent.runtime.runner.Scope") as scope_cls:
+        scope_cls.return_value.__enter__.return_value = scope_cls.return_value
+        yield scope_cls
 
 
 class StubService(Service):
@@ -258,6 +279,25 @@ class TestBroadcastHandling:
         msg = MagicMock(spec=[])
         ext_runner._handle_broadcast(msg)  # Should not raise
 
+    def test_a_broadcast_that_fails_does_not_end_the_heeding(self, ext_runner):
+        broadcasts, error = Chan(None), RuntimeError("no run")
+        ext_runner.retire.side_effect = error
+        broadcasts.post(ShutdownNotice(reason="bye"))
+        broadcasts.post(HeartbeatRequest(round_id="r1"))
+        broadcasts.close()
+        ext_runner._bus = MagicMock()
+
+        asyncio.run(ext_runner._heed(broadcasts))
+
+        ext_runner._lg.warning.assert_called_once_with(
+            "broadcast not handled", extra={"agent": "ext-agent", "exception": error}
+        )
+        ext_runner._bus.publish.assert_called_once()
+
+    def test_heeding_without_a_connection_raises(self, ext_runner):
+        with pytest.raises(RuntimeError, match="not connected"), ext_runner._heeding_broadcasts():
+            pass
+
 
 class TestRespondHeartbeat:
     """Tests for _respond_heartbeat."""
@@ -328,33 +368,27 @@ class TestServeNext:
     def test_a_request_is_handled_and_answered_on_its_own_chan(self, ext_runner):
         stop = StopSignal()
         call = _call(AskRequest(question="test?"))
-        ext_runner._inbox = MagicMock()
-        ext_runner._inbox.recv.return_value = call
+        requests = MagicMock()
+        requests.recv.return_value = call
+        ext_runner._mailbox = Mailbox(requests, Chan(None))
 
         ext_runner._serve_next(2.5, stop)
 
-        ext_runner._inbox.recv.assert_called_once_with(2.5, stop=stop)
+        requests.recv.assert_called_once_with(2.5, stop=stop)
         assert call.replies.recv(0).response == "test answer"
-
-    def test_a_broadcast_is_handled(self, ext_runner):
-        ext_runner._inbox = Chan(None)
-        ext_runner._inbox.post(ShutdownNotice(reason="bye"))
-
-        ext_runner._serve_next(None, StopSignal())
-
-        assert ext_runner._running is False
 
     @pytest.mark.parametrize("error", [TimeoutError(), StoppedError()])
     def test_no_request_in_time_or_a_stop_returns_quietly(self, ext_runner, error):
-        ext_runner._inbox = MagicMock()
-        ext_runner._inbox.recv.side_effect = error
+        requests = MagicMock()
+        requests.recv.side_effect = error
+        ext_runner._mailbox = Mailbox(requests, Chan(None))
 
         ext_runner._serve_next(None, StopSignal())  # Should not raise
 
     def test_a_closed_chan_raises(self, ext_runner):
         """The bus is gone: the run ends, failed, rather than spin on it."""
-        ext_runner._inbox = Chan(None)
-        ext_runner._inbox.close()
+        ext_runner._mailbox = _mailbox()
+        ext_runner._mailbox.requests.close()
 
         with pytest.raises(ChanClosedError):
             ext_runner._serve_next(None, StopSignal())
@@ -363,8 +397,8 @@ class TestServeNext:
         call = _call(AskRequest(question="test?"))
         call.replies = MagicMock()
         call.replies.post.side_effect = RuntimeError("link broken")
-        ext_runner._inbox = Chan(None)
-        ext_runner._inbox.post(call)
+        ext_runner._mailbox = _mailbox()
+        ext_runner._mailbox.requests.post(call)
 
         ext_runner._serve_next(None, StopSignal())
 
@@ -656,18 +690,6 @@ class TestManagedAgentRunnerStopping:
 class TestManagedAgentLoop:
     """An agent's own run() runs on the service's task; a task of the service serves requests."""
 
-    @pytest.fixture
-    def task(self):
-        with patch("llm_gent.runtime.runner.this_task") as this_task:
-            yield this_task.return_value
-
-    @pytest.fixture
-    def scope_cls(self):
-        """Scope, patched: its instance is what entering it gives."""
-        with patch("llm_gent.runtime.runner.Scope") as scope_cls:
-            scope_cls.return_value.__enter__.return_value = scope_cls.return_value
-            yield scope_cls
-
     def test_requests_are_served_in_a_scope_of_the_run_task(
         self, managed_runner, mock_agent, task, scope_cls
     ):
@@ -743,10 +765,24 @@ class TestManagedLifecycle:
             managed_runner.connect()
         connect.assert_called_once_with()
 
-    def test_serve_runs_the_loop(self, managed_runner):
-        with patch.object(managed_runner, "_run_loop") as loop:
+    def test_serve_runs_the_loop_and_heeds_broadcasts_meanwhile(
+        self, managed_runner, task, scope_cls
+    ):
+        """In a coroutine of the run's own scope: the loop may be busy for long."""
+        managed_runner._mailbox = _mailbox()
+        scope = scope_cls.return_value
+        with patch.object(managed_runner, "_run_loop", scope.run):
             managed_runner.serve()
-        loop.assert_called_once_with()
+
+        scope_cls.assert_called_once_with(task)
+        scope.spawn.assert_called_once_with(
+            managed_runner._heed,
+            managed_runner._mailbox.broadcasts,
+            name="heed-test-agent",
+            target=Target.LOCAL,
+        )
+        calls = [c[0] for c in scope.mock_calls]
+        assert calls == ["__enter__", "spawn", "run", "__exit__"]
 
     def test_disconnect_unregisters_then_stops_the_agent(self, managed_runner, mock_agent):
         order = MagicMock()
@@ -1111,8 +1147,9 @@ class TestAgentRunnerService:
             ext_runner.setup()
         disconnect.assert_called_once_with()
 
-    def test_run_waits_for_requests_until_stopped(self, ext_runner):
-        """Each wait has no bound but the service's signal."""
+    def test_run_waits_for_requests_until_stopped(self, ext_runner, task, scope_cls):
+        """Each wait has no bound but the service's signal; broadcasts are heeded meanwhile."""
+        ext_runner._mailbox = _mailbox()
         stop = ext_runner.stopping
         calls = 0
 
@@ -1127,6 +1164,7 @@ class TestAgentRunnerService:
             ext_runner.run()
 
         assert calls == 3
+        assert scope_cls.return_value.spawn.call_args.args[0] == ext_runner._heed
 
     def test_finalize_unregisters_and_disconnects(self, ext_runner):
         with patch.object(ext_runner, "_disconnect_bus") as disconnect:
@@ -1136,25 +1174,25 @@ class TestAgentRunnerService:
 
 
 class TestBusLifecycle:
-    """_connect_bus() registers the agent's Chan; _disconnect_bus() unregisters and drains it."""
+    """_connect_bus() registers the agent's Chans; _disconnect_bus() unregisters, drains them."""
 
     @pytest.fixture
     def runner(self, ext_runner):
         ext_runner._bus = MagicMock()
-        ext_runner._bus.submit.return_value = Response(id="r")
+        ext_runner._bus.register.return_value = Response(id="r")
         return ext_runner
 
-    def test_connect_registers_with_the_agents_chan(self, runner):
+    def test_connect_registers_with_the_agents_chans(self, runner):
         runner._connect_bus()
 
-        (to, request), kwargs = runner._bus.submit.call_args
-        assert (to, request.agent_id) == (HUB, "ext-agent")
+        request, mailbox = runner._bus.register.call_args.args
+        assert request.agent_id == "ext-agent"
         assert request.capabilities == ["search", "summarize"]
         assert request.metadata == {"version": "1.0"}
-        assert kwargs["inbox"] is runner._inbox
+        assert mailbox is runner._mailbox
 
     def test_a_refused_registration_raises(self, runner):
-        runner._bus.submit.return_value = Response(id="r", success=False, error="not you")
+        runner._bus.register.return_value = Response(id="r", success=False, error="not you")
 
         with pytest.raises(RuntimeError, match="registration refused: not you"):
             runner._connect_bus()
@@ -1162,15 +1200,16 @@ class TestBusLifecycle:
     def test_disconnect_fails_what_was_not_served(self, runner):
         """A caller hears that the agent has stopped, instead of waiting out its limit."""
         runner._connect_bus()
-        replies = Chan(None)
-        runner._inbox.post(HeartbeatRequest())
-        runner._inbox.post(Call("asker", "ext-agent", AskRequest(question="late"), replies))
+        call = _call(AskRequest(question="late"))
+        runner._mailbox.requests.post(call)
 
         runner._disconnect_bus()
 
-        assert isinstance(runner._bus.submit.call_args.args[1], UnregisterRequest)
-        assert replies.recv(0).error == "agent ext-agent has stopped"
-        assert runner._inbox is None
+        to, request = runner._bus.submit.call_args.args
+        assert isinstance(request, UnregisterRequest)
+        assert (to, request.agent_id) == (HUB, "ext-agent")
+        assert call.replies.recv(0).error == "agent ext-agent has stopped"
+        assert runner._mailbox is None
 
     def test_disconnect_without_a_connection_does_nothing(self, runner):
         runner._disconnect_bus()

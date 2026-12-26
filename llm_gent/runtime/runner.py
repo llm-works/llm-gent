@@ -16,13 +16,14 @@ from __future__ import annotations
 
 import contextlib
 from abc import ABC
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 from appinfra.runtime import Chan, Scope, StoppedError, StopSignal, Target, this_task
 from appinfra.service import Service
 from appinfra.time import Ticker, TickerMode
 
-from ..bus.client import HUB, Call, Client
+from ..bus.client import HUB, Call, Client, Mailbox
 from ..bus.protocol import (
     AgentStats,
     AskProgress,
@@ -62,7 +63,8 @@ class BaseAgentRunner(ABC):
 
     Handles all bus plumbing: registration, heartbeat responses, broadcast
     handling, and serving requests from the agent's own Chan. Subclasses run
-    it until ``_stop``, the service's ``stopping``, is set.
+    it until ``_stop``, the service's ``stopping``, is set. Broadcasts are
+    handled on the runtime's event loop, also while the agent is busy.
     """
 
     _service: Service  # whose run this is; set by the subclass
@@ -82,7 +84,7 @@ class BaseAgentRunner(ABC):
         self._bus = bus
         self._capabilities = capabilities or []
         self._metadata = metadata or {}
-        self._inbox: Chan[Any] | None = None  # what the bus has for the agent, once registered
+        self._mailbox: Mailbox | None = None  # what the bus has for the agent, once registered
 
     @property
     def agent_id(self) -> str:
@@ -115,15 +117,15 @@ class BaseAgentRunner(ABC):
     # -------------------------------------------------------------------------
 
     def _connect_bus(self) -> None:
-        """Register with the hub, giving the bus the agent's Chan."""
-        self._inbox = Chan(None)
+        """Register with the hub, giving the bus the agent's Chans."""
+        self._mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
         req = RegisterRequest(
             agent_id=self._agent_id,
             capabilities=self._capabilities,
             metadata=self._metadata,
         )
         try:
-            resp = self._bus.submit(HUB, req, timeout=5.0, inbox=self._inbox)
+            resp = self._bus.register(req, self._mailbox, timeout=5.0)
             if not resp.success:
                 raise RuntimeError(f"registration refused: {resp.error}")
             self._lg.info("registered on bus", extra={"agent": self._agent_id})
@@ -136,19 +138,39 @@ class BaseAgentRunner(ABC):
 
     def _disconnect_bus(self) -> None:
         """Unregister, then fail the requests that came too late to be served."""
-        if self._inbox is None:
+        if self._mailbox is None:
             return
         with contextlib.suppress(Exception):
             self._bus.submit(HUB, UnregisterRequest(agent_id=self._agent_id), timeout=2.0)
-        inbox, self._inbox = self._inbox, None
-        inbox.close()
-        for msg in inbox:
-            if isinstance(msg, Call):
-                msg.fail(f"agent {self._agent_id} has stopped")
+        mailbox, self._mailbox = self._mailbox, None
+        mailbox.broadcasts.close()
+        mailbox.requests.close()
+        for call in mailbox.requests:
+            call.answer(call.failure(f"agent {self._agent_id} has stopped"))
 
     # -------------------------------------------------------------------------
     # Broadcast handling
     # -------------------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _heeding_broadcasts(self) -> Iterator[None]:
+        """Handle the hub's broadcasts meanwhile, however long a request or a cycle takes."""
+        if self._mailbox is None:
+            raise RuntimeError("not connected to bus")
+        with Scope(this_task()) as scope:
+            name = f"heed-{self._agent_id}"
+            scope.spawn(self._heed, self._mailbox.broadcasts, name=name, target=Target.LOCAL)
+            yield
+
+    async def _heed(self, broadcasts: Chan[Any]) -> None:
+        """Handle each broadcast as it comes; one that fails is logged."""
+        async for message in broadcasts:
+            try:
+                self._handle_broadcast(message)
+            except Exception as e:
+                self._lg.warning(
+                    "broadcast not handled", extra={"agent": self._agent_id, "exception": e}
+                )
 
     def _handle_broadcast(self, message: Message) -> None:
         """Handle broadcast messages from hub (system-tier).
@@ -179,7 +201,7 @@ class BaseAgentRunner(ABC):
             )
 
     def _get_stats(self) -> dict[str, Any]:
-        """Get current agent stats for heartbeat. Override to customize."""
+        """Get current agent stats for heartbeat, without blocking. Override to customize."""
         return {"ticks": 0, "errors": 0}
 
     def _handle_shutdown_notice(self, notice: ShutdownNotice) -> None:
@@ -199,19 +221,16 @@ class BaseAgentRunner(ABC):
     # -------------------------------------------------------------------------
 
     def _serve_next(self, timeout: float | None, stop: StopSignal) -> None:
-        """Handle the next request or broadcast, waiting up to *timeout* seconds
-        (None: no bound) or until *stop* is set."""
-        if self._inbox is None:
+        """Handle the next request, waiting up to *timeout* seconds (None: no
+        bound) or until *stop* is set."""
+        if self._mailbox is None:
             raise RuntimeError("not connected to bus")
         try:
-            msg = self._inbox.recv(timeout, stop=stop)
+            call: Call = self._mailbox.requests.recv(timeout, stop=stop)
         except (TimeoutError, StoppedError):
             return
-        if not isinstance(msg, Call):
-            self._handle_broadcast(msg)
-            return
         try:
-            msg.answer(self._handle_request(msg))
+            call.answer(self._handle_request(call))
         except Exception as e:
             self._lg.debug("reply failed", extra={"exception": e})
 
@@ -350,7 +369,8 @@ class ManagedAgentRunner(BaseAgentRunner):
 
         Exceptions propagate to the caller so restart policies can trigger.
         """
-        self._run_loop()
+        with self._heeding_broadcasts():
+            self._run_loop()
 
     def disconnect(self) -> None:
         """Unregister, leave the bus and stop the agent: the service's finalize."""
@@ -515,8 +535,9 @@ class AgentRunner(BaseAgentRunner, Service):
     def run(self) -> None:
         """Serve requests until ``stopping`` is set."""
         self._lg.trace("entering external agent run loop", extra={"agent": self._agent_id})
-        while self._running:
-            self._serve_next(None, self._stop)
+        with self._heeding_broadcasts():
+            while self._running:
+                self._serve_next(None, self._stop)
 
     def finalize(self) -> None:
         """Unregister and disconnect."""

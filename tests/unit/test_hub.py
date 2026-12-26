@@ -107,6 +107,23 @@ class TestHubRequestHandling:
         ]
         assert len(joined_calls) == 1
 
+    def test_another_program_does_not_get_an_injected_agents_name(self, hub):
+        """Nor between two runs of the agent, when nobody holds the name on the bus."""
+        hub._injected.add("agent-1")
+        req = RegisterRequest(agent_id="agent-1", capabilities=["other"])
+
+        resp = hub._handle_bus_request(req, b"id1")
+
+        assert (resp.success, resp.error) == (False, "agent name agent-1 is taken")
+        assert hub.registry.get("agent-1") is None
+
+    def test_an_injected_agent_registers_under_its_name(self, hub):
+        hub._injected.add("agent-1")
+
+        resp = hub._handle_bus_request(RegisterRequest(agent_id="agent-1"), None)
+
+        assert resp.success is True
+
     def test_unregister_request(self, hub):
         """Hub removes agent on unregister request."""
         hub.registry.register("worker-1")
@@ -180,19 +197,6 @@ class TestHubHeartbeat:
         assert entry is not None
         assert entry.stats.ticks == 10
 
-    def test_a_heartbeat_response_without_stats_keeps_the_last_ones(self, hub):
-        """A busy agent's bus answers for it: it is alive, its stats come later."""
-        from llm_gent.bus.protocol import AgentStats
-
-        entry = hub.registry.register("worker-1")
-        hub.registry.heartbeat("worker-1", AgentStats(ticks=10))
-        before = entry.last_heartbeat
-
-        hub._handle_heartbeat_response(HeartbeatResponse(id="r2", agent_id="worker-1"))
-
-        assert entry.stats.ticks == 10
-        assert entry.last_heartbeat > before
-
     def test_heartbeat_p2p_updates_registry(self, hub):
         """Agent-initiated p2p heartbeat updates registry and returns response."""
         from llm_gent.bus.protocol import AgentStats, HeartbeatRequest
@@ -257,7 +261,7 @@ class TestHubMembership:
         assert len(left_calls) == 0
 
     def test_cleanup_dead_agents_broadcasts(self, hub):
-        """cleanup_dead_agents broadcasts AgentLeft for each dead agent."""
+        """cleanup_dead_agents drops each dead agent from the bus and broadcasts AgentLeft."""
         from datetime import UTC, datetime, timedelta
 
         from llm_gent.bus.protocol import AgentLeft
@@ -270,6 +274,7 @@ class TestHubMembership:
         removed = hub.cleanup_dead_agents()
 
         assert removed == ["dead-agent"]
+        hub._bus.forget.assert_called_once_with("dead-agent")
         calls = hub._bus.broadcast.call_args_list
         assert len(calls) == 1
         notice = calls[0][0][0]

@@ -113,18 +113,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StorageTrait` and the `storage` trait name are removed; a config requiring `storage` raises,
   naming the move.
 - Breaking: a process has one bus, an appinfra service that alone uses the ZMQ sockets; its agents
-  and the hub talk to it over a `Chan` each, `bus.client(name)`. `Hub` and `Core` take no
-  `bus_config`.
+  and the hub talk to it over Chans, `bus.client(name)`. `Hub` and `Core` take no `bus_config`.
 - Breaking: an ask raises `KeyError` for an unknown agent, `RuntimeError` for a failed response (at
-  once if the agent is not on the bus), `TimeoutError` when none comes in time, and
-  `ChanClosedError` if the bus has stopped.
+  once if the agent is not on the bus, or stops, restarts or is removed before it answers),
+  `TimeoutError` when none comes in time, and `ChanClosedError` if the bus has stopped.
+- Breaking: an agent's name is its own until it unregisters or its program has gone: another
+  program's registration under it fails, as does one under the name `hub`.
 - Breaking: a bus is spawned on a `Services`, the hub's after `bind()`; `start()` and `stop()` are
-  removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`, `remove_agent_transport()`,
-  `set_route_validator()` and `register_async_request()`.
+  removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`, `remove_agent_transport()`
+  (now `forget()`), `set_route_validator()` and `register_async_request()`. An `on_request`
+  handler gets the ZMQ identity of the sender's program as bytes, None for the hub's own.
 - Breaking: a program outside the hub spawns one `ZMQWorkerBus`, made from a config or by
   `ZMQWorkerBus.discover(lg, hub_url)`, and gives it to each `AgentRunner`. Removed:
   `AgentRunner.connect()` and the bus configs' `recv_timeout_ms`.
-- Breaking: an agent sends with its client's `submit()`, `stream()` and `publish()`. Removed from
+- Breaking: an agent joins with its client's `register()`, giving the bus a `Mailbox` of Chans for
+  its requests and the broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from
   `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()` and
   `publish_heartbeat()`.
 - Breaking: a runner's `relay()` returns the other agent's own response; `RelayRequest` and

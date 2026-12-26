@@ -12,11 +12,12 @@ ZMQ is only between programs, and only the bus uses its sockets:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import json
 import urllib.request
 from abc import abstractmethod
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -27,14 +28,12 @@ from appinfra.log import Logger
 from appinfra.runtime import Chan, ChanClosedError, Target
 from appinfra.service import AsyncService
 
-from .client import HUB, Call, Client, GaveUp, Publication, Reply
+from .client import HUB, Call, Client, Finished, Mailbox, Publication, Reply
 from .protocol import (
     MESSAGE_REGISTRY,
     AgentJoined,
     AgentLeft,
     Envelope,
-    HeartbeatRequest,
-    HeartbeatResponse,
     Message,
     RegisterRequest,
     Request,
@@ -110,7 +109,8 @@ class BusConnectionError(BusError):
 # Both sides
 # =============================================================================
 
-RequestHandler = Callable[[Request, str | None], Response]
+#: Answers a request, also given the ZMQ identity of the program it comes from: None for this one.
+RequestHandler = Callable[[Request, bytes | None], Response]
 MessageHandler = Callable[[Message], None]
 
 
@@ -124,12 +124,28 @@ class _Sockets:
     sub: zmq.asyncio.Socket
 
 
+@dataclass
+class _Local:
+    """An agent of this process: the id of the Client that registered it, and its Chans."""
+
+    client: str
+    mailbox: Mailbox
+
+
+@dataclass
+class _Forget:
+    """Agent ``name`` is to be dropped, whoever holds the name."""
+
+    name: str
+
+
 class _Bus(AsyncService):
     """The bus of one process, an appinfra service on the runtime's event loop.
 
     It hands each request to the agent it is for, in this process or in
-    another program, and never waits for the answer. Handlers run on the
-    event loop: they must not block.
+    another program, and never waits for the answer. It fails the ones an
+    agent leaves unanswered. Handlers run on the event loop: they must not
+    block.
     """
 
     default_target = Target.LOCAL
@@ -139,8 +155,8 @@ class _Bus(AsyncService):
     def __init__(self, lg: Logger) -> None:
         self._lg = lg
         self._chan: Chan[Any] = Chan(None)
-        self._agents: dict[str, Chan[Any] | bytes] = {}  # its Chan, or its program's ZMQ identity
-        self._asked: dict[str, Call] = {}  # by request id: sent to another program, unanswered
+        self._agents: dict[str, _Local | bytes] = {}  # bytes: its program's ZMQ identity
+        self._calls: dict[str, Call] = {}  # by id, until answered or given up
         self._handlers: dict[str, list[MessageHandler]] = {}
         self._sockets: _Sockets | None = None
 
@@ -166,11 +182,10 @@ class _Bus(AsyncService):
         self._chan.close()
         async for item in self._chan:
             if isinstance(item, Call):
-                item.fail("the bus has stopped")
+                self._calls[item.id] = item
             else:
                 await self._guarded(self._take(item))
-        for call in self._asked.values():
-            call.fail("the bus has stopped")
+        await self._fail(list(self._calls.values()), "the bus has stopped")
         if self._sockets is not None:
             for sock in (self._sockets.rpc, self._sockets.pub, self._sockets.sub):
                 sock.close(linger=_LINGER_MS)
@@ -191,74 +206,116 @@ class _Bus(AsyncService):
         except Exception as e:
             self._lg.warning("bus message failed", extra={"exception": e})
 
-    # -------------------------------------------------------------------------
-    # From this process
-    # -------------------------------------------------------------------------
-
     async def _take(self, item: Any) -> None:
         """Handle what an agent, the hub or the bus itself posted."""
         if isinstance(item, Call):
-            try:
-                await self._pass_on(item)
-            except Exception as e:
-                self._lg.warning("request not passed on", extra={"to": item.to, "exception": e})
-                item.fail(f"request to {item.to} failed: {e}")
+            await self._start(item)
         elif isinstance(item, Reply):
-            await self._send(item.peer, item.response.to_envelope())
+            await self._pass_back(item.call, item.response)
         elif isinstance(item, Publication):
             await self._publish(item)
-        elif isinstance(item, GaveUp):
-            self._asked.pop(item.id, None)
+        elif isinstance(item, Finished):
+            self._calls.pop(item.call, None)
+        elif isinstance(item, _Forget):
+            await self._drop(item.name, f"agent {item.name} was removed from the bus")
 
-    async def _pass_on(self, call: Call) -> None:
-        """Hand a request to the agent it is for, or to the program that knows it."""
-        self._note_membership(call)
+    # -------------------------------------------------------------------------
+    # Requests
+    # -------------------------------------------------------------------------
+
+    async def _start(self, call: Call) -> None:
+        """Pass a new request on; one that cannot be fails at once."""
+        self._calls[call.id] = call
+        try:
+            passed_on = await self._passed_on(call)
+        except Exception as e:
+            self._lg.warning("request not passed on", extra={"to": call.to, "exception": e})
+            await self._fail([call], f"request to {call.to} failed: {e}")
+            return
+        if not passed_on:
+            await self._fail([call], f"agent {call.to} is not on the bus")
+
+    async def _passed_on(self, call: Call) -> bool:
+        """Hand a request to the agent it is for, or to the program that knows it, if any does."""
         where = self._agents.get(call.to)
         if where is None and call.peer is None:
             where = self._upstream
-        if isinstance(where, bytes):
-            passed_on = await self._sent(where, call)
+        if isinstance(where, _Local):
+            return _posted(where.mailbox.requests, call)
+        return where is not None and await self._sent(where, call)
+
+    async def _pass_back(self, call_id: str, response: Response) -> None:
+        """Take a response, or a chunk of one, to a call; dropped if that waits no more."""
+        call = self._calls.get(call_id)
+        if call is None:
+            return
+        response.id = call.request.id  # another program answers to the call's id
+        if getattr(response, "is_final", True):
+            await self._settle(call, response)
         else:
-            passed_on = where is not None and self._posted(call.to, where, call)
-        if not passed_on:
-            call.fail(f"agent {call.to} is not on the bus")
+            await self._deliver(call, response)
 
-    def _note_membership(self, call: Call) -> None:
-        """Keep where the agent that registers is; forget one that unregisters."""
-        if isinstance(call.request, UnregisterRequest):
-            self._agents.pop(call.source, None)
-        elif isinstance(call.request, RegisterRequest):
-            where = call.inbox if call.peer is None else call.peer
-            if where is not None:
-                self._agents[call.source] = where
+    async def _settle(self, call: Call, response: Response) -> None:
+        """Give a call its last response, once the bus is as the hub's response says."""
+        del self._calls[call.id]
+        if call.to == HUB and response.success:
+            await self._note_membership(call)
+        await self._deliver(call, response)
 
-    def _posted(self, name: str, chan: Chan[Any], item: Any) -> bool:
-        """Post to an agent here; False if it has gone, and it is forgotten."""
-        try:
-            chan.post(item)
-        except ChanClosedError:
-            self._agents.pop(name, None)
-            return False
-        return True
+    async def _deliver(self, call: Call, response: Response) -> None:
+        """Send a response, or a chunk of one, to the program its call came from."""
+        if call.peer is None:
+            call.answer(response)
+        else:
+            await self._send(call.peer, response.to_envelope())
+
+    async def _fail(self, calls: Iterable[Call], error: str) -> None:
+        """Answer each call with a failure."""
+        for call in calls:
+            self._calls.pop(call.id, None)
+            await self._guarded(self._deliver(call, call.failure(error)))
+
+    # -------------------------------------------------------------------------
+    # Agents
+    # -------------------------------------------------------------------------
+
+    async def _note_membership(self, call: Call) -> None:
+        """Keep where the agent that has registered is; drop one that has unregistered."""
+        request = call.request
+        if isinstance(request, UnregisterRequest) and self._holds(call, request.agent_id):
+            await self._drop(request.agent_id, f"agent {request.agent_id} has left the bus")
+        elif isinstance(request, RegisterRequest):
+            await self._drop(request.agent_id, f"agent {request.agent_id} has registered anew")
+            if isinstance(call.caller, bytes):
+                self._agents[request.agent_id] = call.caller
+            elif call.mailbox is not None:
+                self._agents[request.agent_id] = _Local(call.caller, call.mailbox)
+
+    def _holds(self, call: Call, name: str) -> bool:
+        """True if agent ``name`` was registered by the caller, or by the caller's program."""
+        agent = self._agents.get(name)
+        return (agent.client if isinstance(agent, _Local) else agent) == call.caller
+
+    async def _drop(self, name: str, error: str) -> None:
+        """Forget an agent, and fail the calls it leaves: those to it, and its own."""
+        agent = self._agents.pop(name, None)
+        if agent is None:
+            return
+        client = agent.client if isinstance(agent, _Local) else None
+        left = [c for c in self._calls.values() if c.to == name or c.caller == client]
+        await self._fail(left, error)
 
     @abstractmethod
     async def _publish(self, publication: Publication) -> None:
         """Send on what an agent here, or the hub, published."""
 
     def _tell_agents(self, message: Message) -> None:
-        """Post a broadcast to every agent here.
-
-        A heartbeat is answered for each at once: one that is busy reads it
-        late, and adds its stats then.
-        """
+        """Post a broadcast to every agent here."""
         if isinstance(message, AgentJoined | AgentLeft):
             return  # nothing an agent acts on, and there is one for each agent that starts
-        for name, where in list(self._agents.items()):
-            if isinstance(where, bytes) or not self._posted(name, where, message):
-                continue
-            if isinstance(message, HeartbeatRequest):
-                alive = HeartbeatResponse(id=message.id, agent_id=name, round_id=message.round_id)
-                self._chan.post(Publication(name, HEARTBEAT, alive))
+        for agent in self._agents.values():
+            if isinstance(agent, _Local):
+                _posted(agent.mailbox.broadcasts, message)
 
     def _dispatch(self, topic: str, message: Message) -> None:
         """Call the topic's handlers."""
@@ -278,11 +335,10 @@ class _Bus(AsyncService):
         """Send a request to the program its agent is in; False if that is not connected."""
         envelope = call.request.to_envelope()
         envelope.source, envelope.target = call.source, call.to
-        self._asked[call.request.id] = call
+        envelope.payload["id"] = call.id
         try:
             await self._send(peer, envelope)
         except zmq.ZMQError as e:
-            self._asked.pop(call.request.id, None)
             if e.errno != zmq.EHOSTUNREACH:
                 raise
             return False  # the agent stays known: its program may connect again
@@ -303,22 +359,33 @@ class _Bus(AsyncService):
             await asyncio.sleep(0)  # receiving does not yield while messages wait
 
     async def _from_peer(self, frames: list[bytes]) -> None:
-        """Take another program's request, or its reply, or a chunk of one, to a request sent."""
+        """Take another program's request, or its reply, or a chunk of one, to a call sent there."""
         envelope = Envelope.from_bytes(frames[-1])
         message = envelope.unwrap(MESSAGE_REGISTRY)
         if isinstance(message, Request):
             source, to = envelope.source or "", envelope.target or HUB
-            await self._take(Call(source, to, message, self._chan, peer=frames[0]))
-        elif isinstance(message, Response) and message.id in self._asked:
-            call = self._asked[message.id]
-            if getattr(message, "is_final", True):
-                del self._asked[message.id]
-            call.answer(message)
+            await self._start(Call(source, to, message, self._chan, caller=frames[0]))
+        elif isinstance(message, Response):
+            await self._pass_back(message.id, message)
 
     async def _from_topic(self, frames: list[bytes]) -> None:
         """Take what another program published."""
         topic, data = frames
         self._dispatch(topic.decode(), Envelope.from_bytes(data).unwrap(MESSAGE_REGISTRY))
+
+
+def _not_yours(name: str) -> str:
+    """The error for unregistering an agent that another client, or program, registered."""
+    return f"agent {name} was not registered by its sender"
+
+
+def _posted(chan: Chan[Any], item: Any) -> bool:
+    """Post to an agent of this process; False if it has gone."""
+    try:
+        chan.post(item)
+    except ChanClosedError:
+        return False
+    return True
 
 
 # =============================================================================
@@ -361,6 +428,15 @@ class ZMQCoordinatorBus(_Bus):
         """Have ``handler`` answer the requests agents send to the hub."""
         self._request_handler = handler
 
+    def forget(self, name: str) -> None:
+        """Drop agent ``name``, wherever it is: requests to it fail, also those it has not answered.
+
+        For an agent that has ended, or is taken for dead, without
+        unregistering; its name is free again.
+        """
+        with contextlib.suppress(ChanClosedError):  # stopped: it knows no agent any more
+            self._chan.post(_Forget(name))
+
     def broadcast(self, message: Message) -> None:
         """Send ``message`` to every agent."""
         self.publish(BROADCAST, message)
@@ -369,15 +445,42 @@ class ZMQCoordinatorBus(_Bus):
         """Publish ``message`` on ``topic`` to the other programs."""
         self._hub.publish(topic, message)
 
-    async def _pass_on(self, call: Call) -> None:
-        """As the base; a request to the hub goes to its handler."""
+    async def _passed_on(self, call: Call) -> bool:
+        """As the base; a request to the hub goes to its handler, and is answered."""
         if call.to != HUB:
-            await super()._pass_on(call)
-        elif self._request_handler is None:
-            call.fail("the hub takes no requests")
-        else:
-            self._note_membership(call)
-            call.answer(self._request_handler(call.request, call.source))
+            return await super()._passed_on(call)
+        await self._settle(call, await self._hub_response(call))
+        return True
+
+    async def _hub_response(self, call: Call) -> Response:
+        """The handler's response, unless the caller may not have the name it asks for."""
+        request = call.request
+        if isinstance(request, UnregisterRequest) and not self._holds(call, request.agent_id):
+            return call.failure(_not_yours(request.agent_id))
+        if isinstance(request, RegisterRequest) and await self._taken(call, request.agent_id):
+            return call.failure(f"agent name {request.agent_id} is taken")
+        if self._request_handler is None:
+            return call.failure("the hub takes no requests")
+        return self._request_handler(request, call.peer)
+
+    async def _taken(self, call: Call, name: str) -> bool:
+        """True if ``name`` is the hub's, or that of an agent which is not the caller's own."""
+        if name == HUB:
+            return True
+        agent = self._agents.get(name)
+        if agent is None or self._holds(call, name):
+            return False
+        if isinstance(agent, _Local):
+            return call.peer is not None  # of two clients here, the newer is the agent's next run
+        return await self._connected(agent)
+
+    async def _connected(self, peer: bytes) -> bool:
+        """True if another program is there: it is sent an answer to no call, which it drops."""
+        try:
+            await self._send(peer, Response(id="").to_envelope())
+        except zmq.ZMQError as e:
+            return e.errno != zmq.EHOSTUNREACH
+        return True
 
     async def _publish(self, publication: Publication) -> None:
         """The hub's goes to the agents, an agent's to the hub."""
@@ -425,6 +528,18 @@ class ZMQWorkerBus(_Bus):
         sockets.sub.connect(cfg.pub_addr)
         sockets.sub.setsockopt(zmq.SUBSCRIBE, b"")
         self._sockets = sockets
+
+    async def _passed_on(self, call: Call) -> bool:
+        """As the base; one client's agent is not unregistered by another: the hub sees no clients."""
+        request = call.request
+        if (
+            isinstance(request, UnregisterRequest)
+            and request.agent_id in self._agents
+            and not self._holds(call, request.agent_id)
+        ):
+            await self._fail([call], _not_yours(request.agent_id))
+            return True
+        return await super()._passed_on(call)
 
     async def _publish(self, publication: Publication) -> None:
         """An agent's goes to the hub."""

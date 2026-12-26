@@ -157,13 +157,14 @@ class TestCoreStop:
         assert info.status == State.CREATED.value
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_stop_running_agent(self, mock_svc_cls, core, registry, services):
+    def test_stop_running_agent(self, mock_svc_cls, core, registry, services, bus):
         """Stop removes the agent's service, waits for it to end and sets STOPPED."""
         _register_agent(registry)
         core.start("test-agent")
 
         info = core.stop("test-agent")
 
+        bus.forget.assert_called_once_with("test-agent")  # it may have been killed
         assert info.status == State.STOPPED.value
         services.remove.assert_called_once_with("test-agent", timeout=7.0)
         services.remove.return_value.join.assert_called_once_with()

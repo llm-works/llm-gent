@@ -17,7 +17,7 @@ from appinfra.runtime import (
 from appinfra.service import Config as ServicesConfig
 from appinfra.service import RestartPolicy, Services
 
-from llm_gent.bus.client import HUB, Call, Client
+from llm_gent.bus.client import HUB, Call, Client, Mailbox
 from llm_gent.bus.protocol import FeedbackRequest
 from llm_gent.bus.transport import ZMQWorkerBus
 from llm_gent.runtime import Answer
@@ -44,7 +44,7 @@ class _OwnLoopAgent:
 
     def run(self) -> None:
         replies = Chan[Any](None)
-        self._inbox.post(Call(HUB, self.name, FeedbackRequest(message="hello"), replies))
+        self._inbox.post(Call(HUB, self.name, FeedbackRequest(message="hello"), replies, "hub-1"))
         self.reply = type(replies.recv(10.0)).__name__
 
     def record_feedback(self, message: str) -> None:
@@ -61,7 +61,7 @@ def _run_own_loop() -> tuple[list[str], str]:
     runner = ManagedAgentRunner(
         lg=this_task().lg, agent=agent, bus=Client(agent.name, Chan(None)), service=StubService()
     )
-    runner._inbox = inbox
+    runner._mailbox = Mailbox(requests=inbox, broadcasts=Chan(None))
     runner._run_agent_loop()  # returns once the poller task has ended
     return agent.feedback, agent.reply
 
@@ -93,7 +93,7 @@ def _run_until_stopped(agent: _StopAwareAgent, serving_ended: StopSignal) -> Non
     runner = ManagedAgentRunner(
         lg=this_task().lg, agent=agent, bus=Client(agent.name, Chan(None)), service=service
     )
-    runner._inbox = Chan(None)
+    runner._mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
     serve = runner._serve_requests
 
     def serve_then_mark() -> None:
