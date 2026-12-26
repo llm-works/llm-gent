@@ -275,6 +275,18 @@ async def _get_insights(name: str, request: Request, limit: int = 10) -> Insight
 # ============================================================================
 
 
+def create_bus_routes(config: dict[str, Any]) -> APIRouter:
+    """A router whose ``GET /bus/config`` answers ``config``: how to join the hub's bus."""
+    router = APIRouter(tags=["Bus"])
+
+    @router.get("/bus/config")
+    async def get_bus_config() -> dict[str, Any]:
+        """Return bus connection config for external agents."""
+        return config
+
+    return router
+
+
 def create_management_routes() -> APIRouter:
     """Create a fresh API router for agent management endpoints.
 

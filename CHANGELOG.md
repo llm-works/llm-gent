@@ -113,16 +113,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StorageTrait` and the `storage` trait name are removed; a config requiring `storage` raises,
   naming the move.
 - Breaking: a process has one bus, an appinfra service that alone uses the ZMQ sockets; its agents
-  and the hub talk to it over Chans, `bus.client(name)`. `Hub` and `Core` take no `bus_config`.
+  and the hub talk to it over Chans, `bus.client(name)`. `Hub` and `Core` take no `bus_config`;
+  `ManagedAgentRunner` takes a `bus` client in its place. `llm_gent.bus.channel`, with the ZMQ
+  transports, is removed.
+- Breaking: handlers given to a bus's `on_request()` and `subscribe()` run on the runtime's event
+  loop: one that blocks holds up the bus, and one that calls `submit()` gets a `RuntimeError`.
+  `subscribe()` adds a handler to a topic; before, it replaced the one there.
 - Breaking: an ask raises `KeyError` for an unknown agent, `RuntimeError` for a failed response (at
   once if the agent is not on the bus, or stops, restarts or is removed before it answers),
-  `TimeoutError` when none comes in time, and `ChanClosedError` if the bus has stopped.
+  `TimeoutError` when none comes in time, as when the agent's process is killed and not restarted,
+  and `ChanClosedError` if the bus has stopped.
 - Breaking: an agent's name is its own until it unregisters or its program has gone: another
   program's registration under it fails, as does one under the name `hub`.
-- Breaking: a bus is spawned on a `Services`, the hub's after `bind()`; `start()` and `stop()` are
-  removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`, `remove_agent_transport()`
-  (now `forget()`), `set_route_validator()` and `register_async_request()`. An `on_request`
-  handler gets the ZMQ identity of the sender's program as bytes, None for the hub's own.
+- Breaking: a bus is spawned on a `Services`, the hub's after `bind()`, and runs once; `start()` and
+  `stop()` are removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`,
+  `remove_agent_transport()` (now `forget()`), `set_route_validator()` and
+  `register_async_request()`. An `on_request` handler gets the sender's ZMQ identity or None.
 - Breaking: a program outside the hub spawns one `ZMQWorkerBus`, made from a config or by
   `ZMQWorkerBus.discover(lg, hub_url)`, and gives it to each `AgentRunner`. Removed:
   `AgentRunner.connect()` and the bus configs' `recv_timeout_ms`.
@@ -131,7 +137,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()` and
   `publish_heartbeat()`.
 - Breaking: a runner's `relay()` returns the other agent's own response; `RelayRequest` and
-  `RelayResponse` are removed. Agents no longer get join and leave notices.
+  `RelayResponse` are removed.
+- Breaking: join and leave notices go out on the topic `membership`, for other programs, no longer
+  to every agent.
+- Breaking: `BusError`, `BusTimeoutError` and `BusConnectionError` are removed; nothing raised them.
+- Breaking: `HTTPServer` has an appinfra `inbox` in place of `request_queue` and `response_queue`:
+  each request is answered by its key. The server's subprocess calls the `router_factory`, which
+  has to pickle, as a module's function does.
 
 ### Fixed
 
@@ -139,6 +151,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ("Assertion failed").
 - `Hub.ask`, `ask_stream` and `feedback` reach agents of programs outside the hub; before, they
   raised `KeyError`.
+- `llm-gent serve` answers `GET /bus/config`, which a program outside the hub asks for how to join;
+  a bus it discovers connects to the host of the hub's URL, not to `localhost`.
+- `llm-gent serve` no longer logs a failed shutdown notice when it stops: a second `Hub.stop()` does
+  nothing.
 - `AtomicFactsBackend.get_unrated_count`, and so `llm-gent rate`, failed on Postgres with a
   `GROUP BY` error: the count kept the listing's `ORDER BY`.
 - Structured output keeps a reply that already matches the schema; a schema with defaulted fields

@@ -4,33 +4,45 @@
 """Integration tests for the Hub with real ZMQ bus."""
 
 import os
+import queue
 import signal
 import threading
 from typing import Any
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import Runtime, Target, TaskState, this_task
-from appinfra.service import Config as ServicesConfig
+from appinfra.app.fastapi.runtime.server import Server
+from appinfra.runtime import Chan, Runtime, Target, TaskState, this_task
 from appinfra.service import Service, Services
 
 from llm_gent.agents.default import Agent, ChatAgent
 from llm_gent.agents.default import Factory as DefaultFactory
-from llm_gent.bus.client import HUB
+from llm_gent.bus.client import HUB, Client, Mailbox
 from llm_gent.bus.protocol import (
+    AgentJoined,
+    AgentLeft,
     AgentStats,
     HeartbeatRequest,
     HeartbeatResponse,
     RegisterRequest,
+    ShutdownNotice,
     UnregisterRequest,
 )
 from llm_gent.bus.transport import HEARTBEAT, ZMQWorkerBus
+from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
 from llm_gent.hub import Hub, HubConfig
-from llm_gent.runtime import Answer
+from llm_gent.runtime import AgentRunner, Answer
+from llm_gent.runtime.server import AgentServerConfig
 from llm_gent.runtime.service import spawn_agent
-from tests.integration._ports import coordinator_config, start_on_free_ports, worker_config
+from tests.integration._ports import (
+    coordinator_config,
+    serve_on_a_free_port,
+    start_on_free_ports,
+    worker_config,
+)
 from tests.integration._zmq import holds, send_until
+from tests.unit.test_runner import MockHandler
 
 
 pytestmark = pytest.mark.integration
@@ -48,6 +60,19 @@ def _start_hub(lg: Any, ports: list[int]) -> tuple[Hub, list[int]]:
     return hub, ports
 
 
+def _start_server(ports: list[int]) -> tuple[Server, str]:
+    """The server of ``llm-gent serve`` for a hub on ``ports``, serving at the URL returned."""
+    bus = dict(zip(("router_port", "pub_port", "sub_port"), ports, strict=True))
+
+    def serve(port: int) -> tuple[Server, str]:
+        raw = {"server": {"host": "127.0.0.1", "port": port}, "hub": bus}
+        server = ServeTool()._build_server(AgentServerConfig.from_dict(raw))
+        server.start_subprocess()
+        return server, f"http://127.0.0.1:{port}"
+
+    return serve_on_a_free_port(serve)
+
+
 @pytest.fixture
 def hub_on_ports(test_logger):
     hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
@@ -60,6 +85,24 @@ def hub(hub_on_ports):
     return hub_on_ports[0]
 
 
+def _register(client: Client, **fields: Any) -> Mailbox:
+    """Register the client's agent; the mailbox with what comes for it."""
+    mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
+    request = RegisterRequest(agent_id=client.name, **fields)
+    assert client.register(request, mailbox, 5.0).success
+    return mailbox
+
+
+def test_a_broadcast_reaches_the_agents_whatever_it_is(hub):
+    broadcasts = _register(hub.bus.client("a")).broadcasts
+
+    hub.broadcast(AgentJoined(agent_id="b"))
+
+    while isinstance(message := broadcasts.recv(5.0), HeartbeatRequest):
+        pass
+    assert message == AgentJoined(agent_id="b")
+
+
 class TestAgentsOfAnotherProgram:
     """Agents of a program outside the hub register over that program's one bus."""
 
@@ -67,28 +110,42 @@ class TestAgentsOfAnotherProgram:
     def program(self, hub_on_ports, test_logger):
         with Runtime(test_logger) as rt:
             bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
-            Services.start(rt, ServicesConfig(target=Target.LOCAL)).spawn(bus).wait_ready()
+            Services.start(rt).spawn(bus).wait_ready()
             yield bus
 
     def test_every_one_registers(self, hub, program):
         for name in ("a", "b", "c"):
-            req = RegisterRequest(agent_id=name, capabilities=[f"does-{name}"])
-            program.client(name).submit(HUB, req, 5.0)
+            _register(program.client(name), capabilities=[f"does-{name}"])
 
         capabilities = {a.id: a.capabilities for a in hub.registry.list_agents()}
         assert capabilities == {"a": ["does-a"], "b": ["does-b"], "c": ["does-c"]}
 
     def test_one_unregisters(self, hub, program):
-        for name in ("a", "b"):
-            program.client(name).submit(HUB, RegisterRequest(agent_id=name), 5.0)
+        a, b = program.client("a"), program.client("b")
+        for client in (a, b):
+            _register(client)
 
-        program.client("a").submit(HUB, UnregisterRequest(agent_id="a"), 5.0)
+        a.submit(HUB, UnregisterRequest(agent_id="a"), 5.0)
 
         assert [a.id for a in hub.registry.list_agents()] == ["b"]
 
+    def test_their_program_is_told_who_joins_and_leaves(self, hub, program):
+        connected, notices = threading.Event(), queue.Queue[Any]()
+        program.subscribe("connected", lambda _: connected.set())
+        program.subscribe("membership", notices.put)
+        send_until(lambda: hub.publish("connected", ShutdownNotice()), connected.wait)
+        client = program.client("a")
+
+        _register(client)
+        client.submit(HUB, UnregisterRequest(agent_id="a"), 5.0)
+
+        joined, left = notices.get(timeout=5.0), notices.get(timeout=5.0)
+        assert joined == AgentJoined(agent_id="a", agent_type="external")
+        assert left == AgentLeft(agent_id="a", reason="voluntary")
+
     def test_a_heartbeat_updates_the_registry(self, hub, program):
         client = program.client("a")
-        client.submit(HUB, RegisterRequest(agent_id="a"), 5.0)
+        _register(client)
         heartbeat = HeartbeatResponse(id="1", agent_id="a", stats=AgentStats(ticks=42))
 
         def updated() -> bool:
@@ -96,6 +153,23 @@ class TestAgentsOfAnotherProgram:
             return info is not None and info.stats.ticks == 42
 
         send_until(lambda: client.publish(HEARTBEAT, heartbeat), holds(updated))
+
+    @pytest.fixture
+    def served_url(self, hub_on_ports, test_logger, monkeypatch):
+        """The URL of the HTTP server ``llm-gent serve`` runs for the hub."""
+        monkeypatch.setattr(ServeTool, "lg", test_logger)
+        server, url = _start_server(hub_on_ports[1])
+        yield url
+        server.stop()
+
+    def test_one_joins_with_no_more_than_the_servers_url(self, hub, served_url, test_logger):
+        with Runtime(test_logger) as rt:
+            services = Services.start(rt)
+            bus = ZMQWorkerBus.discover(test_logger, served_url)
+            services.spawn(bus)
+            services.spawn(AgentRunner(test_logger, MockHandler(), "a", bus)).wait_ready()
+
+            assert hub.ask("a", "hi", timeout=10.0).response == "test answer"
 
 
 def _agent_config(execution: str) -> DotDict:

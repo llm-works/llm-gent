@@ -18,8 +18,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import Runtime, Target
-from appinfra.service import Config as ServicesConfig
+from appinfra.runtime import Runtime
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -42,7 +41,7 @@ from ..bus.protocol import (
     UnregisterRequest,
     UnregisterResponse,
 )
-from ..bus.transport import HEARTBEAT, CoordinatorBusConfig, ZMQCoordinatorBus
+from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
 from ..core.agent.chat import AskStep
 from ..runtime.handler import Answer, answer
 from ..runtime.service import AgentService, spawn_agent, stop_agent, target_of
@@ -129,7 +128,7 @@ class Hub:
         self._bus.on_request(self._handle_bus_request)
         self._bus.subscribe(HEARTBEAT, self._handle_heartbeat_response)
         self._runtime.start()
-        self._services = Services.start(self._runtime, ServicesConfig(target=Target.LOCAL))
+        self._services = Services.start(self._runtime)
         self._services.spawn(self._bus).wait_ready()
         heartbeat = HeartbeatService(self._lg, self._bus, self._config.health_check_interval)
         self._services.spawn(heartbeat)
@@ -145,8 +144,11 @@ class Hub:
         4. Stop the injected agents, all at once, and clean up after each.
         5. Stop the other services, the bus among them, then their runtime.
 
-        Takes at most the grace period, ``stop_timeout`` and a few seconds.
+        Takes at most the grace period, ``stop_timeout`` and a few seconds. Does nothing on a hub
+        that is not running.
         """
+        if self._services is None:
+            return
         self._end_heartbeat()
         self._broadcast_shutdown(reason)
 
@@ -159,10 +161,9 @@ class Hub:
             except Exception as e:
                 self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
 
-        if self._services is not None:
-            self._services.cancel(self._config.stop_timeout).join()
-            self._services = None
+        self._services.cancel(self._config.stop_timeout).join()
         self._runtime.cancel().join()
+        self._services = None  # last: a stop that was interrupted can be repeated
         self._lg.info("hub stopped")
 
     def _stop_agent_services(self) -> None:
@@ -214,13 +215,13 @@ class Hub:
         except Exception as e:
             self._lg.warning("failed to broadcast shutdown notice", extra={"exception": e})
 
-    def _broadcast_membership(self, notice: AgentJoined | AgentLeft) -> None:
-        """Broadcast agent join/leave notice to all agents."""
+    def _publish_membership(self, notice: AgentJoined | AgentLeft) -> None:
+        """Tell the other programs that an agent has joined or left."""
         try:
-            self._bus.broadcast(notice)
+            self._bus.publish(MEMBERSHIP, notice)
         except Exception as e:
             self._lg.warning(
-                "failed to broadcast membership notice",
+                "failed to publish membership notice",
                 extra={"agent_id": notice.agent_id, "exception": e},
             )
 
@@ -253,8 +254,8 @@ class Hub:
         try:
             self._spawn_service(name, config, llm_config, learn_config)
         except Exception:
-            self._injected.discard(name)
             self._registry.unregister(name)
+            self._injected.discard(name)  # last: the name is another program's to take from here
             raise
 
         self._lg.info("agent started", extra={"agent": name})
@@ -315,24 +316,23 @@ class Hub:
         Args:
             name: Agent name.
         """
-        injected = name in self._injected
-        self._injected.discard(name)
         try:
-            if injected:
+            if name in self._injected:
                 stop_agent(self._started_services(), name, self._config.stop_timeout)
         finally:
             self._bus.forget(name)  # one that was killed has not unregistered
             was_registered = self._registry.unregister(name)
+            self._injected.discard(name)  # last: the name is another program's to take from here
             if was_registered:
-                self._broadcast_membership(AgentLeft(agent_id=name, reason="shutdown"))
+                self._publish_membership(AgentLeft(agent_id=name, reason="shutdown"))
             self._lg.info("agent stopped", extra={"agent": name})
 
     def cleanup_dead_agents(self) -> list[str]:
-        """Remove dead agents from registry and bus, and broadcast departures."""
+        """Remove dead agents from registry and bus, and publish their leaving."""
         dead = self._registry.cleanup_dead()
         for agent_id in dead:
             self._bus.forget(agent_id)
-            self._broadcast_membership(AgentLeft(agent_id=agent_id, reason="dead"))
+            self._publish_membership(AgentLeft(agent_id=agent_id, reason="dead"))
         return dead
 
     # =========================================================================
@@ -348,24 +348,16 @@ class Hub:
         kwargs: dict[str, Any] | None = None,
         timeout: float = 60.0,
     ) -> Answer:
-        """Ask an agent a question, in a session.
+        """Ask an agent a question; its answer, and the session it ran in.
 
-        Args:
-            name: Agent name.
-            question: Question text.
-            session: The session to continue, as an earlier answer returned
-                it; ``None`` opens a new one.
-            kwargs: Keyword arguments of the agent's own ``ask``, passed through unread.
-            timeout: Response timeout.
-
-        Returns:
-            The agent's answer and the session it ran in.
+        ``session`` is one an earlier answer returned, ``None`` a new one; ``kwargs`` are
+        keyword arguments of the agent's own ``ask``, passed through unread.
 
         Raises:
-            KeyError: If no agent of that name is registered.
-            RuntimeError: If the agent returned a failure response (an
-                unknown session, or an agent without chat, among them), or a
-                reply that is no answer to an ask, or is not on the bus.
+            KeyError: No agent of that name is registered.
+            RuntimeError: The agent's response is a failure or no answer, or it is not on the bus.
+            TimeoutError: No response came within ``timeout`` seconds.
+            ChanClosedError: The bus has stopped.
         """
         self._require_agent(name)
         req = AskRequest(question=question, session=session, kwargs=kwargs or {})
@@ -403,13 +395,11 @@ class Hub:
     def feedback(self, name: str, message: str, timeout: float = 30.0) -> None:
         """Send feedback to an agent.
 
-        Args:
-            name: Agent name.
-            message: Feedback text.
-            timeout: Response timeout.
-
         Raises:
-            RuntimeError: If the agent returned a failure response.
+            KeyError: No agent of that name is registered.
+            RuntimeError: The agent's response is a failure, or it is not on the bus.
+            TimeoutError: No response came within ``timeout`` seconds.
+            ChanClosedError: The bus has stopped.
         """
         self._require_agent(name)
         resp = self._client.submit(name, FeedbackRequest(message=message), timeout)
@@ -462,7 +452,7 @@ class Hub:
             extra={"agent_id": req.agent_id, "capabilities": req.capabilities},
         )
         if is_new:
-            self._broadcast_membership(
+            self._publish_membership(
                 AgentJoined(
                     agent_id=req.agent_id,
                     agent_type=entry.agent_type.value,
@@ -476,7 +466,7 @@ class Hub:
         was_registered = self._registry.unregister(req.agent_id)
         self._lg.info("agent unregistered", extra={"agent_id": req.agent_id})
         if was_registered:
-            self._broadcast_membership(AgentLeft(agent_id=req.agent_id, reason="voluntary"))
+            self._publish_membership(AgentLeft(agent_id=req.agent_id, reason="voluntary"))
         return UnregisterResponse(id=req.id, agent_id=req.agent_id)
 
     def _handle_error(self, req: ErrorRequest) -> ErrorResponse:

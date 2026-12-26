@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import dataclasses
 import json
+import urllib.parse
 import urllib.request
 from abc import abstractmethod
 from collections.abc import Awaitable, Callable, Iterable
@@ -31,8 +32,6 @@ from appinfra.service import AsyncService
 from .client import HUB, Call, Client, Finished, Mailbox, Publication, Reply
 from .protocol import (
     MESSAGE_REGISTRY,
-    AgentJoined,
-    AgentLeft,
     Envelope,
     Message,
     RegisterRequest,
@@ -46,6 +45,9 @@ from .protocol import (
 BROADCAST = "broadcast"
 #: The topic agents answer the hub's heartbeats on.
 HEARTBEAT = "heartbeat"
+#: The topic the hub tells other programs on who joins and leaves; no broadcast, as those go to
+#: every agent, and there is a notice for each one that starts.
+MEMBERSHIP = "membership"
 
 #: Milliseconds a closing socket has to send what it still holds.
 _LINGER_MS = 100
@@ -89,23 +91,6 @@ class WorkerBusConfig:
 
 
 # =============================================================================
-# Exceptions
-# =============================================================================
-
-
-class BusError(Exception):
-    """Base exception for bus operations."""
-
-
-class BusTimeoutError(BusError):
-    """Request timed out waiting for response."""
-
-
-class BusConnectionError(BusError):
-    """Failed to connect or bind."""
-
-
-# =============================================================================
 # Both sides
 # =============================================================================
 
@@ -145,7 +130,7 @@ class _Bus(AsyncService):
     It hands each request to the agent it is for, in this process or in
     another program, and never waits for the answer. It fails the ones an
     agent leaves unanswered. Handlers run on the event loop: they must not
-    block.
+    block. A bus runs once.
     """
 
     default_target = Target.LOCAL
@@ -159,13 +144,17 @@ class _Bus(AsyncService):
         self._calls: dict[str, Call] = {}  # by id, until answered or given up
         self._handlers: dict[str, list[MessageHandler]] = {}
         self._sockets: _Sockets | None = None
+        self._ended = False
 
     def client(self, name: str) -> Client:
         """The bus as agent ``name`` uses it."""
         return Client(name, self._chan)
 
     def subscribe(self, topic: str, handler: MessageHandler) -> None:
-        """Call ``handler`` with what another program publishes on ``topic``; "" takes the rest."""
+        """Call ``handler`` with what comes in on ``topic``; "" takes the topics without a handler.
+
+        The hub's bus gets what agents publish, another program's what the hub publishes.
+        """
         self._handlers.setdefault(topic, []).append(handler)
 
     async def run(self) -> None:
@@ -178,7 +167,8 @@ class _Bus(AsyncService):
                 await asyncio.sleep(0)  # nor does the Chan yield while items wait
 
     async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
-        """Fail the requests still unanswered, send the rest, then close the sockets."""
+        """Fail the unanswered requests, send the rest, close the agents' Chans, then the sockets."""
+        self._ended = True
         self._chan.close()
         async for item in self._chan:
             if isinstance(item, Call):
@@ -186,11 +176,19 @@ class _Bus(AsyncService):
             else:
                 await self._guarded(self._take(item))
         await self._fail(list(self._calls.values()), "the bus has stopped")
+        for agent in self._agents.values():
+            if isinstance(agent, _Local):  # still here: its run fails, as nothing reaches it now
+                agent.mailbox.requests.close()
         if self._sockets is not None:
             for sock in (self._sockets.rpc, self._sockets.pub, self._sockets.sub):
                 sock.close(linger=_LINGER_MS)
             await asyncio.to_thread(self._sockets.context.term)
             self._sockets = None
+
+    def _check_not_ended(self) -> None:
+        """RuntimeError once the bus has run: its clients hold the Chan it has closed."""
+        if self._ended:
+            raise RuntimeError("a bus runs once: make a new one")
 
     @property
     def _open(self) -> _Sockets:
@@ -311,8 +309,6 @@ class _Bus(AsyncService):
 
     def _tell_agents(self, message: Message) -> None:
         """Post a broadcast to every agent here."""
-        if isinstance(message, AgentJoined | AgentLeft):
-            return  # nothing an agent acts on, and there is one for each agent that starts
         for agent in self._agents.values():
             if isinstance(agent, _Local):
                 _posted(agent.mailbox.broadcasts, message)
@@ -327,7 +323,7 @@ class _Bus(AsyncService):
     # -------------------------------------------------------------------------
 
     async def _send(self, peer: bytes, envelope: Envelope) -> None:
-        """Send to another program; ZMQError at once if it is not there or takes no more."""
+        """Send to another program, without waiting; ZMQError if it is not connected."""
         frames = [b"", envelope.to_bytes()]
         await self._open.rpc.send_multipart([peer, *frames] if peer else frames, zmq.NOBLOCK)
 
@@ -361,12 +357,24 @@ class _Bus(AsyncService):
     async def _from_peer(self, frames: list[bytes]) -> None:
         """Take another program's request, or its reply, or a chunk of one, to a call sent there."""
         envelope = Envelope.from_bytes(frames[-1])
-        message = envelope.unwrap(MESSAGE_REGISTRY)
+        try:
+            message = envelope.unwrap(MESSAGE_REGISTRY)
+        except ValueError as e:  # not a type of the bus's own, or its fields are another version's
+            await self._refuse(frames[0], envelope, str(e))
+            return
         if isinstance(message, Request):
             source, to = envelope.source or "", envelope.target or HUB
             await self._start(Call(source, to, message, self._chan, caller=frames[0]))
         elif isinstance(message, Response):
             await self._pass_back(message.id, message)
+
+    async def _refuse(self, peer: bytes, envelope: Envelope, error: str) -> None:
+        """Fail the call that a message which cannot be read is for."""
+        failure = Response(id=str(envelope.payload.get("id")), success=False, error=error)
+        if envelope.target is None:  # a reply: the call was sent from here
+            await self._pass_back(failure.id, failure)
+        else:
+            await self._send(peer, failure.to_envelope())
 
     async def _from_topic(self, frames: list[bytes]) -> None:
         """Take what another program published."""
@@ -394,7 +402,7 @@ def _posted(chan: Chan[Any], item: Any) -> bool:
 
 
 class ZMQCoordinatorBus(_Bus):
-    """The bus of the hub's process: ``bind()`` it, then spawn it on a ``Services``."""
+    """The bus of the hub's process: ``bind()`` it, then spawn it on a ``Services``, once."""
 
     name = "hub-bus"
 
@@ -408,12 +416,15 @@ class ZMQCoordinatorBus(_Bus):
         """Bind the ports other programs connect to.
 
         Raises:
+            RuntimeError: The bus has run already.
             zmq.ZMQError: A port is in use; none is left bound.
         """
+        self._check_not_ended()
         cfg = self._config
         ctx = zmq.asyncio.Context()
         try:
             sockets = _Sockets(ctx, *(ctx.socket(k) for k in (zmq.ROUTER, zmq.PUB, zmq.SUB)))
+            sockets.rpc.setsockopt(zmq.SNDHWM, 0)  # no limit: past one, a send fails
             sockets.rpc.setsockopt(zmq.ROUTER_MANDATORY, 1)  # an agent's lost program is an error
             sockets.rpc.bind(f"tcp://{cfg.bind_host}:{cfg.router_port}")
             sockets.pub.bind(f"tcp://{cfg.bind_host}:{cfg.pub_port}")
@@ -423,6 +434,12 @@ class ZMQCoordinatorBus(_Bus):
             ctx.destroy(linger=0)
             raise
         self._sockets = sockets
+
+    async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
+        """Check that the ports are bound."""
+        self._check_not_ended()
+        if self._sockets is None:
+            raise RuntimeError("the hub's bus has no ports: call bind() before its start")
 
     def on_request(self, handler: RequestHandler) -> None:
         """Have ``handler`` answer the requests agents send to the hub."""
@@ -498,7 +515,10 @@ class ZMQCoordinatorBus(_Bus):
 
 
 class ZMQWorkerBus(_Bus):
-    """The bus of a program outside the hub, one for all its agents: spawn it on a ``Services``."""
+    """The bus of a program outside the hub, one for all its agents.
+
+    Spawn it on a ``Services``, once.
+    """
 
     name = "bus"
     _upstream = b""  # a DEALER's one peer: the hub
@@ -519,26 +539,32 @@ class ZMQWorkerBus(_Bus):
 
     async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
         """Connect to the hub; what is sent before it is there waits for it."""
+        self._check_not_ended()
         cfg = self._config
         ctx = zmq.asyncio.Context()
         sockets = _Sockets(ctx, *(ctx.socket(k) for k in (zmq.DEALER, zmq.PUB, zmq.SUB)))
+        sockets.rpc.setsockopt(zmq.SNDHWM, 0)  # no limit: past one, a send fails
         sockets.rpc.setsockopt_string(zmq.IDENTITY, uuid4().hex)  # the same after a reconnect
-        sockets.rpc.connect(cfg.router_addr)
-        sockets.pub.connect(cfg.sub_addr)
-        sockets.sub.connect(cfg.pub_addr)
         sockets.sub.setsockopt(zmq.SUBSCRIBE, b"")
         self._sockets = sockets
+        try:
+            sockets.rpc.connect(cfg.router_addr)
+            sockets.pub.connect(cfg.sub_addr)
+            sockets.sub.connect(cfg.pub_addr)
+        except zmq.ZMQError:  # not an address
+            await self.finalize()  # the runtime calls it only after a setup that succeeded
+            raise
 
     async def _passed_on(self, call: Call) -> bool:
-        """As the base; one client's agent is not unregistered by another: the hub sees no clients."""
+        """As the base; an agent that unregisters is dropped here, whatever the hub will answer."""
         request = call.request
-        if (
-            isinstance(request, UnregisterRequest)
-            and request.agent_id in self._agents
-            and not self._holds(call, request.agent_id)
-        ):
-            await self._fail([call], _not_yours(request.agent_id))
-            return True
+        if isinstance(request, UnregisterRequest) and request.agent_id in self._agents:
+            if not self._holds(call, request.agent_id):  # the hub cannot tell: it sees no clients
+                await self._fail([call], _not_yours(request.agent_id))
+                return True
+            del self._calls[call.id]  # not one of those the agent leaves
+            await self._drop(request.agent_id, f"agent {request.agent_id} has left the bus")
+            self._calls[call.id] = call
         return await super()._passed_on(call)
 
     async def _publish(self, publication: Publication) -> None:
@@ -558,7 +584,9 @@ def _fetch_config(url: str) -> WorkerBusConfig:
             f"invalid bus config from {url}: expected object, got {type(data).__name__}"
         )
     fields = {f.name for f in dataclasses.fields(WorkerBusConfig)}
+    known = {k: v for k, v in data.items() if k in fields}
+    known.setdefault("coordinator_host", urllib.parse.urlsplit(url).hostname)
     try:
-        return WorkerBusConfig(**{k: v for k, v in data.items() if k in fields})
+        return WorkerBusConfig(**known)
     except (TypeError, ValueError) as e:
         raise ConnectionError(f"invalid bus config from {url}: {e}") from e

@@ -29,8 +29,6 @@ from .protocol import (
     UnregisterResponse,
 )
 from .transport import (
-    BusError,
-    BusTimeoutError,
     CoordinatorBusConfig,
     WorkerBusConfig,
     ZMQCoordinatorBus,
@@ -63,8 +61,6 @@ __all__ = [
     "UnregisterRequest",
     "UnregisterResponse",
     # Transport
-    "BusError",
-    "BusTimeoutError",
     "CoordinatorBusConfig",
     "WorkerBusConfig",
     "ZMQCoordinatorBus",

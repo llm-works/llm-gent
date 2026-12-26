@@ -4,12 +4,12 @@
 """Tests for the swarm hub coordinator."""
 
 import errno
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import zmq
 from appinfra.runtime import Runtime, Target
-from appinfra.service import Config as ServicesConfig
 from appinfra.service import RestartPolicy
 
 from llm_gent.bus.protocol import (
@@ -27,6 +27,7 @@ from llm_gent.bus.protocol import (
     ShutdownNotice,
     UnregisterRequest,
 )
+from llm_gent.bus.transport import MEMBERSHIP
 from llm_gent.core.agent import AskStep
 from llm_gent.hub import Hub, HubConfig
 from llm_gent.hub.heartbeat import HeartbeatService
@@ -57,6 +58,12 @@ def hub(lg):
     return h
 
 
+def _notices(hub: Hub) -> list[Any]:
+    """What the hub has published on who joined and left."""
+    calls = hub._bus.publish.call_args_list
+    return [c.args[1] for c in calls if c.args[0] == MEMBERSHIP]
+
+
 class TestHubRequestHandling:
     """Tests for hub bus message handling."""
 
@@ -77,20 +84,13 @@ class TestHubRequestHandling:
         assert entry.agent_type == AgentType.EXTERNAL
         assert entry.capabilities == ["fetch", "search"]
 
-        # Verify AgentJoined broadcast
-        from llm_gent.bus.protocol import AgentJoined
-
-        calls = hub._bus.broadcast.call_args_list
-        assert len(calls) == 1
-        notice = calls[0][0][0]
+        [notice] = _notices(hub)
         assert isinstance(notice, AgentJoined)
         assert notice.agent_id == "worker-1"
         assert notice.capabilities == ["fetch", "search"]
 
     def test_register_duplicate_updates(self, hub):
-        """Re-registering updates entry without extra AgentJoined broadcast."""
-        from llm_gent.bus.protocol import AgentJoined
-
+        """Re-registering updates the entry, and publishes no second AgentJoined."""
         req1 = RegisterRequest(agent_id="worker-1", capabilities=["v1"])
         hub._handle_bus_request(req1, "id1")
 
@@ -101,11 +101,7 @@ class TestHubRequestHandling:
         assert entry is not None
         assert entry.capabilities == ["v2"]
 
-        # Only one AgentJoined (from first registration, not re-register)
-        joined_calls = [
-            c for c in hub._bus.broadcast.call_args_list if isinstance(c[0][0], AgentJoined)
-        ]
-        assert len(joined_calls) == 1
+        assert len(_notices(hub)) == 1
 
     def test_another_program_does_not_get_an_injected_agents_name(self, hub):
         """Nor between two runs of the agent, when nobody holds the name on the bus."""
@@ -127,7 +123,6 @@ class TestHubRequestHandling:
     def test_unregister_request(self, hub):
         """Hub removes agent on unregister request."""
         hub.registry.register("worker-1")
-        hub._bus.broadcast.reset_mock()
 
         req = UnregisterRequest(agent_id="worker-1")
         resp = hub._handle_bus_request(req, "id1")
@@ -135,30 +130,15 @@ class TestHubRequestHandling:
         assert resp.success is True
         assert hub.registry.get("worker-1") is None
 
-        # Verify AgentLeft broadcast
-        from llm_gent.bus.protocol import AgentLeft
-
-        calls = hub._bus.broadcast.call_args_list
-        assert len(calls) == 1
-        notice = calls[0][0][0]
-        assert isinstance(notice, AgentLeft)
-        assert notice.agent_id == "worker-1"
-        assert notice.reason == "voluntary"
+        assert _notices(hub) == [AgentLeft(agent_id="worker-1", reason="voluntary")]
 
     def test_unregister_unknown_agent(self, hub):
-        """Unregistering unknown agent succeeds without phantom broadcast."""
-        from llm_gent.bus.protocol import AgentLeft
-
-        hub._bus.broadcast.reset_mock()
+        """Unregistering an unknown agent succeeds, and publishes no notice."""
         req = UnregisterRequest(agent_id="ghost")
         resp = hub._handle_bus_request(req, "id1")
         assert resp.success is True
 
-        # No AgentLeft broadcast for unknown agent
-        left_calls = [
-            c for c in hub._bus.broadcast.call_args_list if isinstance(c[0][0], AgentLeft)
-        ]
-        assert len(left_calls) == 0
+        assert _notices(hub) == []
 
     def test_error_request(self, hub):
         """Hub acknowledges error escalation."""
@@ -238,49 +218,33 @@ class TestHubHeartbeat:
 
 
 class TestHubMembership:
-    """Tests for membership broadcast behavior."""
+    """Tests for the notices on who joins and leaves."""
 
-    def test_stop_agent_no_duplicate_broadcast(self, hub):
-        """stop_agent only broadcasts AgentLeft if agent was still registered."""
-        from llm_gent.bus.protocol import AgentLeft
-
+    def test_stop_agent_publishes_no_second_notice(self, hub):
+        """stop_agent publishes AgentLeft only if the agent was still registered."""
         hub.registry.register("worker-1")
         hub._injected.add("worker-1")
-        hub._bus.broadcast.reset_mock()
 
         # Simulate runner's UnregisterRequest already removed the agent
         hub.registry.unregister("worker-1")
-        hub._bus.broadcast.reset_mock()
 
         hub.stop_agent("worker-1")
 
-        # No AgentLeft broadcast since agent was already unregistered
-        left_calls = [
-            c for c in hub._bus.broadcast.call_args_list if isinstance(c[0][0], AgentLeft)
-        ]
-        assert len(left_calls) == 0
+        assert _notices(hub) == []
 
-    def test_cleanup_dead_agents_broadcasts(self, hub):
-        """cleanup_dead_agents drops each dead agent from the bus and broadcasts AgentLeft."""
+    def test_cleanup_dead_agents_publishes_a_notice(self, hub):
+        """cleanup_dead_agents drops each dead agent from the bus and publishes AgentLeft."""
         from datetime import UTC, datetime, timedelta
-
-        from llm_gent.bus.protocol import AgentLeft
 
         entry = hub.registry.register("dead-agent")
         # Make agent dead by backdating heartbeat
         entry.last_heartbeat = datetime.now(UTC) - timedelta(seconds=200)
-        hub._bus.broadcast.reset_mock()
 
         removed = hub.cleanup_dead_agents()
 
         assert removed == ["dead-agent"]
         hub._bus.forget.assert_called_once_with("dead-agent")
-        calls = hub._bus.broadcast.call_args_list
-        assert len(calls) == 1
-        notice = calls[0][0][0]
-        assert isinstance(notice, AgentLeft)
-        assert notice.agent_id == "dead-agent"
-        assert notice.reason == "dead"
+        assert _notices(hub) == [AgentLeft(agent_id="dead-agent", reason="dead")]
 
 
 class TestHubShutdown:
@@ -298,6 +262,31 @@ class TestHubShutdown:
         assert isinstance(notice, ShutdownNotice)
         assert notice.reason == "test shutdown"
         assert notice.grace_period_secs == hub._config.shutdown_grace_secs
+
+    def test_a_second_stop_does_nothing(self, hub, lg):
+        """The bus has ended with the first: a notice on it would fail."""
+        hub.stop()
+        hub._bus.broadcast.side_effect = RuntimeError("bus has ended")
+        lg.reset_mock()
+
+        hub.stop()
+
+        hub._bus.broadcast.assert_called_once()
+        hub._runtime.cancel.assert_called_once_with()
+        assert lg.mock_calls == []
+
+    def test_a_stop_that_was_interrupted_can_be_repeated(self, hub):
+        services = hub._services
+        with (
+            patch.object(hub, "_await_agents_leaving", side_effect=KeyboardInterrupt),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            hub.stop()
+
+        hub.stop()
+
+        services.cancel.assert_called_once_with(7.0)
+        hub._runtime.cancel.assert_called_once_with()
 
     def test_stop_ends_the_heartbeat_before_the_shutdown_notice(self, hub):
         """No heartbeat round goes out once agents have been told to shut down."""
@@ -340,7 +329,7 @@ class TestHubShutdown:
         assert joined[1] < calls.index("services.cancel")
 
     def test_stop_ends_the_bus_after_the_agents_and_the_runtime_last(self, hub):
-        """Agents unregister over the bus, and their leaving is broadcast on it."""
+        """Agents unregister over the bus, and their leaving is published on it."""
         order = MagicMock()
         hub._bus, hub._services, hub._runtime = order.bus, order.services, order.runtime
         hub._injected.add("agent-1")
@@ -351,11 +340,9 @@ class TestHubShutdown:
         order.services.cancel.assert_called_once_with(7.0)  # the bus is one of the services
         cancelled = order.mock_calls.index(call.services.cancel(7.0))
         assert order.mock_calls.index(call.services.remove("agent-1", timeout=7.0)) < cancelled
-        left = [
-            i for i, c in enumerate(order.mock_calls) if c.args and isinstance(c.args[0], AgentLeft)
-        ]
-        assert len(left) == 1
-        assert left[0] < cancelled
+        left = call.bus.publish(MEMBERSHIP, AgentLeft(agent_id="agent-1", reason="shutdown"))
+        assert order.mock_calls.count(left) == 1
+        assert order.mock_calls.index(left) < cancelled
         assert order.mock_calls[-1][0] == "runtime.cancel().join"
         assert hub._services is None
         assert hub.registry.get("agent-1") is None
@@ -494,9 +481,7 @@ class TestHubStart:
             hub.start()
 
         hub._runtime.start.assert_called_once_with()
-        services_cls.start.assert_called_once_with(
-            hub._runtime, ServicesConfig(target=Target.LOCAL)
-        )
+        services_cls.start.assert_called_once_with(hub._runtime)
         services = services_cls.start.return_value
         assert hub._services is services
         hub._bus.on_request.assert_called_once_with(hub._handle_bus_request)
@@ -570,7 +555,7 @@ class TestHubStopExtended:
 
 
 class TestBroadcastErrorPaths:
-    """Tests for _broadcast_shutdown and _broadcast_membership error paths."""
+    """Tests for _broadcast_shutdown and _publish_membership error paths."""
 
     def test_broadcast_shutdown_catches_bus_error(self, hub, lg):
         """_broadcast_shutdown logs warning when bus.broadcast raises."""
@@ -580,14 +565,14 @@ class TestBroadcastErrorPaths:
         lg.warning.assert_called()
         assert "failed to broadcast shutdown notice" in lg.warning.call_args[0][0]
 
-    def test_broadcast_membership_catches_bus_error(self, hub, lg):
-        """_broadcast_membership logs warning when bus.broadcast raises."""
-        hub._bus.broadcast.side_effect = RuntimeError("bus down")
+    def test_publish_membership_catches_bus_error(self, hub, lg):
+        """_publish_membership logs warning when bus.publish raises."""
+        hub._bus.publish.side_effect = RuntimeError("bus down")
         notice = AgentJoined(agent_id="x", agent_type="external", capabilities=[])
-        hub._broadcast_membership(notice)
+        hub._publish_membership(notice)
 
         lg.warning.assert_called()
-        assert "failed to broadcast membership notice" in lg.warning.call_args[0][0]
+        assert "failed to publish membership notice" in lg.warning.call_args[0][0]
 
 
 class TestHeartbeatResponseOldProtocol:
@@ -691,6 +676,25 @@ class TestHubStartAgent:
         assert hub.registry.get("bad-agent") is None
         assert hub._injected == set()
 
+    def test_another_program_is_refused_the_name_until_a_failed_start_is_cleaned_up(self, hub):
+        """Registered before the cleanup, its agent would be unregistered by it."""
+        from appinfra import DotDict
+
+        refused, unregister = [], hub.registry.unregister
+
+        def claimed_first(name):
+            refused.append(hub._handle_bus_request(RegisterRequest(agent_id=name), b"id1"))
+            return unregister(name)
+
+        with (
+            patch.object(hub, "_spawn_service", side_effect=RuntimeError("no runner")),
+            patch.object(hub.registry, "unregister", side_effect=claimed_first),
+            pytest.raises(RuntimeError, match="no runner"),
+        ):
+            hub.start_agent("a", DotDict({}))
+
+        assert [r.error for r in refused] == ["agent name a is taken"]
+
 
 class TestHubSpawnService:
     """Tests for _spawn_service execution modes."""
@@ -768,10 +772,9 @@ class TestHubStopAgent:
     """Tests for stop_agent."""
 
     def test_stop_agent_with_runner(self, hub):
-        """stop_agent stops its service, unregisters, broadcasts."""
+        """stop_agent stops its service, unregisters, publishes a notice."""
         hub.registry.register("agent-1")
         hub._injected.add("agent-1")
-        hub._bus.broadcast.reset_mock()
 
         hub.stop_agent("agent-1")
 
@@ -779,17 +782,11 @@ class TestHubStopAgent:
         hub._services.remove.return_value.join.assert_called_once()
         assert "agent-1" not in hub._injected
         assert hub.registry.get("agent-1") is None
-        # AgentLeft broadcast
-        left_calls = [
-            c for c in hub._bus.broadcast.call_args_list if isinstance(c[0][0], AgentLeft)
-        ]
-        assert len(left_calls) == 1
-        assert left_calls[0][0][0].reason == "shutdown"
+        assert _notices(hub) == [AgentLeft(agent_id="agent-1", reason="shutdown")]
 
     def test_stop_agent_without_runner(self, hub):
         """stop_agent works even if no runner exists for the agent."""
         hub.registry.register("agent-1")
-        hub._bus.broadcast.reset_mock()
 
         hub.stop_agent("agent-1")
 
@@ -800,7 +797,6 @@ class TestHubStopAgent:
         hub.registry.register("agent-1")
         hub._services.remove.side_effect = RuntimeError("stop failed")
         hub._injected.add("agent-1")
-        hub._bus.broadcast.reset_mock()
 
         with pytest.raises(RuntimeError, match="stop failed"):
             hub.stop_agent("agent-1")
@@ -808,6 +804,23 @@ class TestHubStopAgent:
         # Cleanup still happens despite error (finally block)
         assert "agent-1" not in hub._injected
         assert hub.registry.get("agent-1") is None
+
+    def test_another_program_is_refused_the_name_until_the_stop_is_done(self, hub):
+        """The agent has unregistered, but its service, and the cleanup after it, are to come."""
+        hub.registry.register("a")
+        hub._injected.add("a")
+        refused = []
+
+        def ending():
+            hub._handle_bus_request(UnregisterRequest(agent_id="a"), None)
+            refused.append(hub._handle_bus_request(RegisterRequest(agent_id="a"), b"id1"))
+
+        hub._services.remove.return_value.join.side_effect = ending
+
+        hub.stop_agent("a")
+
+        assert [r.error for r in refused] == ["agent name a is taken"]
+        assert hub._handle_bus_request(RegisterRequest(agent_id="a"), b"id1").success
 
 
 class TestHubGetInsights:

@@ -10,12 +10,14 @@ parallel test runs, often enough to fail a run). Starting retries with
 fresh ports when a bind finds its port in use.
 """
 
+import contextlib
 import errno
 import socket
 from collections.abc import Callable
 from typing import TypeVar
 
 import zmq
+from appinfra.app.fastapi import StartError
 
 from llm_gent.bus.transport import CoordinatorBusConfig, WorkerBusConfig
 
@@ -43,6 +45,18 @@ def free_ports(n: int) -> list[int]:
     finally:
         for s in socks:
             s.close()
+
+
+def serve_on_a_free_port(serve: Callable[[int], T], attempts: int = 5) -> T:
+    """``serve(port)``, which starts a web server, again with a fresh port while it does not start.
+
+    Raises:
+        StartError: The last attempt's, whatever the reason.
+    """
+    for _ in range(attempts - 1):
+        with contextlib.suppress(StartError):  # another program may have taken the port meanwhile
+            return serve(free_ports(1)[0])
+    return serve(free_ports(1)[0])
 
 
 def start_on_free_ports(start: Callable[[list[int]], T], attempts: int = 5) -> T:

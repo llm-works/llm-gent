@@ -8,7 +8,6 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
-from queue import Empty
 from typing import TYPE_CHECKING, Any, Self
 
 from fastapi import APIRouter
@@ -42,12 +41,12 @@ class HTTPConfig:
 class HTTPTrait(BaseTrait):
     """HTTP server trait with request handling.
 
-    Runs a FastAPI server in a subprocess and communicates via IPC queues.
+    Runs a FastAPI server in a subprocess and takes its requests from an inbox.
     Handles standard agent protocol requests (complete, remember, recall, etc.).
 
     Architecture:
-        HTTP Request -> FastAPI subprocess -> request_queue -> IPC thread -> handle_request()
-        HTTP Response <- FastAPI subprocess <- response_queue <- handle_request()
+        HTTP Request -> FastAPI subprocess -> inbox -> IPC thread -> handle_request()
+        HTTP Response <- FastAPI subprocess <- inbox.reply() <- handle_request()
 
     The trait handles protocol requests by calling methods on the attached agent:
     - /health -> agent.name
@@ -246,24 +245,18 @@ class HTTPTrait(BaseTrait):
         """Background loop processing IPC requests."""
         assert self._server is not None
 
+        inbox = self._server.inbox
         while not self._ipc_shutdown.is_set():
-            request = None
             try:
-                request = self._server.request_queue.get(timeout=poll_timeout)
-                response = self.handle_request(request)
-                if response is not None:
-                    self._server.response_queue.put(response)
-            except Empty:
-                pass
-            except Exception:
-                self.agent.lg.exception("IPC processing error")
-                if request is not None:
-                    error_resp = Response(
-                        id=getattr(request, "id", "unknown"),
-                        success=False,
-                        error="Internal server error",
-                    )
-                    self._server.response_queue.put(error_resp)
+                key, request = inbox.recv(poll_timeout)
+            except TimeoutError:
+                continue
+            try:
+                inbox.reply(key, self.handle_request(request))
+            except Exception as e:
+                self.agent.lg.error("IPC request failed", extra={"exception": e})
+                error = "Internal server error"
+                inbox.reply(key, Response(id=request.id, success=False, error=error))
 
     # -------------------------------------------------------------------------
     # Request Handling

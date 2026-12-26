@@ -14,7 +14,7 @@ from appinfra.runtime import (
     TaskState,
     this_task,
 )
-from appinfra.service import Config as ServicesConfig
+from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import RestartPolicy, Services
 
 from llm_gent.bus.client import HUB, Call, Client, Mailbox
@@ -148,8 +148,8 @@ class TestAgentRunnerService:
 
     @pytest.fixture
     def services(self, test_logger):
-        with Runtime(test_logger) as rt:
-            yield Services.start(rt, ServicesConfig(target=Target.ISOLATED))
+        with Runtime(test_logger, RuntimeConfig(default_target=Target.ISOLATED)) as rt:
+            yield Services.start(rt)
 
     @pytest.fixture
     def bus(self, hub_on_ports, services, test_logger):
@@ -179,10 +179,21 @@ class TestAgentRunnerService:
 
         assert hub.registry.get("ext-agent") is None
 
+    def test_an_agent_whose_bus_ends_under_it_fails(self, services, bus, test_logger):
+        """Nothing can reach it any more: it does not wait on, looking alive."""
+        runner = AgentRunner(test_logger, MockHandler(), "ext-agent", bus)
+        task = services.spawn(runner)
+        task.wait_ready()
+
+        services.current(bus.name, timeout=10.0).cancel().join()
+
+        assert task.join(10.0)
+        assert task.state is TaskState.FAILED
+
     def test_ready_once_registered_and_unregistered_once_removed(
         self, hub, services, bus, test_logger
     ):
-        """It runs where its default_target says, LOCAL, whatever the Services' default."""
+        """It runs where its default_target says, LOCAL, whatever the runtime's default."""
         runner = AgentRunner(test_logger, MockHandler(), "ext-agent", bus)
 
         task = services.spawn(runner)

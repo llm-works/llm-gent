@@ -3,7 +3,6 @@
 
 """The gateway's main process answering asks from the HTTP process: the agent's reply, as is."""
 
-import queue
 from unittest.mock import MagicMock
 
 import pytest
@@ -16,13 +15,16 @@ from llm_gent.runtime.server.protocol.management import AskAgentRequest
 pytestmark = pytest.mark.unit
 
 
-def _serve(hub, request) -> list:
-    """The replies the main process puts on the response queue for ``request``."""
-    request_q: queue.Queue = queue.Queue()
-    response_q: queue.Queue = queue.Queue()
-    request_q.put(request)
-    ServeTool()._ipc_loop(hub, request_q, response_q, is_shutdown=request_q.empty)
-    return [response_q.get_nowait() for _ in range(response_q.qsize())]
+def _serve(hub, request, *, caller_leaves: bool = False) -> list:
+    """The replies the main process gives to ``request``, the last of them final."""
+    inbox = MagicMock()
+    inbox.recv.return_value = ("key", request)
+    inbox.reply.return_value = not caller_leaves
+    ServeTool()._ipc_loop(hub, inbox, is_shutdown=MagicMock(side_effect=[False, True]))
+    calls = inbox.reply.call_args_list
+    assert {c.args[0] for c in calls} == {"key"}
+    assert [c.kwargs["final"] for c in calls] == [False] * (len(calls) - 1) + [not caller_leaves]
+    return [c.args[1] for c in calls]
 
 
 def _ask() -> AskAgentRequest:
@@ -30,7 +32,7 @@ def _ask() -> AskAgentRequest:
 
 
 class TestServeAsk:
-    def test_every_chunk_of_the_agents_reply_goes_on_the_response_queue(self):
+    def test_every_chunk_of_the_agents_reply_goes_to_the_caller(self):
         reply = [
             AskProgress(id="r-1", name="model_call"),
             AskResponse(id="r-1", response="hello", session="s-1"),
@@ -41,6 +43,23 @@ class TestServeAsk:
 
         assert _serve(hub, req) == reply
         hub.forward.assert_called_once_with("a", req.ask)
+
+    def test_a_caller_that_leaves_ends_the_agents_reply(self):
+        """The bus is told, as the reply is closed: nothing reads its further chunks."""
+        closed = MagicMock()
+
+        def steps():
+            try:
+                while True:
+                    yield AskProgress(id="r-1", name="model_call")
+            finally:
+                closed()
+
+        hub = MagicMock()
+        hub.forward.return_value = steps()
+
+        assert len(_serve(hub, _ask(), caller_leaves=True)) == 1
+        closed.assert_called_once_with()
 
     def test_an_unknown_agent_is_not_found(self):
         hub = MagicMock()

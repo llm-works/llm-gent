@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import FastAPI
 
-from .management import create_management_routes
+from .management import create_bus_routes, create_management_routes
 
 
 if TYPE_CHECKING:
@@ -50,11 +50,6 @@ def create_app(
 
     # Bus config discovery endpoint for external agents
     if bus_config is not None:
-        _frozen = dict(bus_config)
-
-        @app.get("/bus/config")
-        async def get_bus_config() -> dict[str, Any]:
-            """Return bus connection config for external agents."""
-            return _frozen
+        app.include_router(create_bus_routes(dict(bus_config)))
 
     return app

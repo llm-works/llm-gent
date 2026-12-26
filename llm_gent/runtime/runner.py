@@ -290,6 +290,7 @@ class BaseAgentRunner(ABC):
 
         Raises:
             TimeoutError: No response came within ``timeout`` seconds.
+            ChanClosedError: The bus has stopped.
         """
         return self._bus.submit(to_agent, message, timeout)
 

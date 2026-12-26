@@ -344,10 +344,7 @@ class ShutdownNotice(Message):
 
 
 class AgentJoined(Message):
-    """Hub broadcasts when an agent joins the swarm.
-
-    System-tier broadcast — no response expected.
-    """
+    """An agent has joined the swarm; the hub tells other programs, expecting no response."""
 
     message_type: ClassVar[str] = "agent_joined"
 
@@ -357,10 +354,7 @@ class AgentJoined(Message):
 
 
 class AgentLeft(Message):
-    """Hub broadcasts when an agent leaves the swarm.
-
-    System-tier broadcast — no response expected.
-    """
+    """An agent has left the swarm; the hub tells other programs, expecting no response."""
 
     message_type: ClassVar[str] = "agent_left"
 

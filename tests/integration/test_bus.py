@@ -11,14 +11,14 @@ import threading
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, ClassVar
 from unittest.mock import MagicMock
 
 import pytest
 import zmq
-from appinfra.runtime import Chan, ChanClosedError, Runtime, Target
-from appinfra.service import Config as ServicesConfig
-from appinfra.service import Services
+import zmq.asyncio
+from appinfra.runtime import Chan, ChanClosedError, Runtime
+from appinfra.service import NotReadyError, Services
 
 from llm_gent.bus.client import HUB, Call, Client, Mailbox
 from llm_gent.bus.protocol import (
@@ -38,7 +38,12 @@ from llm_gent.bus.protocol import (
     UnregisterRequest,
     UnregisterResponse,
 )
-from llm_gent.bus.transport import HEARTBEAT, ZMQCoordinatorBus, ZMQWorkerBus
+from llm_gent.bus.transport import (
+    HEARTBEAT,
+    WorkerBusConfig,
+    ZMQCoordinatorBus,
+    ZMQWorkerBus,
+)
 from llm_gent.runtime import AgentRunner, Answer
 from tests.integration._ports import (
     coordinator_config,
@@ -93,7 +98,7 @@ def _bound_bus(lg: Any, ports: list[int]) -> tuple[ZMQCoordinatorBus, list[int]]
 
 
 def _started_services(runtime: Runtime) -> Services:
-    return Services.start(runtime, ServicesConfig(target=Target.LOCAL))
+    return Services.start(runtime)
 
 
 @pytest.fixture
@@ -139,6 +144,18 @@ def _echo(call: Call) -> None:
         for step in ("one", "two"):
             call.answer(AskProgress(id=request.id, name=step))
     call.answer(AskResponse(id=request.id, response=request.question, session=call.source))
+
+
+class _Vote(Request):
+    """A request the bus has no type for."""
+
+    message_type: ClassVar[str] = "vote"
+
+
+class _Voted(Response):
+    """A response the bus has no type for."""
+
+    message_type: ClassVar[str] = "voted"
 
 
 class TestRequests:
@@ -254,6 +271,30 @@ class TestRequests:
         assert [a.response for a in answers] == ["from a", "from b"]
         assert {a.id for a in answers} == {ask.id}
 
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_a_request_the_other_program_cannot_read_fails(self, swarm, serve, home):
+        """Its type is not one of the bus's own; the caller does not wait for its limit."""
+        here, there = swarm.programs[0], swarm.hub
+        if home == "program":
+            here, there = there, here
+        serve(swarm.join(there, "a")[1], _echo)
+
+        response = here.client("asker").submit("a", _Vote(), LIMIT)
+
+        assert (response.success, response.error) == (False, "unknown message type: vote")
+
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_a_reply_the_other_program_cannot_read_fails_the_request(self, swarm, serve, home):
+        here, there = swarm.programs[0], swarm.hub
+        if home == "program":
+            here, there = there, here
+        inbox = swarm.join(there, "a")[1]
+        serve(inbox, lambda call: call.answer(_Voted(id=call.request.id)))
+
+        response = here.client("asker").submit("a", AskRequest(question="hi"), LIMIT)
+
+        assert (response.success, response.error) == (False, "unknown message type: voted")
+
     @pytest.mark.parametrize("asker", ["hub", "same program", "other program"])
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_a_request_the_agent_leaves_unanswered_fails(self, swarm, home, asker):
@@ -339,6 +380,34 @@ class TestNames:
         ask = AskRequest(question="hi")
         assert swarm.hub.client(HUB).submit("a", ask, LIMIT).response == "hi"
 
+    def test_a_program_finds_the_new_agent_of_a_name_its_own_has_left(self, swarm, serve):
+        """The hub had forgotten its agent, and so refuses to unregister it."""
+        left, inbox = swarm.join(swarm.programs[0], "a")
+        ask = AskRequest(question="hi")
+        swarm.hub.forget("a")
+        assert not swarm.hub.client(HUB).submit("a", ask, LIMIT).success  # it is forgotten
+        assert not left.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT).success
+        inbox.close()
+
+        serve(swarm.join(swarm.programs[1], "a")[1], _echo)
+
+        response = swarm.programs[0].client("asker").submit("a", ask, LIMIT)
+        assert (response.success, response.error) == (True, None)
+
+    def test_an_agent_leaves_its_own_bus_without_the_hubs_answer(self, swarm):
+        """The hub is down: what waits for the agent in its program still fails at once."""
+        agent, inbox = swarm.join(swarm.programs[0], "a")
+        client = swarm.programs[0].client("asker")
+        swarm.services.remove(swarm.hub.name).join()
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
+            inbox.recv(LIMIT)
+
+            with pytest.raises(TimeoutError):
+                agent.submit(HUB, UnregisterRequest(agent_id="a"), 0.01)
+
+            assert asked.result(LIMIT).error == "agent a has left the bus"
+
 
 class TestStop:
     """What still waits when a bus stops fails, instead of waiting for its limit."""
@@ -372,6 +441,53 @@ class TestStop:
 
         with pytest.raises(ChanClosedError):
             swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
+
+    def test_a_program_s_bus_does_not_run_again(self, swarm):
+        """Its clients hold the Chan it has closed: ready, it could not be used."""
+        bus, services = swarm.programs[0], swarm.programs_services[0]
+        services.remove(bus.name).join()
+
+        with pytest.raises(NotReadyError) as failed:
+            services.spawn(bus).wait_ready(LIMIT)
+
+        assert "a bus runs once" in str(failed.value.__cause__)
+
+    def test_the_hub_s_bus_does_not_run_again(self, swarm):
+        swarm.services.remove(swarm.hub.name).join()
+
+        with pytest.raises(RuntimeError, match="a bus runs once"):
+            swarm.hub.bind()
+
+    def test_the_hub_s_bus_is_not_ready_without_its_ports(self, swarm, test_logger):
+        bus = ZMQCoordinatorBus(test_logger)
+
+        with pytest.raises(NotReadyError) as failed:
+            swarm.programs_services[0].spawn(bus).wait_ready(LIMIT)
+
+        assert "bind()" in str(failed.value.__cause__)
+
+    def test_a_program_s_bus_that_cannot_connect_leaves_nothing_open(
+        self, swarm, test_logger, monkeypatch
+    ):
+        """Its address is none: what waits for the bus fails, and what comes later is refused."""
+        opened: list[zmq.asyncio.Context] = []
+        context = zmq.asyncio.Context
+        monkeypatch.setattr(zmq.asyncio, "Context", lambda: opened.append(context()) or opened[0])
+        bus = ZMQWorkerBus(test_logger, WorkerBusConfig(sub_port=-1))
+        client, ask = bus.client("asker"), AskRequest(question="hi")
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(client.submit, "a", ask, LIMIT)
+            send_until(lambda: None, holds(lambda: len(bus._chan) == 1))
+
+            with pytest.raises(NotReadyError):
+                swarm.services.spawn(bus).wait_ready(LIMIT)
+            closed = opened[0].closed
+            opened[0].destroy(linger=0)  # left open, it would block whoever collects it
+
+            assert waiting.result(LIMIT).error == "the bus has stopped"
+        assert closed
+        with pytest.raises(ChanClosedError):
+            client.submit("a", ask, LIMIT)
 
 
 class _Blocked:
@@ -479,6 +595,49 @@ class TestPublish:
         swarm.hub.client("a").publish("status", FeedbackRequest(message="hi"))
 
         swarm.join(swarm.hub, "a")  # still answered
+
+
+class TestStalledProgram:
+    """A program that reads nothing for a while gets all that was sent to it meanwhile."""
+
+    CHUNKS = 3500
+    """More than ZMQ queues by default, 1,000 at each end, and the TCP buffers between them."""
+
+    @staticmethod
+    def _stall(bus: Any, publish: Callable[[str, Message], None]) -> threading.Event:
+        """Have a handler block ``bus`` until the event is set; ``publish`` reaches its topics."""
+        stalled, release = threading.Event(), threading.Event()
+
+        def block(_: Message) -> None:
+            stalled.set()
+            release.wait(LIMIT)
+
+        bus.subscribe("stall", block)
+        send_until(lambda: publish("stall", ShutdownNotice()), stalled.wait)
+        return release
+
+    @pytest.mark.parametrize("stalled", ["hub", "program"])
+    def test_a_stream_arrives_whole(self, swarm, stalled):
+        there, here = swarm.hub, swarm.programs[0]
+        if stalled == "program":
+            there, here = here, there
+        agent, inbox = swarm.join(here, "a")
+        ask = AskRequest(question="hi", stream=True)
+        with ThreadPoolExecutor(2) as pool:
+            asked = pool.submit(lambda: list(there.client("asker").stream("a", ask, LIMIT)))
+            call = inbox.recv(LIMIT)
+            release = self._stall(there, here.publish if here is swarm.hub else agent.publish)
+
+            for i in range(self.CHUNKS):
+                call.answer(AskProgress(id=ask.id, name=str(i), data={"text": "x" * 10_000}))
+            call.answer(AskResponse(id=ask.id, response="done"))
+            pool.submit(here.client("b").submit, "a", AskRequest(question="hi"), LIMIT)
+            _echo(inbox.recv(LIMIT))  # it came after the answers: they have all been sent
+            release.set()
+
+            *steps, last = asked.result(LIMIT)
+        assert [s.name for s in steps] == [str(i) for i in range(self.CHUNKS)]
+        assert last.response == "done"
 
 
 class TestManyThreads:

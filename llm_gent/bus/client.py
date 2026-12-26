@@ -90,8 +90,7 @@ class Finished:
 class Client:
     """The bus as ``name``, an agent or the hub, uses it: from any thread, or a process task.
 
-    An agent's name is held by the client that registered it: each run of the
-    agent has one of its own.
+    An agent's name is held by the client that registered it.
     """
 
     def __init__(self, name: str, bus: Chan[Any]) -> None:
@@ -106,6 +105,8 @@ class Client:
             TimeoutError: No response came within ``timeout`` seconds.
             ChanClosedError: The bus has stopped.
         """
+        if request.agent_id != self.name:
+            raise ValueError(f"client of {self.name} cannot register {request.agent_id}")
         *_, response = self._chunks(self._call(HUB, request, mailbox), timeout)
         return response
 
@@ -121,6 +122,8 @@ class Client:
 
     def stream(self, to: str, request: Request, timeout: float) -> Iterator[Response]:
         """As :meth:`submit`, yielding each chunk of the reply; ``timeout`` bounds each wait."""
+        if isinstance(request, RegisterRequest):
+            raise ValueError("an agent registers with register(), which gives the bus its mailbox")
         return self._chunks(self._call(to, request, None), timeout)
 
     def _call(self, to: str, request: Request, mailbox: Mailbox | None) -> Call:
