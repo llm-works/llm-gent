@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
+
+"""How the hub and a run of one of its agents reach each other: the run's Inbox, and Chans."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import dataclass
+
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    ChanReply,
+    InboxClient,
+    StoppedError,
+    StopSignal,
+)
+
+from ..bus.protocol import AgentStats, Request, Response
+
+
+@dataclass
+class Up:
+    """What a run of agent ``name`` tells the hub once it can be asked, through ``client``.
+
+    ``stats`` brings its stats as they change; it closes as the run ends, or its process dies.
+    The hub answers ``taken``.
+    """
+
+    name: str
+    client: InboxClient
+    stats: Chan[AgentStats]
+    taken: ChanReply[None]
+
+
+class Run:
+    """A run of agent ``name``, as the hub asks it."""
+
+    def __init__(self, name: str, client: InboxClient) -> None:
+        self._name = name
+        self._client = client
+        self._over = StopSignal()
+
+    def end(self) -> None:
+        """The run is over: what still waits for its answer fails."""
+        self._over.set()
+
+    def stream(self, request: Request, timeout: float) -> Iterator[Response]:
+        """Send ``request``; its reply chunk by chunk, a failed response if the run ends first.
+
+        Raises:
+            TimeoutError: No chunk came within ``timeout`` seconds.
+            RuntimeError: Too many requests wait for the agent's answer already.
+        """
+        try:
+            yield from self._client.stream(request, timeout, stop=self._over)
+        except (StoppedError, ChanClosedError):
+            yield Response(id=request.id, success=False, error=f"agent {self._name} has stopped")

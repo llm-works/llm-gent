@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from appinfra import DotDict
 from appinfra.log import Logger
+from appinfra.runtime import Latest
 
 from ..errors import ConfigError, DuplicateTraitError, TraitNotFoundError
 from ..traits.base import ScopedTrait, TraitBinding
@@ -97,7 +98,7 @@ class Agent:
         self._traits = TraitRegistry(lg)
         self._bindings: dict[type[ScopedTrait[Any]], TraitBinding] = {}
         self._started = False
-        self._cycle_count = 0
+        self._cycles = Latest(0)
 
     @property
     def name(self) -> str:
@@ -111,12 +112,17 @@ class Agent:
 
     @property
     def cycle_count(self) -> int:
-        """Number of execution cycles completed.
+        """Number of execution cycles completed."""
+        return self._cycles.get()
 
-        Base :class:`Agent` never increments this; runnable subclasses
-        maintain ``_cycle_count`` themselves.
-        """
-        return self._cycle_count
+    @property
+    def cycles(self) -> Latest[int]:
+        """The number of execution cycles completed, to wait on as it changes."""
+        return self._cycles
+
+    def _count_cycle(self) -> None:
+        """Count a completed cycle: a runnable subclass calls it as it completes one."""
+        self._cycles.set(self._cycles.get() + 1)
 
     @property
     def lg(self) -> Logger:

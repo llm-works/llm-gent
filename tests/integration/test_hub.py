@@ -13,7 +13,15 @@ from typing import Any
 import pytest
 from appinfra import DotDict
 from appinfra.app.fastapi.runtime.server import Server
-from appinfra.runtime import Chan, Runtime, Target, TaskState, this_task
+from appinfra.runtime import (
+    Chan,
+    Inbox,
+    InboxConfig,
+    Runtime,
+    Target,
+    TaskState,
+    this_task,
+)
 from appinfra.service import NotReadyError, Service, Services
 
 from llm_gent.agents.default import Agent, ChatAgent
@@ -23,6 +31,7 @@ from llm_gent.bus.protocol import (
     AgentJoined,
     AgentLeft,
     AgentStats,
+    AskRequest,
     HeartbeatRequest,
     HeartbeatResponse,
     RegisterRequest,
@@ -32,8 +41,9 @@ from llm_gent.bus.protocol import (
 from llm_gent.bus.transport import HEARTBEAT, ZMQWorkerBus
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
-from llm_gent.hub import Hub, HubConfig
+from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
 from llm_gent.runtime import AgentRunner, Answer
+from llm_gent.runtime.link import Up
 from llm_gent.runtime.server import AgentServerConfig
 from llm_gent.runtime.service import spawn_agent
 from tests.integration._ports import (
@@ -209,10 +219,28 @@ class _DeafService(Service):
         threading.Event().wait(10.0)  # runs out only if the stop limit does not hold
 
 
+class _Cycles(_Echo):
+    """Completes a cycle each time it is due."""
+
+    def run_once(self) -> ExecutionResult:
+        self._count_cycle()
+        return ExecutionResult(success=True, content="", session="s")
+
+
+class _OwnCycles(_Cycles):
+    """Completes its cycles in a loop of its own, whatever its schedule."""
+
+    def run(self) -> None:
+        for _ in range(3):
+            self.run_once()
+        this_task().stop.wait()
+
+
 class _FailsOnItsStop(Agent):
     """An agent whose own loop raises once it is told to stop."""
 
     def run(self) -> None:
+        self._count_cycle()  # tells the hub that it is in here
         this_task().stop.wait()
         raise RuntimeError("failed after its stop")
 
@@ -231,9 +259,14 @@ class Factory(DefaultFactory):
     agent_class = _FailsOnItsStop
 
     def _new_agent(self, agent_class: Any, config: DotDict) -> Any:
-        if config.get("never_starts"):
-            agent_class = _NeverStarts
-        return super()._new_agent(_Echo if config.get("echo") else agent_class, config)
+        kinds = {
+            "never_starts": _NeverStarts,
+            "scheduled_cycles": _Cycles,
+            "own_cycles": _OwnCycles,
+            "echo": _Echo,
+        }
+        chosen = next((kind for key, kind in kinds.items() if config.get(key)), agent_class)
+        return super()._new_agent(chosen, config)
 
 
 @pytest.mark.parametrize("execution", ["thread", "process"])
@@ -271,43 +304,108 @@ def test_an_agent_whose_process_was_killed_is_asked_again_once_restarted(hub):
     assert hub.ask("a", "hello", timeout=20.0).response == "a: hello"
 
 
-def test_a_busy_agent_in_a_process_of_its_own_answers_a_heartbeat(hub):
-    hub._config.stop_timeout = 0.05  # it runs past its stop
-    hub.start_agent("a", _echo_config("a", "process"))
-    chunks = hub.ask_stream("a", "hang", timeout=20.0)
-    next(chunks)
-    before = hub.registry.get("a").last_heartbeat
+@pytest.mark.parametrize("loop", ["scheduled", "own"])
+@pytest.mark.parametrize("execution", ["thread", "process"])
+def test_the_cycles_of_an_agent_show_in_the_registry(hub, execution, loop):
+    """Those its schedule runs, and those of a loop of its own."""
+    config = _echo_config("a", execution) | {f"{loop}_cycles": True, "schedule": {"interval": 0}}
+    entry = hub.start_agent("a", DotDict(config))
 
-    send_until(
-        lambda: hub.broadcast(HeartbeatRequest(round_id="r")),
-        holds(lambda: hub.registry.get("a").last_heartbeat > before),
-    )
+    send_until(lambda: None, holds(lambda: entry.stats.ticks >= 3))
+
+    assert entry.last_run is not None
+    assert hub.get_insights("a")[0]["ticks"] >= 3
 
 
-class TestAskOfAKilledAgent:
-    """An ask whose agent is killed meanwhile fails, instead of waiting for its limit."""
+@pytest.mark.parametrize("execution", ["thread", "process"])
+def test_threads_asking_at_once_each_get_their_own_answer(hub, execution):
+    hub.start_agent("a", _echo_config("a", execution))
+    questions = [f"q{i}" for i in range(400)]
 
-    def test_it_fails_once_the_agent_is_stopped(self, hub):
-        """The agent runs past its stop limit in the ask, so its process is killed."""
-        hub._config.stop_timeout = 0.05
+    with ThreadPoolExecutor(16) as pool:
+        answers = list(pool.map(lambda q: hub.ask("a", q, timeout=20.0).response, questions))
+
+    assert answers == [f"a: {q}" for q in questions]
+
+
+def test_a_run_of_an_agent_the_hub_does_not_have_is_refused(hub):
+    client = Inbox(InboxConfig()).client()
+
+    with pytest.raises(RuntimeError, match="agent ghost is not one of the hub's"):
+        hub._runs.chan.call(lambda taken: Up("ghost", client, Chan(None), taken), 10.0)
+
+
+class TestAKilledAgent:
+    """An agent whose process is killed, while it is asked."""
+
+    @pytest.fixture
+    def asked(self, hub):
+        """An ask of agent "a", in a process of its own, which never answers it."""
+        hub._config.stop_timeout = 0.05  # it runs past its stop
         hub.start_agent("a", _echo_config("a", "process"))
         chunks = hub.ask_stream("a", "hang", timeout=20.0)
         assert next(chunks) == AskStep("thinking", {"about": "hang"})
+        return chunks
 
-        hub.stop_agent("a")
-
-        with pytest.raises(RuntimeError, match="agent a was removed from the bus"):
-            next(chunks)
-
-    def test_it_fails_once_the_agent_has_restarted(self, hub):
-        hub.start_agent("a", _echo_config("a", "process"))
-        chunks = hub.ask_stream("a", "hang", timeout=20.0)
-        next(chunks)
-
+    def _kill(self, hub: Hub) -> None:
         os.kill(hub._services.current("a", timeout=5.0).process.detail().pid, signal.SIGKILL)
 
-        with pytest.raises(RuntimeError, match="agent a has registered anew"):
-            next(chunks)
+    def test_the_ask_fails_as_a_stop_kills_it(self, hub, asked):
+        hub.stop_agent("a")
+
+        with pytest.raises(RuntimeError, match="agent a has stopped"):
+            next(asked)
+
+    def test_the_ask_fails_though_no_restart_follows(self, hub, monkeypatch, request):
+        """What tells the caller is the end of the run, not the start of the next."""
+        monkeypatch.setattr(hub._config, "max_restarts", 0)
+        asked = request.getfixturevalue("asked")
+
+        self._kill(hub)
+
+        with pytest.raises(RuntimeError, match="agent a has stopped"):
+            next(asked)
+        assert hub.registry.get("a").health is AgentHealth.UNHEALTHY
+        with pytest.raises(RuntimeError, match="agent a is not running"):
+            hub.ask("a", "hello")
+
+    def test_its_entry_stays_through_the_restart(self, hub, asked):
+        entry = hub.registry.get("a")
+
+        self._kill(hub)
+        with pytest.raises(RuntimeError, match="agent a has stopped"):
+            next(asked)
+        send_until(lambda: None, holds(lambda: entry.health is AgentHealth.HEALTHY))
+
+        assert hub.registry.get("a") is entry
+        assert (entry.agent_type, entry.restart_count) == (AgentType.INJECTED, 1)
+
+
+class TestOfAnotherPrograms:
+    """The hub's agents are not on the bus: other programs' agents see none of them."""
+
+    @pytest.fixture
+    def program(self, hub_on_ports, test_logger):
+        with Runtime(test_logger) as rt:
+            bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
+            Services.start(rt).spawn(bus).wait_ready()
+            yield bus
+
+    def test_their_names_are_refused(self, hub, program):
+        hub.start_agent("a", _echo_config("a", "thread"))
+        mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
+
+        refused = program.client("a").register(RegisterRequest(agent_id="a"), mailbox, 5.0)
+
+        assert (refused.success, refused.error) == (False, "agent name a is taken")
+        assert hub.ask("a", "hello", timeout=20.0).response == "a: hello"
+
+    def test_they_are_not_asked_over_the_bus(self, hub, program):
+        hub.start_agent("a", _echo_config("a", "thread"))
+
+        response = program.client("b").submit("a", AskRequest(question="hello"), 5.0)
+
+        assert response.error == "agent a is not on the bus"
 
 
 @pytest.fixture
@@ -408,9 +506,10 @@ class TestInjectedAgentService:
         assert task.process.detail().exitcode == 0
         assert hub._services.current("svc-agent", timeout=1.0) is None
 
-    def test_hub_stop_ends_a_running_agent_and_cleans_it_up(self, hub):
+    @pytest.mark.parametrize("execution", ["thread", "process"])
+    def test_hub_stop_ends_a_running_agent_and_cleans_it_up(self, hub, execution):
         """stop() ends the agent through the Services, then unregisters it."""
-        hub.start_agent("svc-agent", _agent_config("thread"))
+        hub.start_agent("svc-agent", _agent_config(execution))
         task = hub._services.current("svc-agent", timeout=1.0)
         assert task is not None
 
@@ -432,19 +531,19 @@ class TestInjectedAgentService:
         assert task.process.detail().exitcode == -signal.SIGKILL
 
     @pytest.mark.parametrize("execution", ["thread", "process"])
-    def test_an_agent_failing_after_the_shutdown_notice_is_not_restarted(self, hub, execution):
-        """The notice ends the agent for good, though the hub restarts one that failed."""
-        hub.start_agent("svc-agent", _agent_config(execution) | {"module": __name__})
+    def test_an_agent_failing_on_its_stop_is_not_restarted(self, hub, execution):
+        """Its stop ends it for good, though the hub restarts one that failed."""
+        entry = hub.start_agent("svc-agent", _agent_config(execution) | {"module": __name__})
         task = hub._services.current("svc-agent", timeout=1.0)
+        send_until(lambda: None, holds(lambda: entry.stats.ticks == 1))  # a stop before skips run()
 
-        send_until(lambda: hub._broadcast_shutdown("test"), lambda wait: task.join(timeout=wait))
+        hub.stop_agent("svc-agent")
 
         assert hub._services.current("svc-agent", after=task, timeout=10.0) is None
         assert task.state is TaskState.FAILED  # by its own error, not cancelled
 
     @pytest.mark.parametrize("execution", ["thread", "process"])
-    def test_start_agent_returns_once_the_agent_has_registered(self, hub, execution):
-        """Its RegisterRequest has reached the hub: the hub can route an ask to it."""
+    def test_start_agent_returns_once_the_agent_can_be_asked(self, hub, execution):
         entry = hub.start_agent("svc-agent", _agent_config(execution))
 
-        assert entry.last_heartbeat > entry.registered_at  # merged by its own registration
+        assert entry.health is AgentHealth.HEALTHY

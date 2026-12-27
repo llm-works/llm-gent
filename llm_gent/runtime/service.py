@@ -14,7 +14,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import Target, this_task
+from appinfra.runtime import Chan, InboxConfig, Target, this_task
 from appinfra.service import (
     DuplicateServiceError,
     RestartPolicy,
@@ -23,9 +23,9 @@ from appinfra.service import (
     ServiceTask,
 )
 
-from ..bus.client import Client
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
+from .link import Up
 from .runner import ManagedAgentRunner
 
 
@@ -82,13 +82,13 @@ def stop_agent(services: Services, name: str, timeout: float) -> None:
 class AgentService(Service):
     """Wraps agent creation and execution as an appinfra Service.
 
-    ``bus`` is the bus as the agent uses it, ``ZMQCoordinatorBus.client(agent_name)``.
+    ``hub`` is where a run tells the hub that it can be asked, over an Inbox with the limits
+    of ``inbox``.
 
     Lifecycle:
-    - setup(): Create platform, factory, agent, start agent, join the bus and register
-      (ready once registered)
+    - setup(): Create platform, factory, agent, start agent, tell the hub (ready once it knows)
     - run(): Serve the agent through its runner until the service's ``stopping`` signal is set
-    - finalize(): Unregister and leave the bus, stop the agent, close the platform
+    - finalize(): Close the Inbox, stop the agent, close the platform
     """
 
     def __init__(
@@ -97,7 +97,8 @@ class AgentService(Service):
         agent_name: str,
         config: DotDict,
         llm_config: Any,
-        bus: Client,
+        hub: Chan[Up],
+        inbox: InboxConfig,
         learn_config: Any | None = None,
         variables: dict[str, str] | None = None,
         factory_module: str = "llm_gent.agents.default",
@@ -106,7 +107,8 @@ class AgentService(Service):
         self._agent_name = agent_name
         self._config = config
         self._llm_config = llm_config
-        self._bus = bus
+        self._hub = hub
+        self._inbox = inbox
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
@@ -119,7 +121,7 @@ class AgentService(Service):
         return self._agent_name
 
     def setup(self) -> None:
-        """Create platform, load factory, create and start agent, join the bus and register."""
+        """Create platform, load factory, create and start agent, tell the hub it can be asked."""
         # The run's logger: in a process of its own, the one whose records reach the parent
         self._lg = this_task().lg
         schedule_interval = self._extract_schedule()  # a bad one fails before anything is built
@@ -133,11 +135,12 @@ class AgentService(Service):
             self._runner = ManagedAgentRunner(
                 lg=self._lg,
                 agent=self._agent,
-                bus=self._bus,
+                hub=self._hub,
+                inbox=self._inbox,
                 service=self,
                 schedule_interval=schedule_interval,
             )
-            self._runner.connect()  # ready once registered: the hub can route to it
+            self._runner.connect()  # ready once the hub knows: it can be asked
         except Exception:
             self._release()
             raise
@@ -155,7 +158,7 @@ class AgentService(Service):
         self._close_platform()
 
     def _disconnect_runner(self) -> None:
-        """Unregister and leave the bus, if a runner was made; a failure is logged."""
+        """End the agent's Inbox, if a runner was made; a failure is logged."""
         if self._runner is None:
             return
         try:

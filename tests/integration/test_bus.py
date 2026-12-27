@@ -44,15 +44,13 @@ from llm_gent.bus.transport import (
     ZMQCoordinatorBus,
     ZMQWorkerBus,
 )
-from llm_gent.runtime import AgentRegistry, AgentRunner, Answer, Core
-from llm_gent.runtime.service import spawn_agent
+from llm_gent.runtime import AgentRunner, Answer
 from tests.integration._ports import (
     coordinator_config,
     start_on_free_ports,
     worker_config,
 )
 from tests.integration._zmq import holds, send_until
-from tests.integration.test_hub import _echo_config
 
 
 pytestmark = pytest.mark.integration
@@ -439,56 +437,6 @@ class TestNames:
 
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
         assert (response.success, response.error) == (True, None)
-
-    def test_a_stopped_core_agents_name_stays_with_its_next_holder(self, swarm, serve, test_logger):
-        """The Core's agent has ended before the stop: the name was free for another program's."""
-        agents = AgentRegistry(test_logger)
-        agents.register("a", _echo_config("a", "thread"))
-        core = Core(test_logger, swarm.services, agents, None, swarm.hub, stop_timeout=LIMIT)
-        assert core.start("a").status == "running"
-        swarm.services.remove("a").join()
-        serve(swarm.join(swarm.programs[0], "a")[1], _echo)
-
-        core.stop("a")
-
-        response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
-        assert (response.success, response.error) == (True, None)
-
-    def test_a_name_taken_during_a_core_agents_start_stays_with_its_holder(
-        self, swarm, serve, test_logger, monkeypatch
-    ):
-        """The Core's agent has ended as soon as it ran, before start() has returned."""
-        agents = AgentRegistry(test_logger)
-        agents.register("a", _echo_config("a", "thread"))
-        core = Core(test_logger, swarm.services, agents, None, swarm.hub, stop_timeout=LIMIT)
-
-        def spawn_and_lose(*args: Any, **kwargs: Any) -> None:
-            spawn_agent(*args, **kwargs)
-            swarm.services.remove("a").join()
-            serve(swarm.join(swarm.programs[0], "a")[1], _echo)
-
-        monkeypatch.setattr("llm_gent.runtime.core.spawn_agent", spawn_and_lose)
-        assert core.start("a").status == "running"
-
-        core.stop("a")
-
-        response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
-        assert (response.success, response.error) == (True, None)
-
-    def test_a_core_agent_killed_at_its_stop_is_dropped(self, swarm, test_logger):
-        """It cannot unregister: the Core has the bus fail what waits for it, and free its name."""
-        agents = AgentRegistry(test_logger)
-        agents.register("a", _echo_config("a", "process"))
-        core = Core(test_logger, swarm.services, agents, None, swarm.hub, stop_timeout=0.05)
-        assert core.start("a").status == "running"
-        request = AskRequest(question="hang", stream=True)
-        chunks = swarm.hub.client(HUB).stream("a", request, LIMIT)
-        assert isinstance(next(chunks), AskProgress)
-
-        core.stop("a")
-
-        assert next(chunks).error == "agent a was removed from the bus"
-        swarm.join(swarm.programs[0], "a")
 
     def test_an_agent_leaves_its_own_bus_without_the_hubs_answer(self, swarm):
         """The hub is down: what waits for the agent in its program still fails at once."""

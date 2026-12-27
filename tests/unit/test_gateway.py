@@ -1,12 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Tests for server configuration models.
-
-Note: The AgentGateway class has been replaced by AgentRegistry.
-See test_registry.py for registry tests.
-This file tests configuration models that are still in use.
-"""
+"""Tests for server configuration models."""
 
 import pytest
 
