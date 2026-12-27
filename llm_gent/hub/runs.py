@@ -5,11 +5,41 @@
 
 from __future__ import annotations
 
-from appinfra.runtime import Chan, Scope, Target, this_task
-from appinfra.service import AsyncService
+import asyncio
 
-from ..runtime.link import Run, Up
-from .registry import Registry
+from appinfra.runtime import Chan, Scope, Target, TaskDone, this_task
+from appinfra.service import AsyncService, Services, ServiceTask
+
+from ..runtime.link import Run, RunStarted
+from .registry import AgentEntry, Registry
+
+
+async def follow(
+    task: ServiceTask, entry: AgentEntry, registry: Registry, services: Services
+) -> None:
+    """Follow the agent of ``entry`` from run to run, ``task`` the first, until none comes.
+
+    ``entry.error`` then says how the last one ended, unless the agent was stopped.
+    """
+    while True:
+        with task.ended() as end:
+            done = await end
+        # On a thread: it blocks for as long as a restart is due
+        restarted = await asyncio.to_thread(services.current, entry.id, after=task)
+        if restarted is None:
+            break
+        if registry.get(entry.id) is not entry:
+            return  # the agent was stopped, and this is another one of its name
+        task = restarted
+    if not done.cancelled:
+        entry.error = _how(done)
+
+
+def _how(done: TaskDone) -> str:
+    """How a run that nobody stopped has ended."""
+    if done.error is None:
+        return "the agent's run() has returned"
+    return f"{type(done.error).__name__}: {done.error}"
 
 
 class RunsService(AsyncService):
@@ -23,26 +53,26 @@ class RunsService(AsyncService):
 
     def __init__(self, registry: Registry) -> None:
         self._registry = registry
-        self.chan: Chan[Up] = Chan(None)
+        self.chan: Chan[RunStarted] = Chan(None)
 
     async def run(self) -> None:
-        """Take each run as it comes up, and follow it to its end."""
+        """Accept each run as it starts, and follow it to its end."""
         async with Scope(this_task()) as scope:
-            async for up in self.chan:
-                run = Run(up.name, up.client)
-                if not self._registry.run_started(up.name, run):
-                    up.taken.fail(RuntimeError(f"agent {up.name} is not one of the hub's"))
+            async for msg in self.chan:
+                run = Run(msg.name, msg.client)
+                if not self._registry.run_started(msg.name, run):
+                    msg.accepted.fail(RuntimeError(f"agent {msg.name} is not one of the hub's"))
                     continue
-                scope.spawn(self._follow, up, run, name=f"run-{up.name}", target=Target.LOCAL)
-                up.taken.answer(None)
+                scope.spawn(self._follow, msg, run, name=f"run-{msg.name}", target=Target.LOCAL)
+                msg.accepted.answer(None)
 
-    async def _follow(self, up: Up, run: Run) -> None:
+    async def _follow(self, started: RunStarted, run: Run) -> None:
         """Keep the run's stats until it ends, then fail what still waits for its answer."""
         try:
-            async for stats in up.stats:
-                self._registry.run_reported(up.name, run, stats)
+            async for stats in started.stats:
+                self._registry.run_reported(started.name, run, stats)
         finally:
-            self._registry.run_ended(up.name, run)
+            self._registry.run_ended(started.name, run)
             run.end()
 
     async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's

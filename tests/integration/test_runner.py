@@ -55,7 +55,11 @@ class _OwnLoopAgent:
 def _runner(agent: Any, service: StubService) -> ManagedAgentRunner:
     """A runner of ``agent``, with no hub to tell."""
     return ManagedAgentRunner(
-        lg=this_task().lg, agent=agent, hub=Chan(None), inbox=InboxConfig(), service=service
+        lg=this_task().lg,
+        agent=agent,
+        runs=Chan(None),
+        inbox_config=InboxConfig(),
+        service=service,
     )
 
 

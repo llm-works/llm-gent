@@ -43,7 +43,7 @@ from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
 from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
 from llm_gent.runtime import AgentRunner, Answer
-from llm_gent.runtime.link import Up
+from llm_gent.runtime.link import RunStarted
 from llm_gent.runtime.server import AgentServerConfig
 from llm_gent.runtime.service import spawn_agent
 from tests.integration._ports import (
@@ -236,6 +236,13 @@ class _OwnCycles(_Cycles):
         this_task().stop.wait()
 
 
+class _Returns(_Echo):
+    """An agent whose own loop ends by itself."""
+
+    def run(self) -> None:
+        """Nothing to do."""
+
+
 class _FailsOnItsStop(Agent):
     """An agent whose own loop raises once it is told to stop."""
 
@@ -263,6 +270,7 @@ class Factory(DefaultFactory):
             "never_starts": _NeverStarts,
             "scheduled_cycles": _Cycles,
             "own_cycles": _OwnCycles,
+            "returns": _Returns,
             "echo": _Echo,
         }
         chosen = next((kind for key, kind in kinds.items() if config.get(key)), agent_class)
@@ -332,7 +340,7 @@ def test_a_run_of_an_agent_the_hub_does_not_have_is_refused(hub):
     client = Inbox(InboxConfig()).client()
 
     with pytest.raises(RuntimeError, match="agent ghost is not one of the hub's"):
-        hub._runs.chan.call(lambda taken: Up("ghost", client, Chan(None), taken), 10.0)
+        hub._runs.chan.call(lambda reply: RunStarted("ghost", client, Chan(None), reply), 10.0)
 
 
 class TestAKilledAgent:
@@ -379,6 +387,25 @@ class TestAKilledAgent:
 
         assert hub.registry.get("a") is entry
         assert (entry.agent_type, entry.restart_count) == (AgentType.INJECTED, 1)
+        assert entry.error is None
+
+    def test_its_entry_says_why_once_no_restart_follows(self, hub, monkeypatch):
+        monkeypatch.setattr(hub._config, "max_restarts", 0)
+        entry = hub.start_agent("a", _echo_config("a", "process"))
+
+        self._kill(hub)
+
+        send_until(lambda: None, holds(lambda: entry.error is not None))
+        assert "process exited with code -9" in entry.error
+
+
+def test_the_entry_of_an_agent_that_ended_by_itself_says_so(hub):
+    entry = hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"returns": True}))
+
+    send_until(lambda: None, holds(lambda: entry.error is not None))
+
+    assert entry.error == "the agent's run() has returned"
+    assert entry.health is AgentHealth.UNHEALTHY
 
 
 class TestOfAnotherPrograms:

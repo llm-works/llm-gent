@@ -19,7 +19,7 @@ from appinfra.runtime import Latest
 
 
 class AgentHealth(StrEnum):
-    """Agent health states derived from heartbeat recency."""
+    """Agent health states."""
 
     HEALTHY = "healthy"
     UNHEALTHY = "unhealthy"
@@ -110,12 +110,12 @@ class HeartbeatRegistry(Generic[E]):
         return True
 
     def get_healthy(self) -> list[E]:
-        """Get agents with recent heartbeats."""
+        """Get agents that are alive."""
         with self._lock:
             return [a for a in self._agents.values() if a.is_alive(self._dead_timeout)]
 
     def get_unhealthy(self) -> list[E]:
-        """Get agents that have missed heartbeats but aren't dead yet."""
+        """Get agents that are unhealthy, but not dead."""
         with self._lock:
             return [a for a in self._agents.values() if a.health == AgentHealth.UNHEALTHY]
 

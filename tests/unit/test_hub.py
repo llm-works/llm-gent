@@ -846,7 +846,7 @@ class TestHubSpawnService:
         assert first is not second
         given = mock_svc.call_args.kwargs
         assert given["agent_name"] == "agent-1"
-        assert (given["hub"], given["inbox"]) == (hub._runs.chan, hub._config.inbox)
+        assert (given["runs"], given["inbox_config"]) == (hub._runs.chan, hub._config.inbox)
 
     def test_each_run_after_the_first_counts_as_a_restart(self, hub):
         from appinfra import DotDict
@@ -1011,6 +1011,15 @@ class TestHubGetInsights:
         assert "ticks" in insights[0]
         assert "errors" in insights[0]
         assert "health" in insights[0]
+
+    def test_only_an_external_agent_has_a_last_heartbeat(self, hub):
+        """The hub's own agents send none."""
+        hub.registry.register("own", AgentType.INJECTED)
+        external = hub.registry.register("ext")
+
+        own, ext = (hub.get_insights(name)[0]["last_heartbeat"] for name in ("own", "ext"))
+
+        assert (own, ext) == (None, external.last_heartbeat.isoformat())
 
     def test_get_insights_unknown_agent(self, hub):
         """get_insights returns empty list for unknown agent."""

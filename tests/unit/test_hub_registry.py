@@ -193,6 +193,16 @@ class TestRegistryRuns:
         assert reg.get("a").stats.ticks == 2
         assert reg.get("a").last_run is not None
 
+    def test_a_heartbeat_does_not_change_its_stats(self, reg):
+        """It is another program's, whose agent had the name before and still answers the hub."""
+        run = MagicMock()
+        reg.run_started("a", run)
+        reg.run_reported("a", run, AgentStats(ticks=7))
+
+        assert reg.heartbeat("a", AgentStats(ticks=0)) is False
+
+        assert reg.get("a").stats.ticks == 7
+
     def test_the_next_run_counts_anew(self, reg):
         first = MagicMock()
         reg.run_started("a", first)

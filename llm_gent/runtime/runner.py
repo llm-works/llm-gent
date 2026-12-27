@@ -57,7 +57,7 @@ from ..bus.protocol import (
 from ..bus.transport import HEARTBEAT, ZMQWorkerBus
 from ..core.agent.chat import AskStep, Chat, OnAskStep
 from .handler import Answer, Handler
-from .link import Up
+from .link import RunStarted
 
 
 if TYPE_CHECKING:
@@ -203,7 +203,7 @@ class ManagedAgentRunner(BaseAgentRunner):
 
     Wraps an Agent instance, adapting it to the Handler protocol, and serves
     what the hub asks it over an Inbox of its own, which it gives the hub on
-    ``hub``. Adds scheduled execution via appinfra's Ticker and supports
+    ``runs``. Adds scheduled execution via appinfra's Ticker and supports
     agent-controlled loops via agent.run(). ``service`` is the one the runner
     runs in: its loops end once the service's ``stopping`` is set.
     """
@@ -212,15 +212,15 @@ class ManagedAgentRunner(BaseAgentRunner):
         self,
         lg: Logger,
         agent: RunnableAgent,
-        hub: Chan[Up],
-        inbox: InboxConfig,
+        runs: Chan[RunStarted],
+        inbox_config: InboxConfig,
         service: Service,
         schedule_interval: float | None = None,
     ) -> None:
         super().__init__(lg=lg, agent_id=agent.name, handler=_AgentHandler(agent))
         self._agent = agent
-        self._hub = hub
-        self._inbox = Inbox(inbox)
+        self._runs = runs
+        self._inbox = Inbox(inbox_config)
         self._stats: Chan[AgentStats] = Chan(None)  # the hub takes its close for the run's end
         self._service = service
         self._serve_error: Exception | None = None  # why request serving failed, for the run
@@ -245,10 +245,10 @@ class ManagedAgentRunner(BaseAgentRunner):
         if not self._running:  # given up on, perhaps: the name may be another start's by now
             raise StoppedError(f"agent {self._agent_id} was stopped as it started")
 
-        def up(taken: ChanReply[None]) -> Up:
-            return Up(self._agent_id, self._inbox.client(), self._stats, taken)
+        def started(accepted: ChanReply[None]) -> RunStarted:
+            return RunStarted(self._agent_id, self._inbox.client(), self._stats, accepted)
 
-        self._hub.call(up, stop=self._stop)
+        self._runs.call(started, stop=self._stop)
 
     def serve(self) -> None:
         """Serve and run the agent until stopped: the service's run.

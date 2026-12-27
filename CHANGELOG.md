@@ -83,10 +83,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AgentRegistry`, `AgentHandle`, `AgentInfo`, `State` (and its alias `AgentState`) and
   `server.create_app`.
 - Breaking: an injected agent is not on the bus: the hub asks it through an appinfra `Inbox` of its
-  own (`HubConfig.inbox` sets its limits), so other programs cannot ask it or see it join or leave.
-  `ManagedAgentRunner` and `AgentService` take `hub` and `inbox`.
-- An injected agent is healthy while it can be asked, not by heartbeats; one that is not restarted
-  any more stays listed, unhealthy, until it is stopped.
+  own, so other programs cannot ask it or see it join or leave. `HubConfig.inbox` sets its limits:
+  by default 100 unanswered requests, one more is refused. `ManagedAgentRunner` and `AgentService`
+  take `runs` and `inbox_config`; the runner has no `relay()`.
+- An injected agent is healthy while it can be asked, not by heartbeats (`Hub.get_insights()` has
+  None as its `last_heartbeat`); one that is not restarted any more stays listed, unhealthy, until
+  it is stopped, and its `error` says how it ended.
 - Breaking: an agent with its own `run_once()` calls `_count_cycle()` for each cycle it completes,
   in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
@@ -132,7 +134,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: `Hub.stop_agent` raises `KeyError` for an unknown agent, also for one already stopped;
   `POST /agents/{name}/stop` answers 404 for it, before 200.
 - Breaking: an agent's name is its own until it unregisters or its program has gone: another
-  program's registration under it fails, as does one under the name `hub`.
+  program's registration under it fails, as does one under the name `hub`. `Registry.claim()`
+  replaces `register_or_merge()`: it returns None if the name is taken.
 - Breaking: a bus is spawned on a `Services`, the hub's after `bind()`, and runs once; `start()` and
   `stop()` are removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`,
   `remove_agent_transport()` (now `forget(bus.holder(name))`), `set_route_validator()` and
@@ -144,7 +147,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its requests and the broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from
   `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()` and
   `publish_heartbeat()`.
-- Breaking: a runner's `relay()` returns the other agent's own response; `RelayRequest` and
+- Breaking: `AgentRunner.relay()` returns the other agent's own response; `RelayRequest` and
   `RelayResponse` are removed.
 - Breaking: join and leave notices go out on the topic `membership`, for other programs, no longer
   to every agent.

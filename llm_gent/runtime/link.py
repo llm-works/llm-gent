@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from appinfra.runtime import (
+    BacklogError,
     Chan,
     ChanClosedError,
     ChanReply,
@@ -21,17 +22,17 @@ from ..bus.protocol import AgentStats, Request, Response
 
 
 @dataclass
-class Up:
+class RunStarted:
     """What a run of agent ``name`` tells the hub once it can be asked, through ``client``.
 
     ``stats`` brings its stats as they change; it closes as the run ends, or its process dies.
-    The hub answers ``taken``.
+    The hub answers ``accepted``.
     """
 
     name: str
     client: InboxClient
     stats: Chan[AgentStats]
-    taken: ChanReply[None]
+    accepted: ChanReply[None]
 
 
 class Run:
@@ -47,7 +48,9 @@ class Run:
         self._over.set()
 
     def stream(self, request: Request, timeout: float) -> Iterator[Response]:
-        """Send ``request``; its reply chunk by chunk, a failed response if the run ends first.
+        """Send ``request``; its reply chunk by chunk.
+
+        The last is a failed response if the run ends first, or the chunks are read too slowly.
 
         Raises:
             TimeoutError: No chunk came within ``timeout`` seconds.
@@ -57,3 +60,5 @@ class Run:
             yield from self._client.stream(request, timeout, stop=self._over)
         except (StoppedError, ChanClosedError):
             yield Response(id=request.id, success=False, error=f"agent {self._name} has stopped")
+        except BacklogError as e:
+            yield Response(id=request.id, success=False, error=str(e))

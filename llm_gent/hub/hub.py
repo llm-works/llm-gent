@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import InboxConfig, Runtime
+from appinfra.runtime import InboxConfig, Runtime, Target
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -50,7 +50,7 @@ from ..runtime.handler import Answer, answer
 from ..runtime.service import AgentService, spawn_agent, stop_agent, target_of
 from .heartbeat import HeartbeatService
 from .registry import AgentEntry, AgentType, Registry
-from .runs import RunsService
+from .runs import RunsService, follow
 
 
 if TYPE_CHECKING:
@@ -66,7 +66,9 @@ class HubConfig:
     """Configuration for the swarm hub."""
 
     bus: CoordinatorBusConfig = field(default_factory=CoordinatorBusConfig)
-    # Of each injected agent's Inbox: how many requests may wait for its answer, for one
+    # Limits of each injected agent's Inbox: by default 100 unanswered requests, one more is
+    # refused (max_pending); a streamed answer read too slowly is cut off (max_unread).
+    # response_timeout has no effect: every call of the hub has a timeout of its own
     inbox: InboxConfig = field(default_factory=InboxConfig)
     dead_timeout: float = 90.0
     health_check_interval: float = 30.0
@@ -285,12 +287,15 @@ class Hub:
 
         self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
-            self._spawn_service(name, config, llm_config, learn_config)
+            task = self._spawn_service(name, config, llm_config, learn_config)
         except Exception:
             if self._injected.get(name) is start:  # else a signal's stop() here gave it up
                 self._registry.unregister(name)
                 del self._injected[name]  # last: the name is another program's to take from here
             raise
+        # It ends by itself, once the agent is stopped or not restarted any more
+        followed = (task, entry, self._registry, self._started_services())
+        self._runtime.spawn(follow, *followed, name=f"follow-{name}", target=Target.LOCAL)
         return entry
 
     def _turn(self, name: str) -> threading.RLock:
@@ -325,8 +330,8 @@ class Hub:
                 agent_name=name,
                 config=config,
                 llm_config=llm_config or self._llm_config,
-                hub=self._runs.chan,
-                inbox=self._config.inbox,
+                runs=self._runs.chan,
+                inbox_config=self._config.inbox,
                 learn_config=learn_config or self._learn_config,
                 variables=self._variables,
                 factory_module=config.get("module", self._factory_module),
@@ -585,18 +590,20 @@ class Hub:
         """Get available insights for an agent from registry data.
 
         Returns stats and health information since full agent-side
-        insights (recent results) are not yet available.
+        insights (recent results) are not yet available. An injected agent
+        sends no heartbeats: its ``last_heartbeat`` is None.
         """
         entry = self._registry.get(name)
         if entry is None:
             return []
+        sends_heartbeats = entry.agent_type is AgentType.EXTERNAL
         return [
             {
                 "type": "stats",
                 "ticks": entry.stats.ticks,
                 "errors": entry.stats.errors,
                 "health": entry.health.value,
-                "last_heartbeat": entry.last_heartbeat.isoformat(),
+                "last_heartbeat": entry.last_heartbeat.isoformat() if sends_heartbeats else None,
                 "last_run": entry.last_run.isoformat() if entry.last_run else None,
                 "restart_count": entry.restart_count,
             }

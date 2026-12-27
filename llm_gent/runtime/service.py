@@ -25,7 +25,7 @@ from appinfra.service import (
 
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
-from .link import Up
+from .link import RunStarted
 from .runner import ManagedAgentRunner
 
 
@@ -82,8 +82,8 @@ def stop_agent(services: Services, name: str, timeout: float) -> None:
 class AgentService(Service):
     """Wraps agent creation and execution as an appinfra Service.
 
-    ``hub`` is where a run tells the hub that it can be asked, over an Inbox with the limits
-    of ``inbox``.
+    ``runs`` is where a run tells the hub that it can be asked, over an Inbox with the limits
+    of ``inbox_config``.
 
     Lifecycle:
     - setup(): Create platform, factory, agent, start agent, tell the hub (ready once it knows)
@@ -97,8 +97,8 @@ class AgentService(Service):
         agent_name: str,
         config: DotDict,
         llm_config: Any,
-        hub: Chan[Up],
-        inbox: InboxConfig,
+        runs: Chan[RunStarted],
+        inbox_config: InboxConfig,
         learn_config: Any | None = None,
         variables: dict[str, str] | None = None,
         factory_module: str = "llm_gent.agents.default",
@@ -107,8 +107,8 @@ class AgentService(Service):
         self._agent_name = agent_name
         self._config = config
         self._llm_config = llm_config
-        self._hub = hub
-        self._inbox = inbox
+        self._runs = runs
+        self._inbox_config = inbox_config
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
@@ -135,8 +135,8 @@ class AgentService(Service):
             self._runner = ManagedAgentRunner(
                 lg=self._lg,
                 agent=self._agent,
-                hub=self._hub,
-                inbox=self._inbox,
+                runs=self._runs,
+                inbox_config=self._inbox_config,
                 service=self,
                 schedule_interval=schedule_interval,
             )

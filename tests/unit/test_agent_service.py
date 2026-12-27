@@ -49,7 +49,7 @@ def llm_config():
 @pytest.fixture
 def link():
     """What the service is given for its hub to reach the agent."""
-    return {"hub": MagicMock(), "inbox": MagicMock()}
+    return {"runs": MagicMock(), "inbox_config": MagicMock()}
 
 
 @pytest.fixture
@@ -86,7 +86,7 @@ class TestInit:
         assert svc._agent_name == "my-agent"
         assert svc._config is cfg
         assert svc._llm_config is llm_config
-        assert (svc._hub, svc._inbox) == (link["hub"], link["inbox"])
+        assert (svc._runs, svc._inbox_config) == (link["runs"], link["inbox_config"])
         assert svc._learn_config == "lc"
         assert svc._variables == {"v": "1"}
         assert svc._factory_module == "my.module"
@@ -163,7 +163,7 @@ class TestSetup:
 
         given = mock_runner_cls.call_args.kwargs
         assert given["service"] is service
-        assert (given["hub"], given["inbox"]) == (service._hub, service._inbox)
+        assert (given["runs"], given["inbox_config"]) == (service._runs, service._inbox_config)
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")

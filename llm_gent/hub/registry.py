@@ -44,7 +44,7 @@ class AgentEntry(AgentRecord):
 
     # Lifecycle
     restart_count: int = 0
-    error: str | None = None
+    error: str | None = None  # how an injected agent ended that is not restarted any more
     run: Run | None = None  # an injected agent's, while it can be asked
 
     # Timeout for health derivation (seconds without heartbeat before dead).
@@ -137,7 +137,6 @@ class Registry(HeartbeatRegistry[AgentEntry]):
                 return False
             entry.run = run
             entry.stats = AgentStats()  # it counts anew
-            entry.last_heartbeat = datetime.now(UTC)
             return True
 
     def run_reported(self, agent_id: str, run: Run, stats: AgentStats) -> None:
@@ -145,7 +144,7 @@ class Registry(HeartbeatRegistry[AgentEntry]):
         with self._lock:
             entry = self._agents.get(agent_id)
             if entry is not None and entry.run is run:
-                self._heard(entry, stats)
+                self._keep_stats(entry, stats)
 
     def run_ended(self, agent_id: str, run: Run) -> None:
         """An injected agent can be asked through ``run`` no more."""
@@ -160,22 +159,21 @@ class Registry(HeartbeatRegistry[AgentEntry]):
             return self._agents.get(agent_id)
 
     def heartbeat(self, agent_id: str, stats: AgentStats | None = None) -> bool:
-        """Update heartbeat timestamp and optional stats. Returns False if unknown."""
+        """An external agent has sent a heartbeat; False if none of that name is registered."""
         with self._lock:
             entry = self._agents.get(agent_id)
-            if entry is None:
+            if entry is None or entry.agent_type is AgentType.INJECTED:
                 return False
-            self._heard(entry, stats)
+            entry.last_heartbeat = datetime.now(UTC)
+            if stats is not None:
+                self._keep_stats(entry, stats)
             return True
 
-    def _heard(self, entry: AgentEntry, stats: AgentStats | None) -> None:
-        """The agent of ``entry`` is there, with ``stats`` if any; the caller holds the lock."""
-        now = datetime.now(UTC)
-        entry.last_heartbeat = now
-        if stats is not None:
-            if stats.ticks > entry.stats.ticks:
-                entry.last_run = now
-            entry.stats = stats
+    def _keep_stats(self, entry: AgentEntry, stats: AgentStats) -> None:
+        """Take over an agent's ``stats``; the caller holds the lock."""
+        if stats.ticks > entry.stats.ticks:
+            entry.last_run = datetime.now(UTC)
+        entry.stats = stats
 
     def list_agents(self) -> list[AgentEntry]:
         """Get all registered agents."""

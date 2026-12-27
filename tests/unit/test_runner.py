@@ -120,7 +120,7 @@ class StubService(Service):
 
 def _managed(agent: Any, **kwargs: Any) -> ManagedAgentRunner:
     """A ManagedAgentRunner of ``agent`` whose hub is a mock; ``kwargs`` override its arguments."""
-    defaults = {"hub": MagicMock(), "inbox": InboxConfig(), "service": StubService()}
+    defaults = {"runs": MagicMock(), "inbox_config": InboxConfig(), "service": StubService()}
     return ManagedAgentRunner(lg=MagicMock(), agent=agent, **(defaults | kwargs))
 
 
@@ -745,11 +745,12 @@ class TestManagedLifecycle:
     def test_connect_tells_the_hub_how_to_ask_the_agent(self, managed_runner):
         managed_runner.connect()
 
-        make = managed_runner._hub.call.call_args.args[0]
-        up = make(taken := MagicMock())
-        assert (up.name, up.stats, up.taken) == ("test-agent", managed_runner._stats, taken)
-        assert isinstance(up.client, InboxClient)
-        assert managed_runner._hub.call.call_args.kwargs == {"stop": managed_runner._stop}
+        make = managed_runner._runs.call.call_args.args[0]
+        msg = make(accepted := MagicMock())
+        assert (msg.name, msg.accepted) == ("test-agent", accepted)
+        assert msg.stats is managed_runner._stats
+        assert isinstance(msg.client, InboxClient)
+        assert managed_runner._runs.call.call_args.kwargs == {"stop": managed_runner._stop}
 
     def test_a_run_stopped_meanwhile_does_not_tell_the_hub(self, managed_runner):
         """The hub may have given up on it, and have another start's run by now."""
@@ -758,7 +759,7 @@ class TestManagedLifecycle:
         with pytest.raises(StoppedError, match="agent test-agent was stopped as it started"):
             managed_runner.connect()
 
-        managed_runner._hub.call.assert_not_called()
+        managed_runner._runs.call.assert_not_called()
 
     def test_serve_runs_the_loop_and_reports_cycles_meanwhile(
         self, managed_runner, task, scope_cls
@@ -793,7 +794,9 @@ class TestManagedLifecycle:
 
         managed_runner.disconnect()
 
-        assert list(managed_runner._stats) == [AgentStats(ticks=3)]
+        assert managed_runner._stats.recv(0) == AgentStats(ticks=3)
+        with pytest.raises(ChanClosedError):
+            managed_runner._stats.recv(0)
         mock_agent.stop.assert_called_once_with()
 
     def test_each_cycle_is_reported(self, managed_runner, mock_agent):
@@ -805,7 +808,7 @@ class TestManagedLifecycle:
             reporting = asyncio.create_task(managed_runner._report())
             for cycles in (1, 2):
                 mock_agent.cycles.set(cycles)
-                ticks.append((await managed_runner._stats.arecv()).ticks)
+                ticks.append((await managed_runner._stats.arecv(5.0)).ticks)
             reporting.cancel()
             return ticks
 

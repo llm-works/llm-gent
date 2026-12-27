@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""The hub's heartbeat: a HeartbeatRequest broadcast to every agent at an interval."""
+"""The hub's heartbeat: a HeartbeatRequest broadcast to other programs' agents at an interval."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from ..bus.transport import ZMQCoordinatorBus
 
 
 class HeartbeatService(ScheduledService):
-    """Broadcasts a HeartbeatRequest every ``interval`` seconds; agents answer with their stats."""
+    """Broadcasts a HeartbeatRequest every ``interval`` seconds, answered with an agent's stats."""
 
     NAME = "hub-heartbeat"
 
