@@ -475,6 +475,21 @@ class TestNames:
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
         assert (response.success, response.error) == (True, None)
 
+    def test_a_core_agent_killed_at_its_stop_is_dropped(self, swarm, test_logger):
+        """It cannot unregister: the Core has the bus fail what waits for it, and free its name."""
+        agents = AgentRegistry(test_logger)
+        agents.register("a", _echo_config("a", "process"))
+        core = Core(test_logger, swarm.services, agents, None, swarm.hub, stop_timeout=0.05)
+        assert core.start("a").status == "running"
+        request = AskRequest(question="hang", stream=True)
+        chunks = swarm.hub.client(HUB).stream("a", request, LIMIT)
+        assert isinstance(next(chunks), AskProgress)
+
+        core.stop("a")
+
+        assert next(chunks).error == "agent a was removed from the bus"
+        swarm.join(swarm.programs[0], "a")
+
     def test_an_agent_leaves_its_own_bus_without_the_hubs_answer(self, swarm):
         """The hub is down: what waits for the agent in its program still fails at once."""
         agent, inbox = swarm.join(swarm.programs[0], "a")
