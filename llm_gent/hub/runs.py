@@ -19,7 +19,7 @@ async def follow(
 ) -> None:
     """Follow the agent of ``entry`` from run to run, ``task`` the first, until none comes.
 
-    ``entry.error`` then says how the last one ended, unless the agent was stopped.
+    ``entry.error`` then says how the last one ended, unless a stop ended it.
     """
     while True:
         with task.ended() as end:
