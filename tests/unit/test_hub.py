@@ -569,6 +569,16 @@ class TestHubStopExtended:
         # Warning logged for the failing agent
         lg.warning.assert_called()
 
+    def test_stop_logs_no_error_for_an_agent_that_has_gone_meanwhile(self, hub, lg):
+        """Its start, ended by the stop, has given its name up on another thread."""
+        hub._injected.update({"a": object(), "b": object()})
+        hub._bus.forget.side_effect = lambda _: hub._injected.pop("b", None)  # as "a" is cleaned up
+
+        hub.stop()
+
+        assert hub._injected == {}
+        lg.warning.assert_not_called()
+
 
 class TestBroadcastErrorPaths:
     """Tests for _broadcast_shutdown and _publish_membership error paths."""

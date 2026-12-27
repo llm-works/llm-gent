@@ -166,6 +166,8 @@ class Hub:
         for name in list(self._injected):
             try:
                 self.stop_agent(name)  # its service has ended: cleanup only
+            except KeyError:
+                pass  # gone since: its start failed, or another stop has ended it
             except Exception as e:
                 self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
 

@@ -361,16 +361,19 @@ class TestOverlappingStartsAndStops:
 
     def test_two_stops_then_a_restart(self, threads, hub, monkeypatch):
         """Both stops are called before the restart, so its agent stays."""
-        stops, turn = queue.Queue[str](), hub._turn
+        both, turn = threading.Barrier(2), hub._turn
+
+        def together(name: str) -> Any:
+            both.wait(10.0)  # each has seen which start it is to end
+            return turn(name)
+
         for _ in range(self.REPEATS):
             hub.start_agent("a", _echo_config("a", "thread"))
 
             with monkeypatch.context() as patched:
-                patched.setattr(hub, "_turn", lambda name: stops.put(name) or turn(name))
+                patched.setattr(hub, "_turn", together)
                 second = threads.submit(hub.stop_agent, "a")
                 hub.stop_agent("a")
-                for _ in range(2):
-                    stops.get(timeout=10.0)  # each has seen which start it is to end
             hub.start_agent("a", _echo_config("a", "thread"))
 
             second.result(10.0)
