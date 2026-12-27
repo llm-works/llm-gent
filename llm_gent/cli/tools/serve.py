@@ -7,18 +7,17 @@ from __future__ import annotations
 
 import argparse
 import signal
-from collections.abc import Callable, Iterator
-from queue import Empty
+from collections.abc import Callable, Generator, Hashable
+from contextlib import closing
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.app.fastapi import ServerBuilder
+from appinfra.app.fastapi import Lazy, Server, ServerBuilder
 from appinfra.app.tools import Tool, ToolConfig
+from appinfra.runtime import Inbox
 
 
 if TYPE_CHECKING:
-    from multiprocessing.queues import Queue
-
     from ...bus.protocol import Response as BusResponse
     from ...core.traits.builtin.memory import MemoryConfig
     from ...hub import Hub, HubConfig
@@ -114,20 +113,11 @@ class ServeTool(Tool):
         """Create and configure the swarm hub."""
         from appinfra import DotDict
 
-        from ...bus.transport import WorkerBusConfig
         from ...hub import Hub
-
-        hub_yaml = config.hub
-        bus_config = WorkerBusConfig(
-            router_port=hub_yaml.router_port,
-            pub_port=hub_yaml.pub_port,
-            sub_port=hub_yaml.sub_port,
-        )
 
         return Hub(
             lg=self.lg,
-            config=self._hub_config(hub_yaml),
-            bus_config=bus_config,
+            config=self._hub_config(config.hub),
             llm_config=DotDict(config.llm),
             learn_config=learn_config,
             variables=self._parse_env_vars(),
@@ -188,7 +178,8 @@ class ServeTool(Tool):
             def is_shutdown() -> bool:
                 return shutdown_state["requested"] or not server.is_running
 
-            self._ipc_loop(hub, server.request_queue, server.response_queue, is_shutdown)
+            assert server.inbox is not None  # as _build_server() gives it IPC
+            self._ipc_loop(hub, server.inbox, is_shutdown)
         finally:
             server.stop()
             do_shutdown()
@@ -203,61 +194,59 @@ class ServeTool(Tool):
         signal.signal(signal.SIGTERM, shutdown_handler)
         signal.signal(signal.SIGINT, shutdown_handler)
 
-    def _build_server(self, config: AgentServerConfig) -> Any:
-        """Build the FastAPI server with subprocess mode and IPC; its queues are the server's.
+    def _build_server(self, config: AgentServerConfig) -> Server:
+        """Build the FastAPI server with subprocess mode and IPC; its inbox takes the requests.
 
         The routes are built in the server's process (``Lazy``): a FastAPI router does not pickle.
         """
-        from appinfra.app.fastapi import Lazy
-        from appinfra.app.fastapi.runtime.server import Server
-
-        server: Server = (
+        bus = config.hub.model_dump(include={"router_port", "pub_port", "sub_port"})
+        return (
             ServerBuilder(self.lg, "agent-gateway")
             .with_config(config.server)
             .subprocess.with_ipc()
             .with_response_timeout(config.server.response_timeout)
             .done()
             .routes.with_router(Lazy("llm_gent.runtime.server.management:create_management_routes"))
+            .with_router(Lazy("llm_gent.runtime.server.management:create_bus_routes", bus))
             .done()
             .uvicorn.with_config(config.server.uvicorn)
             .done()
             .build()
         )
-        return server
 
     def _ipc_loop(
         self,
         hub: Hub,
-        request_q: Queue[Any],
-        response_q: Queue[Any],
+        inbox: Inbox,
         is_shutdown: Callable[[], bool],
         poll_timeout: float = 0.1,
     ) -> None:
-        """Process IPC requests from FastAPI subprocess."""
-        from ...runtime.server.protocol.management import AskAgentRequest
+        """Answer the FastAPI subprocess's requests until shutdown."""
+        from ...runtime.server.protocol.base import Response
 
         while not is_shutdown():
-            request = None
             try:
-                request = request_q.get(timeout=poll_timeout)
-                if isinstance(request, AskAgentRequest):
-                    for chunk in _forward(hub, request):
-                        response_q.put(chunk)
-                else:
-                    response_q.put(self._handle_request(hub, request))
-            except Empty:
-                pass
-            except Exception:
-                self.lg.exception("IPC processing error")
-                if request is not None:
-                    from ...runtime.server.protocol.base import Response
+                key, request = inbox.recv(poll_timeout)
+            except TimeoutError:
+                continue
+            try:
+                self._answer(hub, inbox, key, request)
+            except Exception as e:
+                self.lg.error("IPC request failed", extra={"exception": e})
+                error = "Internal server error"
+                inbox.reply(key, Response(id=request.id, success=False, error=error))
 
-                    error_resp = Response(
-                        id=getattr(request, "id", "unknown"),
-                        success=False,
-                        error="Internal server error",
-                    )
-                    response_q.put(error_resp)
+    def _answer(self, hub: Hub, inbox: Inbox, key: Hashable, request: Request) -> None:
+        """Answer one request: an ask with the agent's reply, chunk by chunk."""
+        from ...runtime.server.protocol.management import AskAgentRequest
+
+        if not isinstance(request, AskAgentRequest):
+            inbox.reply(key, self._handle_request(hub, request))
+            return
+        with closing(_forward(hub, request)) as chunks:
+            for chunk in chunks:
+                if not inbox.reply(key, chunk, final=getattr(chunk, "is_final", True)):
+                    return  # its caller has left
 
     def _get_ipc_handlers(self) -> dict[str, Callable[..., Response]]:
         """Get mapping of message types to handlers."""
@@ -443,7 +432,7 @@ class ServeTool(Tool):
             config.server.port = self.args.port
 
 
-def _forward(hub: Hub, req: AskAgentRequest) -> Iterator[BusResponse]:
+def _forward(hub: Hub, req: AskAgentRequest) -> Generator[BusResponse]:
     """The agent's reply to the ask ``req`` carries, chunk by chunk, as the bus delivers it.
 
     A failure to get the reply (no such agent, a timeout) is its last chunk.

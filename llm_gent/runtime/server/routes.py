@@ -32,13 +32,13 @@ from .protocol.v1 import (
 async def _health(request: Request) -> HealthResponse:
     """Health check endpoint."""
     req = HealthRequest(id=str(uuid4()))
-    response = await request.app.state.ipc_channel.submit(req.id, req)
+    response = await request.app.state.ipc_channel.submit(req)
     return cast(HealthResponse, response)
 
 
 async def _complete(body: CompleteRequest, request: Request) -> CompleteResponse:
     """Generate a completion from the agent."""
-    response = await request.app.state.ipc_channel.submit(body.id, body)
+    response = await request.app.state.ipc_channel.submit(body)
     resp = cast(CompleteResponse, response)
     if not resp.success:
         raise HTTPException(status_code=500, detail=resp.error)
@@ -47,7 +47,7 @@ async def _complete(body: CompleteRequest, request: Request) -> CompleteResponse
 
 async def _remember(body: RememberRequest, request: Request) -> RememberResponse:
     """Store a fact in agent memory."""
-    response = await request.app.state.ipc_channel.submit(body.id, body)
+    response = await request.app.state.ipc_channel.submit(body)
     resp = cast(RememberResponse, response)
     if not resp.success:
         raise HTTPException(status_code=500, detail=resp.error)
@@ -60,7 +60,7 @@ async def _forget(
 ) -> ForgetResponse:
     """Delete a fact from agent memory."""
     req = ForgetRequest(id=str(uuid4()), fact_id=fact_id)
-    response = await request.app.state.ipc_channel.submit(req.id, req)
+    response = await request.app.state.ipc_channel.submit(req)
     resp = cast(ForgetResponse, response)
     if not resp.success:
         if resp.error and "not found" in resp.error.lower():
@@ -71,7 +71,7 @@ async def _forget(
 
 async def _recall(body: RecallRequest, request: Request) -> RecallResponse:
     """Search facts by semantic similarity."""
-    response = await request.app.state.ipc_channel.submit(body.id, body)
+    response = await request.app.state.ipc_channel.submit(body)
     resp = cast(RecallResponse, response)
     if not resp.success:
         if resp.error and "embedder" in resp.error.lower():
@@ -82,7 +82,7 @@ async def _recall(body: RecallRequest, request: Request) -> RecallResponse:
 
 async def _feedback(body: FeedbackRequest, request: Request) -> FeedbackResponse:
     """Record feedback on a response."""
-    response = await request.app.state.ipc_channel.submit(body.id, body)
+    response = await request.app.state.ipc_channel.submit(body)
     resp = cast(FeedbackResponse, response)
     if not resp.success:
         if resp.error and "unknown response_id" in resp.error.lower():

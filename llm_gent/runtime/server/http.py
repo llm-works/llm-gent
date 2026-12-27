@@ -4,21 +4,21 @@
 """HTTP server for agent communication using FastAPI.
 
 Uses appinfra's subprocess + IPC pattern: FastAPI runs in a subprocess,
-handlers forward requests to main process via queues.
+handlers forward requests to the main process, which takes them from an inbox.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from appinfra.log import Logger
+from appinfra.runtime import Inbox
 
 
 if TYPE_CHECKING:
-    from multiprocessing.queues import Queue
-
+    from appinfra.app.fastapi import Server
     from fastapi import APIRouter
 
 
@@ -51,12 +51,12 @@ class HTTPServer:
     """HTTP server for agent communication.
 
     Uses appinfra's FastAPI framework with subprocess isolation.
-    FastAPI runs in a subprocess, handlers forward requests to main process
-    via IPC queues for processing.
+    FastAPI runs in a subprocess, handlers forward requests to the inbox of
+    the main process for processing.
 
     Architecture:
-        HTTP Request -> FastAPI subprocess -> request_q -> Main process
-        HTTP Response <- FastAPI subprocess <- response_q <- Main process
+        HTTP Request -> FastAPI subprocess -> inbox -> Main process
+        HTTP Response <- FastAPI subprocess <- inbox.reply() <- Main process
 
     Usage:
         def create_routes() -> APIRouter:
@@ -67,11 +67,9 @@ class HTTPServer:
         server = HTTPServer(lg, HTTPServerConfig(port=8080), create_routes)
         server.start()  # Non-blocking: returns once the subprocess serves
 
-        # Main process reads requests and sends responses; the queues exist once started
-        while running:
-            request = server.request_queue.get(timeout=0.1)
-            response = handle(request)
-            server.response_queue.put(response)
+        # Main process answers each request by its key; the inbox exists once started
+        for key, request in server.inbox:
+            server.inbox.reply(key, handle(request))
 
         server.stop()
     """
@@ -87,12 +85,13 @@ class HTTPServer:
         Args:
             lg: Logger instance.
             config: Server configuration.
-            router_factory: Function that creates the APIRouter for this server.
+            router_factory: Function that creates the APIRouter for this server. The
+                subprocess calls it, so it has to pickle, as a module's function does.
         """
         self._lg = lg
         self._config = config
         self._router_factory = router_factory
-        self._server: Any = None  # appinfra.app.fastapi.Server (external type)
+        self._server: Server | None = None
 
     @property
     def config(self) -> HTTPServerConfig:
@@ -100,29 +99,20 @@ class HTTPServer:
         return self._config
 
     @property
-    def request_queue(self) -> Queue[Any]:
-        """Queue for receiving requests from FastAPI subprocess.
+    def inbox(self) -> Inbox:
+        """The FastAPI subprocess's requests, each answered by its key.
 
         Raises:
             RuntimeError: The server is not started.
         """
-        queue: Queue[Any] = self._started().request_queue
-        return queue
-
-    @property
-    def response_queue(self) -> Queue[Any]:
-        """Queue for sending responses to FastAPI subprocess.
-
-        Raises:
-            RuntimeError: The server is not started.
-        """
-        queue: Queue[Any] = self._started().response_queue
-        return queue
+        if self._server is None or self._server.inbox is None:
+            raise RuntimeError("HTTP server not started")
+        return self._server.inbox
 
     @property
     def is_running(self) -> bool:
         """Check if server subprocess is running."""
-        return self._server is not None and bool(self._server.is_running)
+        return self._server is not None and self._server.is_running
 
     def start(self) -> None:
         """Start the server in its subprocess; returns once it serves."""
@@ -135,17 +125,12 @@ class HTTPServer:
             self._server.stop()
             self._server = None
 
-    def _started(self) -> Any:
-        """The appinfra server, once :meth:`start` has built it."""
-        if self._server is None:
-            raise RuntimeError("HTTP server not started")
-        return self._server
+    def _build_server(self) -> Server:
+        """Build the FastAPI server with subprocess mode.
 
-    def _build_server(self) -> Any:
-        """Build the FastAPI server with subprocess mode."""
-        from appinfra.app.fastapi import ServerBuilder
-
-        router = self._router_factory()
+        The subprocess calls the router factory (``Lazy``): a FastAPI router does not pickle.
+        """
+        from appinfra.app.fastapi import Lazy, ServerBuilder
 
         return (
             ServerBuilder(self._lg, self._config.title)
@@ -154,12 +139,12 @@ class HTTPServer:
             .with_title(self._config.title)
             .with_description(self._config.description)
             .with_version(self._config.version)
+            .with_auto_restart(self._config.auto_restart)
+            .with_max_restarts(self._config.max_restarts)
             .subprocess.with_ipc()
             .with_response_timeout(self._config.response_timeout)
-            .with_auto_restart(enabled=self._config.auto_restart)
-            .with_max_restarts(self._config.max_restarts)
             .done()
-            .routes.with_router(router)
+            .routes.with_router(Lazy("operator:call", self._router_factory))
             .done()
             .build()
         )

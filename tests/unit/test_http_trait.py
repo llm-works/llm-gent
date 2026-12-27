@@ -95,19 +95,18 @@ class TestHTTPServer:
         assert server.config == config
         assert not server.is_running
 
-    def test_queues_are_the_started_servers(self):
-        """The IPC queues are the ones the appinfra server makes; none before start()."""
+    def test_the_inbox_is_the_started_servers(self):
+        """The one the appinfra server makes; none before start()."""
         server = HTTPServer(MagicMock(), HTTPServerConfig(), MagicMock())
         with pytest.raises(RuntimeError, match="not started"):
-            _ = server.request_queue
+            _ = server.inbox
 
         built = MagicMock()
         with patch.object(server, "_build_server", return_value=built):
             server.start()
 
         built.start_subprocess.assert_called_once_with()
-        assert server.request_queue is built.request_queue
-        assert server.response_queue is built.response_queue
+        assert server.inbox is built.inbox
 
 
 class TestHTTPTrait:
@@ -158,6 +157,18 @@ class TestHTTPTrait:
         trait = HTTPTrait(mock_agent)
 
         assert not trait.is_running
+
+    def test_routes_bound_to_the_agent_are_refused(self):
+        """The server's process calls create_routes: the agent would have to go there with it."""
+
+        class RoutesOfItsOwn:
+            name, lg = "a", MagicMock()
+
+            def create_routes(self) -> None:
+                """Never called."""
+
+        with pytest.raises(TypeError, match=r"RoutesOfItsOwn\.create_routes has to be a static"):
+            HTTPTrait(RoutesOfItsOwn())  # type: ignore[arg-type]
 
 
 class TestHTTPTraitOwnership:
@@ -601,8 +612,8 @@ class TestHTTPTraitLifecycle:
         mock_builder.subprocess = MagicMock()
         mock_builder.subprocess.with_ipc.return_value = mock_builder.subprocess
         mock_builder.subprocess.with_response_timeout.return_value = mock_builder.subprocess
-        mock_builder.subprocess.with_auto_restart.return_value = mock_builder.subprocess
-        mock_builder.subprocess.with_max_restarts.return_value = mock_builder.subprocess
+        mock_builder.with_auto_restart.return_value = mock_builder
+        mock_builder.with_max_restarts.return_value = mock_builder
         mock_builder.subprocess.done.return_value = mock_builder
         mock_builder.routes = MagicMock()
         mock_builder.routes.with_router.return_value = mock_builder.routes
@@ -633,8 +644,8 @@ class TestHTTPTraitLifecycle:
         mock_builder.subprocess = MagicMock()
         mock_builder.subprocess.with_ipc.return_value = mock_builder.subprocess
         mock_builder.subprocess.with_response_timeout.return_value = mock_builder.subprocess
-        mock_builder.subprocess.with_auto_restart.return_value = mock_builder.subprocess
-        mock_builder.subprocess.with_max_restarts.return_value = mock_builder.subprocess
+        mock_builder.with_auto_restart.return_value = mock_builder
+        mock_builder.with_max_restarts.return_value = mock_builder
         mock_builder.subprocess.done.return_value = mock_builder
         mock_builder.routes = MagicMock()
         mock_builder.routes.with_router.return_value = mock_builder.routes
@@ -658,8 +669,6 @@ class TestHTTPTraitIPCLoop:
 
     def test_ipc_loop_handles_handler_exception(self, mock_logger):
         """Verify IPC loop sends error response when handler raises."""
-        from queue import Queue
-
         from llm_gent.runtime.server.protocol.v1 import HealthRequest
 
         # Create mock agent
@@ -667,10 +676,10 @@ class TestHTTPTraitIPCLoop:
         mock_agent.name = "test-agent"
         mock_agent.lg = mock_logger
 
-        # Create mock server with real queues for testing
+        # Create mock server with one request in its inbox
+        req = HealthRequest(id="req-1")
         mock_server = MagicMock()
-        mock_server.request_queue = Queue()
-        mock_server.response_queue = Queue()
+        mock_server.inbox.recv.return_value = ("key", req)
 
         trait = HTTPTrait(mock_agent, server=mock_server)
 
@@ -681,16 +690,13 @@ class TestHTTPTraitIPCLoop:
 
         trait.handle_request = failing_handler
 
-        # Put a request on the queue
-        req = HealthRequest(id="req-1")
-        mock_server.request_queue.put(req)
-
         # Run the IPC loop on this thread: it answers the one request, then exits
         trait._ipc_loop()
 
         # Verify error response was sent
-        assert not mock_server.response_queue.empty()
-        response = mock_server.response_queue.get()
+        mock_server.inbox.reply.assert_called_once()
+        key, response = mock_server.inbox.reply.call_args.args
+        assert key == "key"
         assert response.success is False
         assert response.error == "Internal server error"
         assert response.id == "req-1"

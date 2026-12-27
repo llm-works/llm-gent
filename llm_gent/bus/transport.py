@@ -1,35 +1,56 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""ZMQ bus transport for swarm communication.
+"""The bus of a process: one coroutine that agents and the hub talk to over Chans.
 
-Three-socket pattern:
-    ROUTER/DEALER: Bidirectional messaging between hub and agents
-    PUB/SUB:       Hub broadcasts to agents (commands, notifications)
-    SUB/PUB:       Agents publish to hub (heartbeats, events, topic messages)
-
-The bus handles raw message routing. Request/reply correlation is each ZMQ
-transport's appinfra Correlator.
+ZMQ is only between programs, and only the bus uses its sockets:
+    ROUTER/DEALER: requests and replies between the hub's program and another
+    PUB/SUB:       the hub's broadcasts and topics to other programs
+    SUB/PUB:       what agents in other programs publish (heartbeats, topics)
 """
 
 from __future__ import annotations
 
-import threading
-from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+import asyncio
+import contextlib
+import dataclasses
+import json
+import urllib.parse
+import urllib.request
+from abc import abstractmethod
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from uuid import uuid4
 
 import zmq
+import zmq.asyncio
+from appinfra.log import Logger
+from appinfra.runtime import Chan, ChanClosedError, Target
+from appinfra.service import AsyncService
 
-from .protocol import Envelope, Message, Request, Response
+from .client import HUB, Call, Client, Finished, Mailbox, Publication, Reply
+from .protocol import (
+    MESSAGE_REGISTRY,
+    Envelope,
+    Message,
+    RegisterRequest,
+    Request,
+    Response,
+    UnregisterRequest,
+)
 
 
-if TYPE_CHECKING:
-    from appinfra.log import Logger
+#: The topic every agent gets.
+BROADCAST = "broadcast"
+#: The topic agents answer the hub's heartbeats on.
+HEARTBEAT = "heartbeat"
+#: The topic the hub tells other programs on who joins and leaves; no broadcast, as those go to
+#: every agent, and there is a notice for each one that starts.
+MEMBERSHIP = "membership"
 
-    from .channel import ZMQDealerTransport, ZMQRouterTransport
+#: Milliseconds a closing socket has to send what it still holds.
+_LINGER_MS = 100
 
 
 # =============================================================================
@@ -45,18 +66,16 @@ class CoordinatorBusConfig:
     pub_port: int = 5556
     sub_port: int = 5557
     bind_host: str = "*"
-    recv_timeout_ms: int = 100
 
 
 @dataclass
 class WorkerBusConfig:
-    """Configuration for the worker (agent) side of the bus."""
+    """Configuration for the bus of a program outside the hub."""
 
     coordinator_host: str = "localhost"
     router_port: int = 5555
     pub_port: int = 5556
     sub_port: int = 5557
-    recv_timeout_ms: int = 100
 
     @property
     def router_addr(self) -> str:
@@ -72,665 +91,530 @@ class WorkerBusConfig:
 
 
 # =============================================================================
-# Exceptions
+# Both sides
 # =============================================================================
 
-
-class BusError(Exception):
-    """Base exception for bus operations."""
-
-
-class BusTimeoutError(BusError):
-    """Request timed out waiting for response."""
-
-
-class BusConnectionError(BusError):
-    """Failed to connect or bind."""
-
-
-# =============================================================================
-# Bus protocols
-# =============================================================================
-
-RequestHandler = Callable[[Request, str | None], Response]
+#: Answers a request, also given the ZMQ identity of the program it comes from: None for this one.
+RequestHandler = Callable[[Request, bytes | None], Response]
 MessageHandler = Callable[[Message], None]
 
 
-# =============================================================================
-# Coordinator bus (hub side)
-# =============================================================================
+@dataclass
+class _Sockets:
+    """A bus's ZMQ sockets: requests and replies, topics out, topics in."""
+
+    context: zmq.asyncio.Context
+    rpc: zmq.asyncio.Socket
+    pub: zmq.asyncio.Socket
+    sub: zmq.asyncio.Socket
 
 
-class ZMQCoordinatorBus:
-    """Hub-side ZMQ bus with three-socket pattern.
+@dataclass
+class _Local:
+    """An agent of this process: the id of the Client that registered it, and its Chans."""
 
-    Binds ROUTER, PUB, and SUB sockets. Routes incoming ROUTER messages
-    to per-agent transports. Handles PUB/SUB for broadcast and topic messaging.
+    client: str
+    mailbox: Mailbox
 
-    For request/reply with an agent, create_agent_transport() gives its
-    transport; ``transport.correlator`` submits requests and matches replies.
+
+@dataclass
+class Holder:
+    """Who held the name ``name`` when the bus was asked; ``agent`` is None if nobody did."""
+
+    name: str
+    agent: _Local | bytes | None
+
+
+class _Bus(AsyncService):
+    """The bus of one process, an appinfra service on the runtime's event loop.
+
+    It hands each request to the agent it is for, in this process or in
+    another program, and never waits for the answer. It fails the ones an
+    agent leaves unanswered. Handlers run on the event loop: they must not
+    block. A bus runs once.
     """
 
-    def __init__(self, lg: Logger, config: CoordinatorBusConfig | None = None) -> None:
+    default_target = Target.LOCAL
+    #: The ZMQ peer to ask for an agent that is not known here.
+    _upstream: bytes | None = None
+
+    def __init__(self, lg: Logger) -> None:
         self._lg = lg
-        self._config = config or CoordinatorBusConfig()
-        self._ctx: zmq.Context[Any] | None = None
-        self._router: zmq.Socket[Any] | None = None
-        self._pub: zmq.Socket[Any] | None = None
-        self._sub: zmq.Socket[Any] | None = None
+        self._chan: Chan[Any] = Chan(None)
+        self._agents: dict[str, _Local | bytes] = {}  # bytes: its program's ZMQ identity
+        self._calls: dict[str, Call] = {}  # by id, until answered or given up
+        self._handlers: dict[str, list[MessageHandler]] = {}
+        self._sockets: _Sockets | None = None
+        self._ended = False
 
-        self._request_handler: RequestHandler | None = None
-        self._route_validator: Callable[[str], bool] | None = None
-        self._topic_handlers: dict[str, MessageHandler] = {}
-        self._agent_transports: dict[str, ZMQRouterTransport] = {}
-
-        self._poll_thread: threading.Thread | None = None
-        self._running = False
-        self._send_lock = threading.Lock()
-        self._pub_lock = threading.Lock()
-        self._transports_lock = threading.Lock()
-        self._async_pool: ThreadPoolExecutor | None = None
-        self._async_request_types: set[str] = set()
-
-    def start(self) -> None:
-        """Bind sockets and start polling thread.
-
-        A bind that fails (a port in use) closes the sockets opened so far
-        and the context before the error propagates: a failed start leaves
-        no port bound.
-        """
-        try:
-            self._bind()
-        except zmq.ZMQError:
-            self._discard_sockets()
-            raise
-
-        cfg = self._config
-        self._async_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="bus-async")
-        self._running = True
-        self._poll_thread = threading.Thread(
-            target=self._poll_loop, daemon=True, name="bus-coordinator-poll"
-        )
-        self._poll_thread.start()
-
-        self._lg.info(
-            "coordinator bus started",
-            extra={
-                "router_port": cfg.router_port,
-                "pub_port": cfg.pub_port,
-                "sub_port": cfg.sub_port,
-            },
-        )
-
-    def stop(self) -> None:
-        """Stop polling and close sockets."""
-        self._running = False
-        if self._async_pool is not None:
-            self._async_pool.shutdown(wait=False)
-            self._async_pool = None
-
-        if self._poll_thread is not None:
-            self._poll_thread.join(timeout=2.0)
-            self._poll_thread = None
-
-        # Close all agent transports
-        with self._transports_lock:
-            transports = list(self._agent_transports.values())
-            self._agent_transports.clear()
-        for transport in transports:
-            transport.close()
-
-        self._discard_sockets(linger=100)
-        self._lg.info("coordinator bus stopped")
-
-    def _bind(self) -> None:
-        """Create the context and bind the ROUTER, PUB and SUB sockets."""
-        cfg = self._config
-        self._ctx = zmq.Context()
-
-        self._router = self._ctx.socket(zmq.ROUTER)
-        self._router.bind(f"tcp://{cfg.bind_host}:{cfg.router_port}")
-
-        self._pub = self._ctx.socket(zmq.PUB)
-        self._pub.bind(f"tcp://{cfg.bind_host}:{cfg.pub_port}")
-
-        self._sub = self._ctx.socket(zmq.SUB)
-        self._sub.bind(f"tcp://{cfg.bind_host}:{cfg.sub_port}")
-        self._sub.setsockopt_string(zmq.SUBSCRIBE, "")
-
-    def _discard_sockets(self, linger: int = 0) -> None:
-        """Close whatever :meth:`_bind` opened, at once, and terminate the context."""
-        for sock in (self._router, self._pub, self._sub):
-            if sock is not None:
-                sock.close(linger=linger)
-        self._router = self._pub = self._sub = None
-        if self._ctx is not None:
-            self._ctx.term()
-            self._ctx = None
-
-    # -------------------------------------------------------------------------
-    # Agent transports (for appinfra channel integration)
-    # -------------------------------------------------------------------------
-
-    def create_agent_transport(self, agent_id: str) -> ZMQRouterTransport:
-        """Create a transport for communicating with a specific agent.
-
-        The transport routes through the shared ROUTER socket. The poll
-        thread delivers incoming messages from this agent to the transport's
-        correlator, which matches replies to requests.
-
-        Args:
-            agent_id: Target agent's ZMQ identity.
-
-        Returns:
-            ZMQRouterTransport bound to this agent.
-        """
-        from .channel import ZMQRouterTransport
-
-        if self._router is None:
-            raise RuntimeError("bus not started")
-        transport = ZMQRouterTransport(self._router, agent_id, send_lock=self._send_lock)
-        with self._transports_lock:
-            self._agent_transports[agent_id] = transport
-        return transport
-
-    def remove_agent_transport(self, agent_id: str) -> None:
-        """Remove and close an agent transport."""
-        with self._transports_lock:
-            transport = self._agent_transports.pop(agent_id, None)
-        if transport is not None:
-            transport.close()
-
-    # -------------------------------------------------------------------------
-    # Pub/sub and request handling
-    # -------------------------------------------------------------------------
-
-    def on_request(self, handler: RequestHandler) -> None:
-        """Register handler for incoming requests not routed to a transport."""
-        self._request_handler = handler
-
-    def set_route_validator(self, validator: Callable[[str], bool]) -> None:
-        """Set a validator for agent-to-agent routing targets.
-
-        The validator receives a target agent ID and returns True if the
-        target is a known agent that can receive messages.
-        """
-        self._route_validator = validator
-
-    def register_async_request(self, msg_type: str) -> None:
-        """Register a request type to be dispatched asynchronously.
-
-        Requests of this type are handled in a thread pool so they don't
-        block the poll thread. The response is sent back via the ROUTER
-        socket from the pool thread.
-        """
-        self._async_request_types.add(msg_type)
+    def client(self, name: str) -> Client:
+        """The bus as agent ``name`` uses it."""
+        return Client(name, self._chan)
 
     def subscribe(self, topic: str, handler: MessageHandler) -> None:
-        """Subscribe to messages on a topic (from SUB socket)."""
-        self._topic_handlers[topic] = handler
+        """Call ``handler`` with what comes in on ``topic``; "" takes the topics without a handler.
 
-    def broadcast(self, message: Message) -> None:
-        """Broadcast a message to all agents via PUB socket."""
-        envelope = message.to_envelope()
-        envelope.source = "hub"
-        with self._pub_lock:
-            if self._pub is None:
-                raise RuntimeError("bus not started")
-            self._pub.send_multipart([b"broadcast", envelope.to_bytes()])
-
-    def publish(self, topic: str, message: Message) -> None:
-        """Publish a message to a specific topic via PUB socket."""
-        envelope = message.to_envelope()
-        envelope.source = "hub"
-        with self._pub_lock:
-            if self._pub is None:
-                raise RuntimeError("bus not started")
-            self._pub.send_multipart([topic.encode(), envelope.to_bytes()])
-
-    # -------------------------------------------------------------------------
-    # Polling
-    # -------------------------------------------------------------------------
-
-    def _poll_loop(self) -> None:
-        """Background thread polling ROUTER and SUB sockets."""
-        poller = zmq.Poller()
-        if self._router is None or self._sub is None:
-            return
-        poller.register(self._router, zmq.POLLIN)
-        poller.register(self._sub, zmq.POLLIN)
-
-        while self._running:
-            try:
-                sockets = dict(poller.poll(timeout=self._config.recv_timeout_ms))
-            except zmq.ZMQError:
-                if self._running:
-                    continue
-                break
-
-            if self._router in sockets:
-                self._handle_router()
-            if self._sub in sockets:
-                self._handle_sub()
-
-    def _handle_router(self) -> None:
-        """Process incoming message on ROUTER socket."""
-        if self._router is None:
-            return
-        try:
-            frames = self._router.recv_multipart(zmq.NOBLOCK)
-        except zmq.Again:
-            return
-
-        if len(frames) < 3:
-            return
-
-        identity = frames[0]
-        data = frames[2]
-        sender_id = identity.decode(errors="replace")
-
-        try:
-            envelope = Envelope.from_bytes(data)
-            envelope.source = sender_id
-        except Exception as e:
-            self._lg.warning("failed to parse envelope", extra={"exception": e})
-            return
-
-        if self._route_to_transport(envelope):
-            return
-
-        self._dispatch_request(envelope, identity, sender_id)
-
-    def _route_to_transport(self, envelope: Envelope) -> bool:
-        """Route envelope to an agent transport if applicable.
-
-        Checks (in order):
-        1. Target agent specified -> agent-to-agent routing
-        2. Sender has a registered transport AND message is a response -> response routing
-
-        Agent-initiated requests (msg_type ending with ``_request``) always
-        fall through to ``_dispatch_request`` even if the sender has a
-        pre-registered transport (e.g. injected agents).
-
-        Returns True if the message was consumed.
+        The hub's bus gets what agents publish, another program's what the hub publishes.
         """
-        if envelope.target and envelope.target != "hub":
-            return self._forward_to_agent(envelope)
+        self._handlers.setdefault(topic, []).append(handler)
 
-        # Response from agent: route to sender's transport.
-        # Requests (msg_type ending with _request) must always reach
-        # _dispatch_request so the hub can process them.
-        if envelope.source and not envelope.msg_type.endswith("_request"):
-            with self._transports_lock:
-                transport = self._agent_transports.get(envelope.source)
-            if transport is not None:
-                self._deliver_to_transport(transport, envelope)
-                return True
+    async def run(self) -> None:
+        """Pass messages on until stopped."""
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(self._read(self._open.rpc, self._from_peer))
+            tasks.create_task(self._read(self._open.sub, self._from_topic))
+            async for item in self._chan:
+                await self._guarded(self._take(item))
+                await asyncio.sleep(0)  # nor does the Chan yield while items wait
 
-        return False
+    async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
+        """Fail the unanswered requests, send the rest, close the agents' Chans, then the sockets."""
+        self._ended = True
+        self._chan.close()
+        async for item in self._chan:
+            if isinstance(item, Call):
+                self._calls[item.id] = item
+            else:
+                await self._guarded(self._take(item))
+        await self._fail(list(self._calls.values()), "the bus has stopped")
+        for agent in self._agents.values():
+            if isinstance(agent, _Local):  # still here: its run fails, as nothing reaches it now
+                agent.mailbox.requests.close()
+        if self._sockets is not None:
+            for sock in (self._sockets.rpc, self._sockets.pub, self._sockets.sub):
+                sock.close(linger=_LINGER_MS)
+            await asyncio.to_thread(self._sockets.context.term)
+            self._sockets = None
 
-    def _forward_to_agent(self, envelope: Envelope) -> bool:
-        """Forward an envelope to a target agent via ROUTER socket."""
-        target = envelope.target
-        if target is None or self._router is None:
-            self._lg.warning("cannot route agent-to-agent: router not bound")
-            return False
-        if self._route_validator is not None and not self._route_validator(target):
-            self._lg.warning(
-                "agent-to-agent route rejected: unknown target",
-                extra={"source": envelope.source, "target": target},
-            )
-            return False
-        with self._send_lock:
-            self._router.send_multipart([target.encode(), b"", envelope.to_bytes()])
+    def _check_not_ended(self) -> None:
+        """RuntimeError once the bus has run: its clients hold the Chan it has closed."""
+        if self._ended:
+            raise RuntimeError("a bus runs once: make a new one")
+
+    @property
+    def _open(self) -> _Sockets:
+        """The open sockets."""
+        if self._sockets is None:
+            raise RuntimeError("bus not started")
+        return self._sockets
+
+    async def _guarded(self, work: Awaitable[None]) -> None:
+        """Await ``work`` on one message; its failure is logged and does not end the bus."""
+        try:
+            await work
+        except Exception as e:
+            self._lg.warning("bus message failed", extra={"exception": e})
+
+    async def _take(self, item: Any) -> None:
+        """Handle what an agent, the hub or the bus itself posted."""
+        if isinstance(item, Call):
+            await self._start(item)
+        elif isinstance(item, Reply):
+            await self._pass_back(item.call, item.response)
+        elif isinstance(item, Publication):
+            await self._publish(item)
+        elif isinstance(item, Finished):
+            self._calls.pop(item.call, None)
+        # `is`, as two runs of an agent in another program are equal: both are that program's id
+        elif isinstance(item, Holder) and self._agents.get(item.name) is item.agent:
+            await self._drop(item.name, f"agent {item.name} was removed from the bus")
+
+    # -------------------------------------------------------------------------
+    # Requests
+    # -------------------------------------------------------------------------
+
+    async def _start(self, call: Call) -> None:
+        """Pass a new request on; one that cannot be fails at once."""
+        self._calls[call.id] = call
+        try:
+            passed_on = await self._passed_on(call)
+        except Exception as e:
+            self._lg.warning("request not passed on", extra={"to": call.to, "exception": e})
+            await self._fail([call], f"request to {call.to} failed: {e}")
+            return
+        if not passed_on:
+            await self._fail([call], f"agent {call.to} is not on the bus")
+
+    async def _passed_on(self, call: Call) -> bool:
+        """Hand a request to the agent it is for, or to the program that knows it, if any does."""
+        where = self._agents.get(call.to)
+        if where is None and call.peer is None:
+            where = self._upstream
+        if isinstance(where, _Local):
+            return _posted(where.mailbox.requests, call)
+        return where is not None and await self._sent(where, call)
+
+    async def _pass_back(self, call_id: str, response: Response) -> None:
+        """Take a response, or a chunk of one, to a call; dropped if that waits no more."""
+        call = self._calls.get(call_id)
+        if call is None:
+            return
+        response.id = call.request.id  # another program answers to the call's id
+        if getattr(response, "is_final", True):
+            await self._settle(call, response)
+        else:
+            await self._deliver(call, response)
+
+    async def _settle(self, call: Call, response: Response) -> None:
+        """Give a call its last response, once the bus is as the hub's response says."""
+        del self._calls[call.id]
+        if call.to == HUB and response.success:
+            await self._note_membership(call)
+        await self._deliver(call, response)
+
+    async def _deliver(self, call: Call, response: Response) -> None:
+        """Send a response, or a chunk of one, to the program its call came from."""
+        if call.peer is None:
+            call.answer(response)
+        else:
+            await self._send(call.peer, response.to_envelope())
+
+    async def _fail(self, calls: Iterable[Call], error: str) -> None:
+        """Answer each call with a failure."""
+        for call in calls:
+            self._calls.pop(call.id, None)
+            await self._guarded(self._deliver(call, call.failure(error)))
+
+    # -------------------------------------------------------------------------
+    # Agents
+    # -------------------------------------------------------------------------
+
+    async def _note_membership(self, call: Call) -> None:
+        """Keep where the agent that has registered is; drop one that has unregistered."""
+        request = call.request
+        if isinstance(request, UnregisterRequest) and self._holds(call, request.agent_id):
+            await self._drop(request.agent_id, f"agent {request.agent_id} has left the bus")
+        elif isinstance(request, RegisterRequest):
+            await self._drop(request.agent_id, f"agent {request.agent_id} has registered anew")
+            if isinstance(call.caller, bytes):
+                self._agents[request.agent_id] = call.caller
+            elif call.mailbox is not None:
+                self._agents[request.agent_id] = _Local(call.caller, call.mailbox)
+
+    def _holds(self, call: Call, name: str) -> bool:
+        """True if agent ``name`` was registered by the caller, or by the caller's program."""
+        agent = self._agents.get(name)
+        return (agent.client if isinstance(agent, _Local) else agent) == call.caller
+
+    async def _drop(self, name: str, error: str) -> None:
+        """Forget an agent, and fail the calls it leaves: those to it, and its own."""
+        agent = self._agents.pop(name, None)
+        if agent is None:
+            return
+        client = agent.client if isinstance(agent, _Local) else None
+        left = [c for c in self._calls.values() if c.to == name or c.caller == client]
+        await self._fail(left, error)
+
+    @abstractmethod
+    async def _publish(self, publication: Publication) -> None:
+        """Send on what an agent here, or the hub, published."""
+
+    def _tell_agents(self, message: Message) -> None:
+        """Post a broadcast to every agent here."""
+        for agent in self._agents.values():
+            if isinstance(agent, _Local):
+                _posted(agent.mailbox.broadcasts, message)
+
+    def _dispatch(self, topic: str, message: Message) -> None:
+        """Call the topic's handlers."""
+        for handler in self._handlers.get(topic) or self._handlers.get("") or ():
+            handler(message)
+
+    # -------------------------------------------------------------------------
+    # Between programs
+    # -------------------------------------------------------------------------
+
+    async def _send(self, peer: bytes, envelope: Envelope) -> None:
+        """Send to another program, without waiting; ZMQError if it is not connected."""
+        frames = [b"", envelope.to_bytes()]
+        await self._open.rpc.send_multipart([peer, *frames] if peer else frames, zmq.NOBLOCK)
+
+    async def _sent(self, peer: bytes, call: Call) -> bool:
+        """Send a request to the program its agent is in; False if that is not connected."""
+        envelope = call.request.to_envelope()
+        envelope.source, envelope.target = call.source, call.to
+        envelope.payload["id"] = call.id
+        try:
+            await self._send(peer, envelope)
+        except zmq.ZMQError as e:
+            if e.errno != zmq.EHOSTUNREACH:
+                raise
+            return False  # the agent stays known: its program may connect again
         return True
 
-    def _deliver_to_transport(self, transport: ZMQRouterTransport, envelope: Envelope) -> None:
-        """Unwrap envelope and deliver to transport."""
-        msg = self._unwrap_envelope(envelope)
-        if msg is not None:
-            transport.deliver(msg)
+    async def _send_topic(self, publication: Publication) -> None:
+        """Publish to the other programs."""
+        envelope = publication.message.to_envelope()
+        envelope.source = publication.source
+        await self._open.pub.send_multipart([publication.topic.encode(), envelope.to_bytes()])
 
-    def _dispatch_request(self, envelope: Envelope, identity: bytes, sender_id: str) -> None:
-        """Dispatch incoming request to handler and send response.
-
-        Requests whose ``msg_type`` is registered via ``register_async_request``
-        are dispatched to a thread pool so they don't block the poll thread.
-        """
-        if self._request_handler is None:
-            return
-        try:
-            from .protocol import MESSAGE_REGISTRY
-
-            msg = envelope.unwrap(MESSAGE_REGISTRY)
-            if not isinstance(msg, Request):
-                self._lg.debug(
-                    "ignoring non-request message",
-                    extra={"sender": sender_id, "type": envelope.msg_type},
-                )
-                return
-
-            if envelope.msg_type in self._async_request_types and self._async_pool is not None:
-                self._async_pool.submit(self._handle_and_respond, msg, identity, sender_id)
-            else:
-                self._handle_and_respond(msg, identity, sender_id)
-        except Exception as e:
-            self._lg.warning(
-                "error handling request",
-                extra={"sender": sender_id, "type": envelope.msg_type, "exception": e},
-            )
-
-    def _handle_and_respond(self, msg: Request, identity: bytes, sender_id: str) -> None:
-        """Call request handler and send response via ROUTER socket."""
-        if self._request_handler is None or self._router is None:
-            return
-        try:
-            response = self._request_handler(msg, sender_id)
-            resp_envelope = response.to_envelope()
-            resp_envelope.target = sender_id
-            data = resp_envelope.to_bytes()
-            with self._send_lock:
-                self._router.send_multipart([identity, b"", data])
-        except Exception as e:
-            self._lg.warning(
-                "error handling request",
-                extra={"sender": sender_id, "type": msg.message_type, "exception": e},
-            )
-
-    def _handle_sub(self) -> None:
-        """Process incoming message on SUB socket (heartbeats, events)."""
-        if self._sub is None:
-            return
-        try:
-            frames = self._sub.recv_multipart(zmq.NOBLOCK)
-        except zmq.Again:
-            return
-
-        if len(frames) < 2:
-            return
-
-        topic = frames[0].decode(errors="replace")
-        data = frames[1]
-        self._dispatch_topic(topic, data)
-
-    def _dispatch_topic(self, topic: str, data: bytes) -> None:
-        """Parse envelope and dispatch to topic handler."""
-        try:
-            envelope = Envelope.from_bytes(data)
-        except Exception as e:
-            self._lg.warning("failed to parse sub envelope", extra={"exception": e})
-            return
-
-        handler = self._topic_handlers.get(topic) or self._topic_handlers.get("")
-        if handler is not None:
-            try:
-                from .protocol import MESSAGE_REGISTRY
-
-                msg = envelope.unwrap(MESSAGE_REGISTRY)
-                handler(msg)
-            except Exception as e:
-                self._lg.warning(
-                    "error in topic handler",
-                    extra={"topic": topic, "exception": e},
-                )
-
-    def _unwrap_envelope(self, envelope: Envelope) -> Message | None:
-        """Unwrap envelope to typed message, or None on error."""
-        try:
-            from .protocol import MESSAGE_REGISTRY
-
-            return envelope.unwrap(MESSAGE_REGISTRY)
-        except Exception as e:
-            self._lg.warning("failed to unwrap envelope", extra={"exception": e})
-            return None
-
-
-# =============================================================================
-# Worker bus (agent side)
-# =============================================================================
-
-
-class ZMQWorkerBus:
-    """Agent-side ZMQ bus connecting to the coordinator.
-
-    Connects DEALER, SUB, and PUB sockets. The DEALER socket is wrapped
-    as a ZMQDealerTransport for appinfra channel integration. PUB/SUB
-    handles heartbeats and topic messaging.
-    """
-
-    def __init__(
-        self,
-        lg: Logger,
-        agent_id: str,
-        config: WorkerBusConfig | None = None,
+    async def _read(
+        self, sock: zmq.asyncio.Socket, handle: Callable[[list[bytes]], Awaitable[None]]
     ) -> None:
-        self._lg = lg
-        self._agent_id = agent_id
-        self._config = config or WorkerBusConfig()
-        self._ctx: zmq.Context[Any] | None = None
-        self._dealer: zmq.Socket[Any] | None = None
-        self._sub: zmq.Socket[Any] | None = None
-        self._pub: zmq.Socket[Any] | None = None
+        """Handle every message ``sock`` receives."""
+        while True:
+            await self._guarded(handle(await sock.recv_multipart()))
+            await asyncio.sleep(0)  # receiving does not yield while messages wait
 
-        self._dealer_transport: ZMQDealerTransport | None = None
-        self._topic_handlers: dict[str, MessageHandler] = {}
+    async def _from_peer(self, frames: list[bytes]) -> None:
+        """Take another program's request, or its reply, or a chunk of one, to a call sent there."""
+        envelope = Envelope.from_bytes(frames[-1])
+        try:
+            message = envelope.unwrap(MESSAGE_REGISTRY)
+        except ValueError as e:  # not a type of the bus's own, or its fields are another version's
+            await self._refuse(frames[0], envelope, str(e))
+            return
+        if isinstance(message, Request):
+            source, to = envelope.source or "", envelope.target or HUB
+            await self._start(Call(source, to, message, self._chan, caller=frames[0]))
+        elif isinstance(message, Response):
+            await self._pass_back(message.id, message)
 
-        self._poll_thread: threading.Thread | None = None
-        self._running = False
+    async def _refuse(self, peer: bytes, envelope: Envelope, error: str) -> None:
+        """Fail the call that a message which cannot be read is for."""
+        failure = Response(id=str(envelope.payload.get("id")), success=False, error=error)
+        if envelope.target is None:  # a reply: the call was sent from here
+            await self._pass_back(failure.id, failure)
+        else:
+            await self._send(peer, failure.to_envelope())
 
-    @property
-    def agent_id(self) -> str:
-        return self._agent_id
+    async def _from_topic(self, frames: list[bytes]) -> None:
+        """Take what another program published."""
+        topic, data = frames
+        self._dispatch(topic.decode(), Envelope.from_bytes(data).unwrap(MESSAGE_REGISTRY))
 
-    @property
-    def transport(self) -> ZMQDealerTransport | None:
-        """The DEALER transport for appinfra channel integration."""
-        return self._dealer_transport
 
-    def start(self) -> None:
-        """Connect sockets and start polling thread."""
-        from .channel import ZMQDealerTransport
+def _not_yours(name: str) -> str:
+    """The error for unregistering an agent that another client, or program, registered."""
+    return f"agent {name} was not registered by its sender"
 
+
+def _posted(chan: Chan[Any], item: Any) -> bool:
+    """Post to an agent of this process; False if it has gone."""
+    try:
+        chan.post(item)
+    except ChanClosedError:
+        return False
+    return True
+
+
+# =============================================================================
+# The hub's side
+# =============================================================================
+
+
+class ZMQCoordinatorBus(_Bus):
+    """The bus of the hub's process: ``bind()`` it, then spawn it on a ``Services``, once."""
+
+    name = "hub-bus"
+
+    def __init__(self, lg: Logger, config: CoordinatorBusConfig | None = None) -> None:
+        super().__init__(lg)
+        self._config = config or CoordinatorBusConfig()
+        self._hub = self.client(HUB)
+        self._request_handler: RequestHandler | None = None
+
+    def bind(self) -> None:
+        """Bind the ports other programs connect to.
+
+        Raises:
+            RuntimeError: The bus has run already.
+            zmq.ZMQError: A port is in use; none is left bound.
+        """
+        self._check_not_ended()
         cfg = self._config
-        self._ctx = zmq.Context()
+        ctx = zmq.asyncio.Context()
+        try:
+            sockets = _Sockets(ctx, *(ctx.socket(k) for k in (zmq.ROUTER, zmq.PUB, zmq.SUB)))
+            sockets.rpc.setsockopt(zmq.SNDHWM, 0)  # no limit: past one, a send fails
+            sockets.rpc.setsockopt(zmq.ROUTER_MANDATORY, 1)  # an agent's lost program is an error
+            sockets.rpc.bind(f"tcp://{cfg.bind_host}:{cfg.router_port}")
+            sockets.pub.bind(f"tcp://{cfg.bind_host}:{cfg.pub_port}")
+            sockets.sub.bind(f"tcp://{cfg.bind_host}:{cfg.sub_port}")
+            sockets.sub.setsockopt(zmq.SUBSCRIBE, b"")
+        except zmq.ZMQError:
+            ctx.destroy(linger=0)
+            raise
+        self._sockets = sockets
 
-        self._dealer = self._ctx.socket(zmq.DEALER)
-        self._dealer.setsockopt_string(zmq.IDENTITY, self._agent_id)
-        self._dealer.connect(cfg.router_addr)
+    async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
+        """Check that the ports are bound."""
+        self._check_not_ended()
+        if self._sockets is None:
+            raise RuntimeError("the hub's bus has no ports: call bind() before its start")
 
-        self._sub = self._ctx.socket(zmq.SUB)
-        self._sub.connect(cfg.pub_addr)
-        self._sub.setsockopt_string(zmq.SUBSCRIBE, "broadcast")
+    def on_request(self, handler: RequestHandler) -> None:
+        """Have ``handler`` answer the requests agents send to the hub."""
+        self._request_handler = handler
 
-        self._pub = self._ctx.socket(zmq.PUB)
-        self._pub.connect(cfg.sub_addr)
+    def holder(self, name: str) -> Holder:
+        """Who holds ``name`` now, to give to :meth:`forget`."""
+        return Holder(name, self._agents.get(name))
 
-        self._dealer_transport = ZMQDealerTransport(self._dealer, self._agent_id)
+    def held_by(self, client: Client) -> Holder:
+        """The holder of ``client``'s name if ``client`` registered it, else nobody."""
+        agent = self._agents.get(client.name)
+        its_own = isinstance(agent, _Local) and agent.client == client.id
+        return Holder(client.name, agent if its_own else None)
 
-        self._running = True
-        self._poll_thread = threading.Thread(
-            target=self._poll_loop, daemon=True, name=f"bus-worker-{self._agent_id}"
-        )
-        self._poll_thread.start()
+    def forget(self, holder: Holder) -> None:
+        """Drop an agent, wherever it is: requests to it fail, also those it has not answered.
 
-        self._lg.info("worker bus started", extra={"agent_id": self._agent_id})
+        For an agent that has ended, or is taken for dead, without
+        unregistering; its name is free again. If another holds the name
+        by now, that one stays.
+        """
+        with contextlib.suppress(ChanClosedError):  # stopped: it knows no agent any more
+            self._chan.post(holder)
 
-    def stop(self) -> None:
-        """Stop polling and close sockets."""
-        self._running = False
-        if self._dealer_transport is not None:
-            self._dealer_transport.close()
-            self._dealer_transport = None
-
-        if self._poll_thread is not None:
-            self._poll_thread.join(timeout=2.0)
-            self._poll_thread = None
-
-        for sock in (self._dealer, self._sub, self._pub):
-            if sock is not None:
-                sock.close(linger=100)
-
-        if self._ctx is not None:
-            self._ctx.term()
-            self._ctx = None
-
-        self._lg.info("worker bus stopped", extra={"agent_id": self._agent_id})
-
-    def subscribe(self, topic: str, handler: MessageHandler) -> None:
-        """Subscribe to a topic from the coordinator's PUB socket."""
-        self._topic_handlers[topic] = handler
-        if self._sub is not None:
-            self._sub.setsockopt_string(zmq.SUBSCRIBE, topic)
+    def broadcast(self, message: Message) -> None:
+        """Send ``message`` to every agent."""
+        self.publish(BROADCAST, message)
 
     def publish(self, topic: str, message: Message) -> None:
-        """Publish a message to a topic (sent to coordinator's SUB socket)."""
-        envelope = message.to_envelope()
-        envelope.source = self._agent_id
-        if self._pub is None:
-            raise RuntimeError("bus not started")
-        self._pub.send_multipart([topic.encode(), envelope.to_bytes()])
+        """Publish ``message`` on ``topic`` to the other programs."""
+        self._hub.publish(topic, message)
 
-    def send_to_agent(self, target_id: str, message: Message) -> None:
-        """Send a message to another agent via the coordinator.
+    async def _passed_on(self, call: Call) -> bool:
+        """As the base; a request to the hub goes to its handler, and is answered."""
+        if call.to != HUB:
+            return await super()._passed_on(call)
+        await self._settle(call, await self._hub_response(call))
+        return True
 
-        The coordinator routes the message to the target agent's transport.
+    async def _hub_response(self, call: Call) -> Response:
+        """The handler's response, unless the caller may not have the name it asks for."""
+        request = call.request
+        if isinstance(request, UnregisterRequest) and not self._holds(call, request.agent_id):
+            return call.failure(_not_yours(request.agent_id))
+        if isinstance(request, RegisterRequest) and await self._taken(call, request.agent_id):
+            return call.failure(f"agent name {request.agent_id} is taken")
+        if self._request_handler is None:
+            return call.failure("the hub takes no requests")
+        return self._request_handler(request, call.peer)
 
-        Args:
-            target_id: Target agent's ID.
-            message: Message to send.
+    async def _taken(self, call: Call, name: str) -> bool:
+        """True if ``name`` is the hub's, or that of an agent which is not the caller's own."""
+        if name == HUB:
+            return True
+        agent = self._agents.get(name)
+        if agent is None or self._holds(call, name):
+            return False
+        if isinstance(agent, _Local):
+            return call.peer is not None  # of two clients here, the newer is the agent's next run
+        return await self._connected(agent)
+
+    async def _connected(self, peer: bytes) -> bool:
+        """True if another program is there: it is sent an answer to no call, which it drops."""
+        try:
+            await self._send(peer, Response(id="").to_envelope())
+        except zmq.ZMQError as e:
+            return e.errno != zmq.EHOSTUNREACH
+        return True
+
+    async def _publish(self, publication: Publication) -> None:
+        """The hub's goes to the agents, an agent's to the hub."""
+        if publication.source != HUB:
+            self._dispatch(publication.topic, publication.message)
+            return
+        await self._send_topic(publication)
+        if publication.topic == BROADCAST:
+            self._tell_agents(publication.message)
+
+
+# =============================================================================
+# Outside the hub
+# =============================================================================
+
+
+class ZMQWorkerBus(_Bus):
+    """The bus of a program outside the hub, one for all its agents.
+
+    Spawn it on a ``Services``, once.
+    """
+
+    name = "bus"
+    _upstream = b""  # a DEALER's one peer: the hub
+
+    def __init__(self, lg: Logger, config: WorkerBusConfig | None = None) -> None:
+        super().__init__(lg)
+        self._config = config or WorkerBusConfig()
+        self.subscribe(BROADCAST, self._tell_agents)
+
+    @classmethod
+    def discover(cls, lg: Logger, hub_url: str) -> ZMQWorkerBus:
+        """A bus for the hub whose HTTP API is at ``hub_url`` (``"http://localhost:8080"``).
+
+        Raises:
+            ConnectionError: The hub is unreachable or returns no bus config.
         """
-        envelope = message.to_envelope()
-        envelope.source = self._agent_id
-        envelope.target = target_id
-        if self._dealer is None:
-            raise RuntimeError("bus not started")
-        self._dealer.send_multipart([b"", envelope.to_bytes()])
+        return cls(lg, _fetch_config(f"{hub_url.rstrip('/')}/bus/config"))
 
-    def publish_heartbeat(
-        self,
-        stats: dict[str, Any],
-        round_id: str = "",
-        request_id: str = "",
-    ) -> None:
-        """Publish a heartbeat response with agent stats.
+    async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
+        """Connect to the hub; what is sent before it is there waits for it."""
+        self._check_not_ended()
+        cfg = self._config
+        ctx = zmq.asyncio.Context()
+        sockets = _Sockets(ctx, *(ctx.socket(k) for k in (zmq.DEALER, zmq.PUB, zmq.SUB)))
+        # No limit: past one, a send fails; requests pile up while the hub is away
+        sockets.rpc.setsockopt(zmq.SNDHWM, 0)
+        sockets.rpc.setsockopt_string(zmq.IDENTITY, uuid4().hex)  # the same after a reconnect
+        sockets.sub.setsockopt(zmq.SUBSCRIBE, b"")
+        self._sockets = sockets
+        try:
+            sockets.rpc.connect(cfg.router_addr)
+            sockets.pub.connect(cfg.sub_addr)
+            sockets.sub.connect(cfg.pub_addr)
+        except zmq.ZMQError:  # not an address
+            await self.finalize()  # the runtime calls it only after a setup that succeeded
+            raise
 
-        Used to respond to hub-initiated heartbeat broadcasts or to
-        proactively report liveness on the heartbeat topic.
+    async def _passed_on(self, call: Call) -> bool:
+        """As the base; an agent that unregisters is dropped here, whatever the hub will answer."""
+        request = call.request
+        if not isinstance(request, UnregisterRequest):
+            return await super()._passed_on(call)
+        name, superseded = request.agent_id, self._superseded(call, request.agent_id)
+        if self._holds(call, name):
+            del self._calls[call.id]  # not one of those the agent leaves
+            await self._drop(name, f"agent {name} has left the bus")
+            self._calls[call.id] = call
+        if superseded:  # the hub cannot tell: it sees no clients
+            await self._fail([call], _not_yours(name))
+            return True
+        return await super()._passed_on(call)
 
-        Args:
-            stats: Agent statistics (ticks, errors, etc.).
-            round_id: Round ID from the hub's HeartbeatRequest (if responding
-                to a broadcast).
-            request_id: ID of the HeartbeatRequest being responded to.
-        """
-        from .protocol import AgentStats, HeartbeatResponse
-
-        response = HeartbeatResponse(
-            id=request_id or uuid4().hex[:12],
-            agent_id=self._agent_id,
-            round_id=round_id,
-            stats=AgentStats(**stats),
+    def _superseded(self, call: Call, name: str) -> bool:
+        """True if another client here holds agent ``name``, or waits for the hub to register it."""
+        if name in self._agents and not self._holds(call, name):
+            return True
+        return any(
+            isinstance(c.request, RegisterRequest)
+            and c.request.agent_id == name
+            and c.caller != call.caller
+            for c in self._calls.values()
         )
-        self.publish("heartbeat", response)
 
-    # -------------------------------------------------------------------------
-    # Polling
-    # -------------------------------------------------------------------------
+    async def _publish(self, publication: Publication) -> None:
+        """An agent's goes to the hub."""
+        await self._send_topic(publication)
 
-    def _poll_loop(self) -> None:
-        """Background thread polling DEALER and SUB sockets."""
-        poller = zmq.Poller()
-        if self._dealer is None or self._sub is None:
-            return
-        poller.register(self._dealer, zmq.POLLIN)
-        poller.register(self._sub, zmq.POLLIN)
 
-        while self._running:
-            try:
-                sockets = dict(poller.poll(timeout=self._config.recv_timeout_ms))
-            except zmq.ZMQError:
-                if self._running:
-                    continue
-                break
-
-            if self._dealer in sockets:
-                self._handle_dealer()
-            if self._sub in sockets:
-                self._handle_sub()
-
-    def _handle_dealer(self) -> None:
-        """Process incoming message on DEALER socket.
-
-        All DEALER messages are delivered to the dealer transport, whose
-        correlator matches replies to requests.
-        """
-        if self._dealer is None:
-            return
-        try:
-            frames = self._dealer.recv_multipart(zmq.NOBLOCK)
-        except zmq.Again:
-            return
-
-        if len(frames) < 2:
-            return
-
-        data = frames[-1]
-
-        try:
-            envelope = Envelope.from_bytes(data)
-        except Exception as e:
-            self._lg.warning("failed to parse dealer envelope", extra={"exception": e})
-            return
-
-        # Deliver to the transport's correlator
-        if self._dealer_transport is not None:
-            msg = self._unwrap_envelope(envelope)
-            if msg is not None:
-                self._dealer_transport.deliver(msg)
-
-    def _handle_sub(self) -> None:
-        """Process incoming message on SUB socket (broadcasts)."""
-        if self._sub is None:
-            return
-        try:
-            frames = self._sub.recv_multipart(zmq.NOBLOCK)
-        except zmq.Again:
-            return
-
-        if len(frames) < 2:
-            return
-
-        topic = frames[0].decode(errors="replace")
-        data = frames[1]
-        self._dispatch_topic(topic, data)
-
-    def _dispatch_topic(self, topic: str, data: bytes) -> None:
-        """Parse envelope and dispatch to topic handler."""
-        try:
-            envelope = Envelope.from_bytes(data)
-        except Exception as e:
-            self._lg.warning("failed to parse sub envelope", extra={"exception": e})
-            return
-
-        handler = self._topic_handlers.get(topic) or self._topic_handlers.get("")
-        if handler is not None:
-            try:
-                from .protocol import MESSAGE_REGISTRY
-
-                msg = envelope.unwrap(MESSAGE_REGISTRY)
-                handler(msg)
-            except Exception as e:
-                self._lg.warning(
-                    "error in topic handler",
-                    extra={"topic": topic, "exception": e},
-                )
-
-    def _unwrap_envelope(self, envelope: Envelope) -> Message | None:
-        """Unwrap envelope to typed message, or None on error."""
-        try:
-            from .protocol import MESSAGE_REGISTRY
-
-            return envelope.unwrap(MESSAGE_REGISTRY)
-        except Exception as e:
-            self._lg.warning("failed to unwrap envelope", extra={"exception": e})
-            return None
+def _fetch_config(url: str) -> WorkerBusConfig:
+    """The bus config a hub's HTTP API returns; ConnectionError if it does not."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as resp:
+            data = json.loads(resp.read())
+    except Exception as e:
+        raise ConnectionError(f"failed to fetch bus config from {url}: {e}") from e
+    if not isinstance(data, dict):
+        raise ConnectionError(
+            f"invalid bus config from {url}: expected object, got {type(data).__name__}"
+        )
+    fields = {f.name for f in dataclasses.fields(WorkerBusConfig)}
+    known = {k: v for k, v in data.items() if k in fields}
+    known.setdefault("coordinator_host", urllib.parse.urlsplit(url).hostname)
+    try:
+        return WorkerBusConfig(**known)
+    except (TypeError, ValueError) as e:
+        raise ConnectionError(f"invalid bus config from {url}: {e}") from e

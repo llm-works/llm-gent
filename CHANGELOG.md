@@ -112,14 +112,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: an agent's own tables are on its memory binding: `agent.require(MemoryTrait).storage`.
   `StorageTrait` and the `storage` trait name are removed; a config requiring `storage` raises,
   naming the move.
-- Breaking: requests over the bus go through each ZMQ transport's `correlator` (appinfra's
-  `Correlator`), in place of wrapping it in `BufferedChannel`. Error replies raise
-  `ChanResponseError` (was `ChannelResponseError`), a closed transport `ChanClosedError` and a
-  full one `TimeoutError`; the transports no longer have `recv()`. The hub drops a reply that
-  arrives after its request timed out.
+- Breaking: a process has one bus, an appinfra service that alone uses the ZMQ sockets; its agents
+  and the hub talk to it over Chans, `bus.client(name)`. `Hub` and `Core` take no `bus_config`;
+  `ManagedAgentRunner` takes a `bus` client in its place. `llm_gent.bus.channel`, with the ZMQ
+  transports, is removed.
+- Breaking: handlers given to a bus's `on_request()` and `subscribe()` run on the runtime's event
+  loop: one that blocks holds up the bus, and one that calls `submit()` gets a `RuntimeError`.
+  `subscribe()` adds a handler to a topic; before, it replaced the one there.
+- Breaking: an ask raises `KeyError` for an unknown agent, `RuntimeError` for a failed response (at
+  once if the agent is not on the bus, or stops, restarts or is removed before it answers),
+  `TimeoutError` when none comes in time, as when the agent's process is killed and not restarted,
+  and `ChanClosedError` if the bus has stopped.
+- Breaking: `Hub.stop_agent` raises `KeyError` for an unknown agent, also for one already stopped;
+  `POST /agents/{name}/stop` answers 404 for it, before 200.
+- Breaking: an agent's name is its own until it unregisters or its program has gone: another
+  program's registration under it fails, as does one under the name `hub`.
+- Breaking: a bus is spawned on a `Services`, the hub's after `bind()`, and runs once; `start()` and
+  `stop()` are removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`,
+  `remove_agent_transport()` (now `forget(bus.holder(name))`), `set_route_validator()` and
+  `register_async_request()`. An `on_request` handler gets the sender's ZMQ identity or None.
+- Breaking: a program outside the hub spawns one `ZMQWorkerBus`, made from a config or by
+  `ZMQWorkerBus.discover(lg, hub_url)`, and gives it to each `AgentRunner`. Removed:
+  `AgentRunner.connect()` and the bus configs' `recv_timeout_ms`.
+- Breaking: an agent joins with its client's `register()`, giving the bus a `Mailbox` of Chans for
+  its requests and the broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from
+  `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()` and
+  `publish_heartbeat()`.
+- Breaking: a runner's `relay()` returns the other agent's own response; `RelayRequest` and
+  `RelayResponse` are removed.
+- Breaking: join and leave notices go out on the topic `membership`, for other programs, no longer
+  to every agent.
+- Breaking: `BusError`, `BusTimeoutError` and `BusConnectionError` are removed; nothing raised them.
+- Breaking: `HTTPServer` has an appinfra `inbox` in place of `request_queue` and `response_queue`:
+  each request is answered by its key. The server's subprocess calls the `router_factory`, which
+  has to pickle, as a module's function does; an agent's own `create_routes` has to be a
+  `staticmethod`.
 
 ### Fixed
 
+- Several threads asking over the bus at once could lose replies or crash the process in libzmq
+  ("Assertion failed").
+- `Hub.ask`, `ask_stream` and `feedback` reach agents of programs outside the hub; before, they
+  raised `KeyError`.
+- `llm-gent serve` answers `GET /bus/config`, which a program outside the hub asks for how to join;
+  a bus it discovers connects to the host of the hub's URL, not to `localhost`.
+- `llm-gent serve` no longer logs a failed shutdown notice when it stops: a second `Hub.stop()` does
+  nothing.
 - `AtomicFactsBackend.get_unrated_count`, and so `llm-gent rate`, failed on Postgres with a
   `GROUP BY` error: the count kept the listing's `ORDER BY`.
 - Structured output keeps a reply that already matches the schema; a schema with defaulted fields

@@ -23,6 +23,7 @@ from appinfra.service import (
     ServiceTask,
 )
 
+from ..bus.client import Client
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
 from .runner import ManagedAgentRunner
@@ -30,8 +31,6 @@ from .runner import ManagedAgentRunner
 
 if TYPE_CHECKING:
     from appinfra.log import Logger
-
-    from ..bus.transport import WorkerBusConfig
 
 
 def target_of(config: DotDict) -> Target:
@@ -83,6 +82,8 @@ def stop_agent(services: Services, name: str, timeout: float) -> None:
 class AgentService(Service):
     """Wraps agent creation and execution as an appinfra Service.
 
+    ``bus`` is the bus as the agent uses it, ``ZMQCoordinatorBus.client(agent_name)``.
+
     Lifecycle:
     - setup(): Create platform, factory, agent, start agent, join the bus and register
       (ready once registered)
@@ -96,7 +97,7 @@ class AgentService(Service):
         agent_name: str,
         config: DotDict,
         llm_config: Any,
-        bus_config: WorkerBusConfig,
+        bus: Client,
         learn_config: Any | None = None,
         variables: dict[str, str] | None = None,
         factory_module: str = "llm_gent.agents.default",
@@ -105,7 +106,7 @@ class AgentService(Service):
         self._agent_name = agent_name
         self._config = config
         self._llm_config = llm_config
-        self._bus_config = bus_config
+        self._bus = bus
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
@@ -132,7 +133,7 @@ class AgentService(Service):
             self._runner = ManagedAgentRunner(
                 lg=self._lg,
                 agent=self._agent,
-                bus_config=self._bus_config,
+                bus=self._bus,
                 service=self,
                 schedule_interval=schedule_interval,
             )

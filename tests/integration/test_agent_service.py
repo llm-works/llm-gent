@@ -10,7 +10,6 @@ import pytest
 from appinfra.log import Logger
 from appinfra.runtime import Config as RuntimeConfig
 from appinfra.runtime import Runtime, Target, TaskState
-from appinfra.service import Config as ServicesConfig
 from appinfra.service import Service, Services
 
 from llm_gent.runtime.service import spawn_agent, stop_agent
@@ -37,7 +36,7 @@ class _DeafService(Service):
 def services(test_logger: Logger) -> Generator[Services, None, None]:
     """Services on a runtime whose own stop_timeout is far past any limit given here."""
     with Runtime(test_logger, RuntimeConfig(stop_timeout=3600.0)) as rt:
-        yield Services.start(rt, ServicesConfig(target=Target.LOCAL))
+        yield Services.start(rt)
 
 
 def test_the_limit_given_bounds_the_stop_whatever_the_runtimes_own(services, test_logger):

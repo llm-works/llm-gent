@@ -4,25 +4,25 @@
 """Swarm hub coordinator.
 
 The Hub is the single coordinator for a swarm. It owns:
-- ZMQ bus (coordinator sockets)
 - Unified agent registry (membership, health, config, state)
 - appinfra Services on a runtime of its own (injected agents as services, with restart policies)
-- a ZMQ transport per agent, whose Correlator carries controller-to-agent request/reply
+- the bus of its process, one of those services: every agent is asked over it
 
 All agent operations go through the Hub: start, stop, ask, feedback.
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import Correlator, Runtime, Target
-from appinfra.service import Config as ServicesConfig
+from appinfra.runtime import Runtime
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
+from ..bus.client import HUB
 from ..bus.protocol import (
     AgentJoined,
     AgentLeft,
@@ -36,15 +36,13 @@ from ..bus.protocol import (
     Message,
     RegisterRequest,
     RegisterResponse,
-    RelayRequest,
-    RelayResponse,
     Request,
     Response,
     ShutdownNotice,
     UnregisterRequest,
     UnregisterResponse,
 )
-from ..bus.transport import CoordinatorBusConfig, ZMQCoordinatorBus
+from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
 from ..core.agent.chat import AskStep
 from ..runtime.handler import Answer, answer
 from ..runtime.service import AgentService, spawn_agent, stop_agent, target_of
@@ -55,7 +53,9 @@ from .registry import AgentEntry, AgentType, Registry
 if TYPE_CHECKING:
     from appinfra.log import Logger
 
-    from ..bus.transport import WorkerBusConfig
+
+#: Seconds a stop waits for its turn before it ends, again if need be, the start that has it.
+_TURN_SECS = 0.1
 
 
 @dataclass
@@ -80,7 +80,7 @@ class Hub:
 
     Usage::
 
-        hub = Hub(lg, config, bus_config)
+        hub = Hub(lg, config)
         hub.start()
         hub.start_agent("my-agent", agent_config, llm_config)
         answer = hub.ask("my-agent", "hello")
@@ -92,7 +92,6 @@ class Hub:
         self,
         lg: Logger,
         config: HubConfig,
-        bus_config: WorkerBusConfig,
         llm_config: Any = None,
         learn_config: Any = None,
         variables: dict[str, str] | None = None,
@@ -100,18 +99,20 @@ class Hub:
     ) -> None:
         self._lg = lg
         self._config = config
-        self._bus_config = bus_config
         self._llm_config = llm_config
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
 
         self._bus = ZMQCoordinatorBus(lg, config.bus)
+        self._client = self._bus.client(HUB)
         self._registry = Registry(dead_timeout=config.dead_timeout)
         self._runtime = Runtime(lg)  # started by start()
         self._services: Services | None = None  # started by start()
-        self._injected: set[str] = set()  # names of the injected agents, starting ones too
-        self._channels: dict[str, Correlator[Any]] = {}
+        # The injected agents by name, starting ones too: a token of the start each came from
+        self._injected: dict[str, object] = {}
+        # By agent name; re-entrant, as a signal handler may call stop() on the thread that has one
+        self._turns: dict[str, threading.RLock] = {}
 
     @property
     def registry(self) -> Registry:
@@ -126,14 +127,17 @@ class Hub:
     # =========================================================================
 
     def start(self) -> None:
-        """Start the hub: start its services, bind bus, begin accepting connections."""
-        self._runtime.start()
-        self._services = Services.start(self._runtime, ServicesConfig(target=Target.LOCAL))
-        self._bus.start()
+        """Start the hub: bind the bus, start its services, begin accepting connections.
+
+        Raises:
+            zmq.ZMQError: A bus port is in use; nothing was started.
+        """
+        self._bus.bind()
         self._bus.on_request(self._handle_bus_request)
-        self._bus.set_route_validator(lambda agent_id: self._registry.get(agent_id) is not None)
-        self._bus.register_async_request("relay_request")
-        self._bus.subscribe("heartbeat", self._handle_heartbeat_response)
+        self._bus.subscribe(HEARTBEAT, self._handle_heartbeat_response)
+        self._runtime.start()
+        self._services = Services.start(self._runtime)
+        self._services.spawn(self._bus).wait_ready()
         heartbeat = HeartbeatService(self._lg, self._bus, self._config.health_check_interval)
         self._services.spawn(heartbeat)
         self._lg.info("hub started")
@@ -146,29 +150,34 @@ class Hub:
         2. Broadcast ShutdownNotice so agents can clean up.
         3. Wait the grace period, or until every agent has unregistered.
         4. Stop the injected agents, all at once, and clean up after each.
-        5. Tear down bus, then the services' runtime.
+        5. Stop the other services, the bus among them, then their runtime.
 
-        Takes at most the grace period, ``stop_timeout`` and a few seconds.
+        Takes at most the grace period, ``stop_timeout`` and a few seconds. Does nothing on a hub
+        that is not running.
         """
+        if self._services is None:
+            return
         self._end_heartbeat()
         self._broadcast_shutdown(reason)
 
         self._await_agents_leaving()
 
-        self._stop_services()
+        self._stop_agent_services()
         for name in list(self._injected):
             try:
                 self.stop_agent(name)  # its service has ended: cleanup only
+            except KeyError:
+                pass  # gone since: its start failed, or another stop has ended it
             except Exception as e:
                 self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
 
-        self._bus.stop()
-        self._services = None
+        self._services.cancel(self._config.stop_timeout).join()
         self._runtime.cancel().join()
+        self._services = None  # last: a stop that was interrupted can be repeated
         self._lg.info("hub stopped")
 
-    def _stop_services(self) -> None:
-        """End the injected agents' services, all at once, then the Services."""
+    def _stop_agent_services(self) -> None:
+        """End the injected agents' services, all at once."""
         if self._services is None:
             return
         timeout = self._config.stop_timeout
@@ -182,7 +191,6 @@ class Hub:
         for run in runs:
             if run is not None:
                 run.join()
-        self._services.cancel(timeout).join()
 
     def _await_agents_leaving(self) -> None:
         """Wait out the grace period, or until every agent has unregistered."""
@@ -217,13 +225,13 @@ class Hub:
         except Exception as e:
             self._lg.warning("failed to broadcast shutdown notice", extra={"exception": e})
 
-    def _broadcast_membership(self, notice: AgentJoined | AgentLeft) -> None:
-        """Broadcast agent join/leave notice to all agents."""
+    def _publish_membership(self, notice: AgentJoined | AgentLeft) -> None:
+        """Tell the other programs that an agent has joined or left."""
         try:
-            self._bus.broadcast(notice)
+            self._bus.publish(MEMBERSHIP, notice)
         except Exception as e:
             self._lg.warning(
-                "failed to broadcast membership notice",
+                "failed to publish membership notice",
                 extra={"agent_id": notice.agent_id, "exception": e},
             )
 
@@ -240,42 +248,50 @@ class Hub:
     ) -> AgentEntry:
         """Start an injected agent as a service on the hub's runtime.
 
-        Registers the agent, creates its ZMQ transport (whose correlator is
-        the agent's channel), and spawns an AgentService with restart policy, returning once it runs.
+        Registers the agent and spawns an AgentService with restart policy, returning once it
+        runs: on the bus, where it can be asked.
 
         Raises:
             ValueError: The name is taken: by a running agent or by the hub.
         """
-        if self._name_taken(name):
-            raise ValueError(f"agent name {name} is taken")
-        config["name"] = name
-        entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
-        self._injected.add(name)  # before its start, so a stop() meanwhile ends it with the others
-
-        self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
-        try:
-            self._create_channel(name)
-            self._spawn_service(name, config, llm_config, learn_config)
-        except Exception:
-            self._injected.discard(name)
-            self._cleanup_agent_resources(name)
-            self._registry.unregister(name)
-            raise
-
+        self._require_free(name)  # at once: a start or stop of it under way may take long
+        with self._turn(name):
+            self._require_free(name)
+            entry = self._start_injected(name, config, llm_config, learn_config)
         self._lg.info("agent started", extra={"agent": name})
         return entry
 
-    def _name_taken(self, name: str) -> bool:
-        """True if an injected or registered agent, or the hub's heartbeat, holds *name*."""
-        return (
+    def _start_injected(
+        self, name: str, config: DotDict, llm_config: Any | None, learn_config: Any | None
+    ) -> AgentEntry:
+        """Take the name and start the agent's service; if that fails, give the name up."""
+        config["name"] = name
+        start = object()
+        self._injected[name] = start  # first, so a stop() meanwhile ends it with the others
+        entry = self._registry.register(agent_id=name, agent_type=AgentType.INJECTED, config=config)
+
+        self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
+        try:
+            self._spawn_service(name, config, llm_config, learn_config)
+        except Exception:
+            if self._injected.get(name) is start:  # else a signal's stop() here gave it up
+                self._registry.unregister(name)
+                del self._injected[name]  # last: the name is another program's to take from here
+            raise
+        return entry
+
+    def _turn(self, name: str) -> threading.RLock:
+        """What a start or stop of agent *name* holds: they take turns."""
+        return self._turns.setdefault(name, threading.RLock())
+
+    def _require_free(self, name: str) -> None:
+        """ValueError if an agent, the hub or a service of its own holds *name*."""
+        if (
             name in self._injected
             or self._registry.get(name) is not None
-            or name == HeartbeatService.NAME
-        )
-
-    def _create_channel(self, name: str) -> None:
-        """Create an agent's ZMQ transport; its correlator is the agent's channel."""
-        self._channels[name] = self._bus.create_agent_transport(name).correlator
+            or name in (HUB, ZMQCoordinatorBus.name, HeartbeatService.NAME)
+        ):
+            raise ValueError(f"agent name {name} is taken")
 
     def _spawn_service(
         self, name: str, config: DotDict, llm_config: Any | None, learn_config: Any | None
@@ -293,7 +309,7 @@ class Hub:
                 agent_name=name,
                 config=config,
                 llm_config=llm_config or self._llm_config,
-                bus_config=self._bus_config,
+                bus=self._bus.client(name),
                 learn_config=learn_config or self._learn_config,
                 variables=self._variables,
                 factory_module=config.get("module", self._factory_module),
@@ -319,37 +335,56 @@ class Hub:
         return self._services
 
     def stop_agent(self, name: str) -> None:
-        """Stop an injected agent.
+        """Stop an injected agent; a start of it that still waits fails.
 
-        Args:
-            name: Agent name.
+        An agent started under the name after the call is left alone.
+
+        Raises:
+            KeyError: There is no agent of that name.
         """
-        injected = name in self._injected
-        self._injected.discard(name)
+        start = self._injected.get(name)
+        if start is None:
+            self._require_agent(name)  # before it gets a turn, which is kept
+        turn = self._turn(name)
+        while not turn.acquire(timeout=_TURN_SECS):  # a start has it until its agent runs: end that
+            run = None if self._services is None else self._services.current(name)
+            if self._injected.get(name) is not start:
+                return  # the agent is gone (stopped, or its start failed), or was started since
+            if run is not None:  # looked up before the check: no later start's
+                run.cancel(self._config.stop_timeout)
         try:
-            if injected:
+            if self._injected.get(name) is start:
+                self._stop_in_turn(name, start)
+        finally:
+            turn.release()
+
+    def _stop_in_turn(self, name: str, start: object | None) -> None:
+        """End the service of the agent from *start* and give its name up, also if that fails."""
+        try:
+            if start is not None:
                 stop_agent(self._started_services(), name, self._config.stop_timeout)
         finally:
-            self._cleanup_agent_resources(name)
-            was_registered = self._registry.unregister(name)
-            if was_registered:
-                self._broadcast_membership(AgentLeft(agent_id=name, reason="shutdown"))
-            self._lg.info("agent stopped", extra={"agent": name})
+            self._give_up_name(name, start)
+
+    def _give_up_name(self, name: str, start: object | None) -> None:
+        """Take a stopped agent off bus and registry, unless another stop of it has done so."""
+        if self._injected.get(name) is not start:
+            return  # a signal's stop(), on this thread: the name may be another program's by now
+        self._bus.forget(self._bus.holder(name))  # one that was killed has not unregistered
+        if self._registry.unregister(name):
+            self._publish_membership(AgentLeft(agent_id=name, reason="shutdown"))
+        self._injected.pop(name, None)  # last: the name is another program's to take from here
+        self._lg.info("agent stopped", extra={"agent": name})
 
     def cleanup_dead_agents(self) -> list[str]:
-        """Remove dead agents from registry, free resources, and broadcast departures."""
+        """Remove dead agents from registry and bus, and publish their leaving."""
+        # Before the cleanup: a name it frees may be another program's at once
+        holders = {a.id: self._bus.holder(a.id) for a in self._registry.list_agents()}
         dead = self._registry.cleanup_dead()
         for agent_id in dead:
-            self._cleanup_agent_resources(agent_id)
-            self._broadcast_membership(AgentLeft(agent_id=agent_id, reason="dead"))
+            self._bus.forget(holders[agent_id])
+            self._publish_membership(AgentLeft(agent_id=agent_id, reason="dead"))
         return dead
-
-    def _cleanup_agent_resources(self, name: str) -> None:
-        """Clean up channel and transport for an agent."""
-        channel = self._channels.pop(name, None)
-        if channel is not None:
-            channel.close()
-        self._bus.remove_agent_transport(name)
 
     # =========================================================================
     # Agent communication
@@ -364,26 +399,20 @@ class Hub:
         kwargs: dict[str, Any] | None = None,
         timeout: float = 60.0,
     ) -> Answer:
-        """Ask an agent a question, in a session.
+        """Ask an agent a question; its answer, and the session it ran in.
 
-        Args:
-            name: Agent name.
-            question: Question text.
-            session: The session to continue, as an earlier answer returned
-                it; ``None`` opens a new one.
-            kwargs: Keyword arguments of the agent's own ``ask``, passed through unread.
-            timeout: Response timeout.
-
-        Returns:
-            The agent's answer and the session it ran in.
+        ``session`` is one an earlier answer returned, ``None`` a new one; ``kwargs`` are
+        keyword arguments of the agent's own ``ask``, passed through unread.
 
         Raises:
-            RuntimeError: If the agent returned a failure response (an
-                unknown session, or an agent without chat, among them), or a
-                reply that is no answer to an ask.
+            KeyError: No agent of that name is registered.
+            RuntimeError: The agent's response is a failure or no answer, or it is not on the bus.
+            TimeoutError: No response came within ``timeout`` seconds.
+            ChanClosedError: The bus has stopped.
         """
+        self._require_agent(name)
         req = AskRequest(question=question, session=session, kwargs=kwargs or {})
-        return answer(name, self._require_channel(name).submit(req, timeout=timeout))
+        return answer(name, self._client.submit(name, req, timeout))
 
     def ask_stream(
         self,
@@ -411,23 +440,22 @@ class Hub:
         A streamed ask's reply is its :class:`AskProgress` chunks, then the
         response; any other reply is the response alone.
         """
-        return self._require_channel(name).stream(request, timeout=timeout)
+        self._require_agent(name)
+        return self._client.stream(name, request, timeout)
 
     def feedback(self, name: str, message: str, timeout: float = 30.0) -> None:
         """Send feedback to an agent.
 
-        Args:
-            name: Agent name.
-            message: Feedback text.
-            timeout: Response timeout.
-
         Raises:
-            RuntimeError: If the agent returned a failure response.
+            KeyError: No agent of that name is registered.
+            RuntimeError: The agent's response is a failure, or it is not on the bus.
+            TimeoutError: No response came within ``timeout`` seconds.
+            ChanClosedError: The bus has stopped.
         """
-        channel = self._require_channel(name)
-        resp = channel.submit(FeedbackRequest(message=message), timeout=timeout)
-        if hasattr(resp, "success") and not resp.success:
-            raise RuntimeError(f"Agent {name} feedback failed: {getattr(resp, 'error', 'unknown')}")
+        self._require_agent(name)
+        resp = self._client.submit(name, FeedbackRequest(message=message), timeout)
+        if not resp.success:
+            raise RuntimeError(f"Agent {name} feedback failed: {resp.error}")
 
     def broadcast(self, message: Message) -> None:
         """Broadcast a message to all agents."""
@@ -441,27 +469,28 @@ class Hub:
     # Bus request handling (agent → hub)
     # =========================================================================
 
-    def _handle_bus_request(self, request: Request, sender_id: str | None) -> Response:
-        """Dispatch incoming bus requests from agents."""
+    def _handle_bus_request(self, request: Request, peer: bytes | None) -> Response:
+        """Dispatch incoming bus requests from agents, ``peer`` being their program if not this."""
         if isinstance(request, RegisterRequest):
-            return self._handle_register(request, sender_id)
+            return self._handle_register(request, peer)
         if isinstance(request, UnregisterRequest):
             return self._handle_unregister(request)
         if isinstance(request, HeartbeatRequest):
             return self._handle_heartbeat_p2p(request)
         if isinstance(request, ErrorRequest):
             return self._handle_error(request)
-        if isinstance(request, RelayRequest):
-            return self._handle_relay(request)
         return Response(id=request.id, success=False, error="unknown request type")
 
-    def _handle_register(self, req: RegisterRequest, sender_id: str | None) -> RegisterResponse:
+    def _handle_register(self, req: RegisterRequest, peer: bytes | None) -> Response:
         """Handle agent registration.
 
         Uses the registry's atomic register_or_merge to avoid TOCTOU races.
         Injected agents get capabilities/metadata merged; external agents
-        are registered normally.
+        are registered normally, but not under the name of an injected one.
         """
+        if peer is not None and req.agent_id in self._injected:  # it may be between two runs
+            error = f"agent name {req.agent_id} is taken"
+            return Response(id=req.id, success=False, error=error)
         is_new = self._registry.get(req.agent_id) is None
         entry = self._registry.register_or_merge(
             agent_id=req.agent_id,
@@ -474,7 +503,7 @@ class Hub:
             extra={"agent_id": req.agent_id, "capabilities": req.capabilities},
         )
         if is_new:
-            self._broadcast_membership(
+            self._publish_membership(
                 AgentJoined(
                     agent_id=req.agent_id,
                     agent_type=entry.agent_type.value,
@@ -488,7 +517,7 @@ class Hub:
         was_registered = self._registry.unregister(req.agent_id)
         self._lg.info("agent unregistered", extra={"agent_id": req.agent_id})
         if was_registered:
-            self._broadcast_membership(AgentLeft(agent_id=req.agent_id, reason="voluntary"))
+            self._publish_membership(AgentLeft(agent_id=req.agent_id, reason="voluntary"))
         return UnregisterResponse(id=req.id, agent_id=req.agent_id)
 
     def _handle_error(self, req: ErrorRequest) -> ErrorResponse:
@@ -502,42 +531,6 @@ class Hub:
             },
         )
         return ErrorResponse(id=req.id, acknowledged=True)
-
-    def _handle_relay(self, req: RelayRequest) -> RelayResponse:
-        """Relay a request from one agent to another.
-
-        Deserializes the inner request, forwards it to the target agent
-        via the target's channel, and wraps the response back.
-        """
-        from ..bus.protocol import MESSAGE_REGISTRY
-
-        target_channel = self._channels.get(req.to_agent)
-        if target_channel is None:
-            return self._relay_error(req, f"Target agent not found: {req.to_agent}")
-
-        inner_class = MESSAGE_REGISTRY.get(req.inner_type)
-        if inner_class is None:
-            return self._relay_error(req, f"Unknown inner message type: {req.inner_type}")
-
-        try:
-            inner_msg = inner_class.model_validate(req.inner_payload)
-            inner_resp = target_channel.submit(inner_msg, timeout=30.0)
-            return RelayResponse(
-                id=req.id,
-                from_agent=req.to_agent,
-                inner_type=getattr(inner_resp, "message_type", "response"),
-                inner_payload=inner_resp.model_dump(mode="json")
-                if hasattr(inner_resp, "model_dump")
-                else {},
-            )
-        except Exception as e:
-            return self._relay_error(req, str(e))
-
-    def _relay_error(self, req: RelayRequest, error: str) -> RelayResponse:
-        """Create an error RelayResponse."""
-        return RelayResponse(
-            id=req.id, success=False, error=error, from_agent=req.to_agent, inner_type="error"
-        )
 
     def _handle_heartbeat_response(self, message: Message) -> None:
         """Handle heartbeat response on pub/sub topic (agent responding to broadcast)."""
@@ -582,9 +575,7 @@ class Hub:
             }
         ]
 
-    def _require_channel(self, name: str) -> Correlator[Any]:
-        """Get channel for an agent, raising if not found."""
-        channel = self._channels.get(name)
-        if channel is None:
-            raise KeyError(f"No channel for agent: {name}")
-        return channel
+    def _require_agent(self, name: str) -> None:
+        """KeyError unless an agent *name* is registered."""
+        if self._registry.get(name) is None:
+            raise KeyError(f"Agent not found: {name}")

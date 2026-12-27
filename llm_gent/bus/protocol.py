@@ -32,7 +32,7 @@ class MessageTier(StrEnum):
     Inspired by FIX protocol session/application separation:
     - SYSTEM: infrastructure (heartbeat, registration, shutdown)
     - APPLICATION: business logic (ask, feedback, errors)
-    - CUSTOM: agent-defined protocols (relay, collaboration)
+    - CUSTOM: agent-defined protocols (collaboration)
     """
 
     SYSTEM = "system"
@@ -344,10 +344,7 @@ class ShutdownNotice(Message):
 
 
 class AgentJoined(Message):
-    """Hub broadcasts when an agent joins the swarm.
-
-    System-tier broadcast — no response expected.
-    """
+    """An agent has joined the swarm; the hub tells other programs, expecting no response."""
 
     message_type: ClassVar[str] = "agent_joined"
 
@@ -357,45 +354,12 @@ class AgentJoined(Message):
 
 
 class AgentLeft(Message):
-    """Hub broadcasts when an agent leaves the swarm.
-
-    System-tier broadcast — no response expected.
-    """
+    """An agent has left the swarm; the hub tells other programs, expecting no response."""
 
     message_type: ClassVar[str] = "agent_left"
 
     agent_id: str
     reason: str = "voluntary"  # voluntary | dead | shutdown
-
-
-# -- Relay (agent-to-agent via hub) --
-
-
-class RelayRequest(Request):
-    """Agent asks hub to forward a request to another agent.
-
-    The hub forwards the inner payload to the target agent,
-    waits for the response, and returns it to the sender.
-    """
-
-    message_type: ClassVar[str] = "relay_request"
-    tier: ClassVar[MessageTier] = MessageTier.CUSTOM
-
-    from_agent: str
-    to_agent: str
-    inner_type: str
-    inner_payload: dict[str, Any] = Field(default_factory=dict)
-
-
-class RelayResponse(Response):
-    """Hub returns the target agent's response to the sender."""
-
-    message_type: ClassVar[str] = "relay_response"
-    tier: ClassVar[MessageTier] = MessageTier.CUSTOM
-
-    from_agent: str
-    inner_type: str
-    inner_payload: dict[str, Any] = Field(default_factory=dict)
 
 
 # =============================================================================
@@ -404,6 +368,7 @@ class RelayResponse(Response):
 
 
 MESSAGE_REGISTRY: dict[str, type[Message]] = {
+    "response": Response,
     "register_request": RegisterRequest,
     "register_response": RegisterResponse,
     "heartbeat_request": HeartbeatRequest,
@@ -422,6 +387,4 @@ MESSAGE_REGISTRY: dict[str, type[Message]] = {
     "shutdown_notice": ShutdownNotice,
     "agent_joined": AgentJoined,
     "agent_left": AgentLeft,
-    "relay_request": RelayRequest,
-    "relay_response": RelayResponse,
 }
