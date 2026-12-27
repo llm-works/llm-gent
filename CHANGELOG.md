@@ -123,6 +123,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   once if the agent is not on the bus, or stops, restarts or is removed before it answers),
   `TimeoutError` when none comes in time, as when the agent's process is killed and not restarted,
   and `ChanClosedError` if the bus has stopped.
+- Breaking: `Hub.stop_agent` raises `KeyError` for an unknown agent, also for one already stopped;
+  `POST /agents/{name}/stop` answers 404 for it, before 200.
 - Breaking: an agent's name is its own until it unregisters or its program has gone: another
   program's registration under it fails, as does one under the name `hub`.
 - Breaking: a bus is spawned on a `Services`, the hub's after `bind()`, and runs once; `start()` and

@@ -14,7 +14,7 @@ import pytest
 from appinfra import DotDict
 from appinfra.app.fastapi.runtime.server import Server
 from appinfra.runtime import Chan, Runtime, Target, TaskState, this_task
-from appinfra.service import Service, Services
+from appinfra.service import NotReadyError, Service, Services
 
 from llm_gent.agents.default import Agent, ChatAgent
 from llm_gent.agents.default import Factory as DefaultFactory
@@ -46,7 +46,8 @@ from tests.integration._zmq import holds, send_until
 from tests.unit.test_runner import MockHandler
 
 
-pytestmark = pytest.mark.integration
+# A deadlock fails its test, by ending the test process: a stuck thread could not be ended
+pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
 
 
 def _start_hub(lg: Any, ports: list[int]) -> tuple[Hub, list[int]]:
@@ -216,12 +217,22 @@ class _FailsOnItsStop(Agent):
         raise RuntimeError("failed after its stop")
 
 
+class _NeverStarts(Agent):
+    """An agent whose start waits until it is told to stop."""
+
+    def start(self) -> None:
+        this_task().stop.wait()
+        raise RuntimeError("stopped as it started")
+
+
 class Factory(DefaultFactory):
     """Makes this module one that an agent's config can name."""
 
     agent_class = _FailsOnItsStop
 
     def _new_agent(self, agent_class: Any, config: DotDict) -> Any:
+        if config.get("never_starts"):
+            agent_class = _NeverStarts
         return super()._new_agent(_Echo if config.get("echo") else agent_class, config)
 
 
@@ -299,6 +310,27 @@ class TestAskOfAKilledAgent:
             next(chunks)
 
 
+@pytest.fixture
+def threads():
+    """Two threads; ask for them before the hub, whose stop then ends what they wait for."""
+    with ThreadPoolExecutor(2) as pool:
+        yield pool
+
+
+@pytest.mark.parametrize("execution", ["thread", "process"])
+def test_a_stop_ends_a_start_that_waits(threads, hub, execution):
+    config = _agent_config(execution) | {"module": __name__, "never_starts": True}
+    start = threads.submit(hub.start_agent, "a", DotDict(config))
+    send_until(lambda: None, holds(lambda: hub.registry.get("a") is not None))
+
+    threads.submit(hub.stop_agent, "a").result(10.0)
+
+    with pytest.raises(NotReadyError):
+        start.result(10.0)
+    assert hub.registry.get("a") is None
+    assert hub._injected == {}
+
+
 class TestOverlappingStartsAndStops:
     """Two threads start and stop "a": after that it is the hub's agent, or not there at all.
 
@@ -307,12 +339,6 @@ class TestOverlappingStartsAndStops:
 
     REPEATS = 20
 
-    @pytest.fixture
-    def other(self):
-        """The other thread."""
-        with ThreadPoolExecutor(1) as pool:
-            yield pool
-
     def _check(self, hub: Hub) -> None:
         """If "a" is there, it answers, and its stop ends its service."""
         if hub.registry.get("a") is not None:
@@ -320,9 +346,9 @@ class TestOverlappingStartsAndStops:
             hub.stop_agent("a")
         assert hub._services.current("a", timeout=5.0) is None
 
-    def test_a_restart_while_the_first_start_waits(self, hub, other):
+    def test_a_restart_while_the_first_start_waits(self, threads, hub):
         for _ in range(self.REPEATS):
-            first = other.submit(hub.start_agent, "a", _echo_config("a", "thread"))
+            first = threads.submit(hub.start_agent, "a", _echo_config("a", "thread"))
             while hub.registry.get("a") is None and not first.done():
                 pass  # it has yet to begin
 
@@ -333,7 +359,7 @@ class TestOverlappingStartsAndStops:
             assert hub.registry.get("a") is not None
             self._check(hub)
 
-    def test_two_stops_then_a_restart(self, hub, other, monkeypatch):
+    def test_two_stops_then_a_restart(self, threads, hub, monkeypatch):
         """Both stops are called before the restart, so its agent stays."""
         stops, turn = queue.Queue[str](), hub._turn
         for _ in range(self.REPEATS):
@@ -341,7 +367,7 @@ class TestOverlappingStartsAndStops:
 
             with monkeypatch.context() as patched:
                 patched.setattr(hub, "_turn", lambda name: stops.put(name) or turn(name))
-                second = other.submit(hub.stop_agent, "a")
+                second = threads.submit(hub.stop_agent, "a")
                 hub.stop_agent("a")
                 for _ in range(2):
                     stops.get(timeout=10.0)  # each has seen which start it is to end

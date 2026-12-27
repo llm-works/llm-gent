@@ -197,6 +197,21 @@ class TestCoreStop:
 
         assert core._holders == {}
 
+    @patch("llm_gent.runtime.core.AgentService")
+    def test_a_stop_spares_an_agent_restarted_as_it_finishes(
+        self, mock_svc_cls, core, registry, bus
+    ):
+        """The bus is to forget the agent the stop was called for, not the name's next one."""
+        _register_agent(registry)
+        bus.holder.side_effect = ["first", "second"]
+        core.start("test-agent")
+
+        with patch.object(core, "_lg") as lg:  # its "agent stopped" comes once a start may
+            lg.info.side_effect = lambda *_, **__: core.start("test-agent")
+            core.stop("test-agent")
+
+        bus.forget.assert_called_once_with("first")
+
 
 # =============================================================================
 # Ask / Feedback tests

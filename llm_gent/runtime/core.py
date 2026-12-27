@@ -117,6 +117,7 @@ class Core:
         if handle.state != State.RUNNING:
             return AgentInfo.from_handle(handle)
 
+        holder = self._holders.pop(name, None)  # before the state lets the agent start again
         handle.state = State.STOPPING
 
         try:
@@ -128,7 +129,7 @@ class Core:
             handle.error = str(e)
             self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
         finally:
-            if holder := self._holders.pop(name, None):  # None: another stop has taken it
+            if holder is not None:  # None: another stop has taken it
                 self._bus.forget(holder)  # one that was killed has not unregistered
 
         return AgentInfo.from_handle(handle)

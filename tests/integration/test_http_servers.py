@@ -121,3 +121,4 @@ class TestServe:
 
     def test_an_unknown_agent_is_not_found(self, http):
         assert http.post("/agents/b/ask", json={"question": "hello"}).status_code == 404
+        assert http.post("/agents/b/stop").status_code == 404

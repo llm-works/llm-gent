@@ -825,6 +825,12 @@ class TestHubStopAgent:
 
         assert hub.registry.get("agent-1") is None
 
+    def test_a_stop_of_an_unknown_agent_raises_and_leaves_nothing_behind(self, hub):
+        with pytest.raises(KeyError, match="Agent not found: ghost"):
+            hub.stop_agent("ghost")
+
+        assert hub._turns == {}
+
     def test_stop_agent_cleanup_on_runner_error(self, hub):
         """stop_agent cleans up even if stopping its service raises."""
         hub.registry.register("agent-1")
@@ -894,6 +900,24 @@ class TestHubStopAgent:
         assert hub.registry.get("a") is not None
         assert "a" in hub._injected
         hub._services.remove.assert_called_once()  # by the other stop
+
+    def test_a_waiting_stop_leaves_an_agent_restarted_meanwhile(self, hub):
+        """The name changes hands as the stop, not in its turn yet, asks the services for "a"."""
+        restarted = MagicMock()
+        hub._injected["a"] = object()
+        hub._turns["a"] = MagicMock()
+        hub._turns["a"].acquire.side_effect = [False, True]
+
+        def restart_first(*_, **__):
+            hub._injected["a"] = object()
+            return restarted
+
+        hub._services.remove.side_effect = lambda *_, **__: restart_first().cancel()
+        hub._services.current.side_effect = restart_first
+
+        hub.stop_agent("a")
+
+        restarted.cancel.assert_not_called()
 
 
 class TestHubGetInsights:

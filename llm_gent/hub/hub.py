@@ -337,16 +337,19 @@ class Hub:
 
         An agent started under the name after the call is left alone.
 
-        Args:
-            name: Agent name.
+        Raises:
+            KeyError: There is no agent of that name.
         """
         start = self._injected.get(name)
+        if start is None:
+            self._require_agent(name)  # before it gets a turn, which is kept
         turn = self._turn(name)
         while not turn.acquire(timeout=_TURN_SECS):  # a start has it until its agent runs: end that
+            run = None if self._services is None else self._services.current(name)
             if self._injected.get(name) is not start:
-                return  # another stop has ended it
-            if self._services is not None:
-                self._services.remove(name, timeout=self._config.stop_timeout)
+                return  # the agent is gone (stopped, or its start failed), or was started since
+            if run is not None:  # looked up before the check: no later start's
+                run.cancel(self._config.stop_timeout)
         try:
             if self._injected.get(name) is start:
                 self._stop_in_turn(name, start)
