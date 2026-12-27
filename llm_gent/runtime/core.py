@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from appinfra.service import Services
 
-from ..bus.client import HUB
+from ..bus.client import HUB, Client
 from .handle import AgentHandle, AgentInfo, State
 from .handler import Answer, answer
 from .service import AgentService, spawn_agent, stop_agent, target_of
@@ -22,7 +22,7 @@ from .service import AgentService, spawn_agent, stop_agent, target_of
 if TYPE_CHECKING:
     from appinfra.log import Logger
 
-    from ..bus.transport import Holder, ZMQCoordinatorBus
+    from ..bus.transport import ZMQCoordinatorBus
     from .registry import AgentRegistry
 
 
@@ -57,7 +57,7 @@ class Core:
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
-        self._holders: dict[str, Holder] = {}  # the running agents, as the bus knows them
+        self._registrants: dict[str, Client] = {}  # what each running agent registered with
 
     @property
     def registry(self) -> AgentRegistry:
@@ -117,7 +117,7 @@ class Core:
         if handle.state != State.RUNNING:
             return AgentInfo.from_handle(handle)
 
-        holder = self._holders.pop(name, None)  # before the state lets the agent start again
+        client = self._registrants.pop(name, None)  # before the state lets the agent start again
         handle.state = State.STOPPING
 
         try:
@@ -129,8 +129,9 @@ class Core:
             handle.error = str(e)
             self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
         finally:
-            if holder is not None:  # None: another stop has taken it
-                self._bus.forget(holder)  # one that was killed has not unregistered
+            if client is not None:  # None: another stop has taken it
+                # One that was killed has not unregistered; by now, the name may be another's
+                self._bus.forget(self._bus.held_by(client))
 
         return AgentInfo.from_handle(handle)
 
@@ -195,12 +196,13 @@ class Core:
         config = handle.config
         config["name"] = handle.name
 
+        client = self._bus.client(handle.name)
         service = AgentService(
             lg=self._lg,
             agent_name=handle.name,
             config=config,
             llm_config=self._llm_config,
-            bus=self._bus.client(handle.name),
+            bus=client,
             learn_config=self._learn_config,
             variables=self._variables,
             factory_module=config.get("module", self._factory_module),
@@ -212,6 +214,5 @@ class Core:
             restart=None,
             stop_timeout=self._stop_timeout,
         )
-        # Now, not at the stop: its run may end before that, and another agent take the name
-        self._holders[handle.name] = self._bus.holder(handle.name)
+        self._registrants[handle.name] = client
         self._lg.debug("agent service started", extra={"agent": handle.name})

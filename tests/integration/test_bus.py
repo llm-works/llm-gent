@@ -45,6 +45,7 @@ from llm_gent.bus.transport import (
     ZMQWorkerBus,
 )
 from llm_gent.runtime import AgentRegistry, AgentRunner, Answer, Core
+from llm_gent.runtime.service import spawn_agent
 from tests.integration._ports import (
     coordinator_config,
     start_on_free_ports,
@@ -363,6 +364,34 @@ class TestNames:
         assert not killed.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT).success
         assert client.submit("a", AskRequest(question="hi"), LIMIT).response == "hi"
 
+    @pytest.mark.parametrize("known", [True, False])
+    def test_an_agents_old_run_does_not_unregister_one_that_registers(self, swarm, serve, known):
+        """Before the hub has answered: it could not tell the two, both of one program, apart."""
+        bus, ask = swarm.programs[0], AskRequest(question="hi")
+        old = swarm.join(bus, "a")[0] if known else bus.client("a")
+        serve(swarm.join(bus, "b")[1], _echo)
+        registering, answer = threading.Event(), threading.Event()
+
+        def answer_late(request: Request, peer: bytes | None) -> Response:
+            registering.set()
+            answer.wait(LIMIT)
+            return _register(request, peer)
+
+        swarm.hub.on_request(answer_late)
+        with ThreadPoolExecutor(1) as pool:
+            joined = pool.submit(swarm.join, bus, "a")
+            assert registering.wait(LIMIT)
+            late = old._call(HUB, UnregisterRequest(agent_id="a"), None)
+            bus._chan.post(late)
+            bus.client("asker").submit("b", ask, LIMIT)  # so the bus has taken what came before
+            answer.set()
+            serve(joined.result(LIMIT)[1], _echo)
+
+        left = late.replies.recv(LIMIT)
+        response = swarm.hub.client(HUB).submit("a", ask, LIMIT)
+        assert (response.success, response.error) == (True, None)
+        assert not left.success
+
     def test_a_name_is_free_once_its_program_has_gone(self, swarm, serve):
         """The program ended without unregistering its agent, which starts again in another."""
         swarm.join(swarm.programs[0], "a")
@@ -419,6 +448,27 @@ class TestNames:
         assert core.start("a").status == "running"
         swarm.services.remove("a").join()
         serve(swarm.join(swarm.programs[0], "a")[1], _echo)
+
+        core.stop("a")
+
+        response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
+        assert (response.success, response.error) == (True, None)
+
+    def test_a_name_taken_during_a_core_agents_start_stays_with_its_holder(
+        self, swarm, serve, test_logger, monkeypatch
+    ):
+        """The Core's agent has ended as soon as it ran, before start() has returned."""
+        agents = AgentRegistry(test_logger)
+        agents.register("a", _echo_config("a", "thread"))
+        core = Core(test_logger, swarm.services, agents, None, swarm.hub, stop_timeout=LIMIT)
+
+        def spawn_and_lose(*args: Any, **kwargs: Any) -> None:
+            spawn_agent(*args, **kwargs)
+            swarm.services.remove("a").join()
+            serve(swarm.join(swarm.programs[0], "a")[1], _echo)
+
+        monkeypatch.setattr("llm_gent.runtime.core.spawn_agent", spawn_and_lose)
+        assert core.start("a").status == "running"
 
         core.stop("a")
 

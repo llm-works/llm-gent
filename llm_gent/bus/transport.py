@@ -451,6 +451,12 @@ class ZMQCoordinatorBus(_Bus):
         """Who holds ``name`` now, to give to :meth:`forget`."""
         return Holder(name, self._agents.get(name))
 
+    def held_by(self, client: Client) -> Holder:
+        """The holder of ``client``'s name if ``client`` registered it, else nobody."""
+        agent = self._agents.get(client.name)
+        its_own = isinstance(agent, _Local) and agent.client == client.id
+        return Holder(client.name, agent if its_own else None)
+
     def forget(self, holder: Holder) -> None:
         """Drop an agent, wherever it is: requests to it fail, also those it has not answered.
 
@@ -566,14 +572,28 @@ class ZMQWorkerBus(_Bus):
     async def _passed_on(self, call: Call) -> bool:
         """As the base; an agent that unregisters is dropped here, whatever the hub will answer."""
         request = call.request
-        if isinstance(request, UnregisterRequest) and request.agent_id in self._agents:
-            if not self._holds(call, request.agent_id):  # the hub cannot tell: it sees no clients
-                await self._fail([call], _not_yours(request.agent_id))
-                return True
+        if not isinstance(request, UnregisterRequest):
+            return await super()._passed_on(call)
+        name, superseded = request.agent_id, self._superseded(call, request.agent_id)
+        if self._holds(call, name):
             del self._calls[call.id]  # not one of those the agent leaves
-            await self._drop(request.agent_id, f"agent {request.agent_id} has left the bus")
+            await self._drop(name, f"agent {name} has left the bus")
             self._calls[call.id] = call
+        if superseded:  # the hub cannot tell: it sees no clients
+            await self._fail([call], _not_yours(name))
+            return True
         return await super()._passed_on(call)
+
+    def _superseded(self, call: Call, name: str) -> bool:
+        """True if another client here holds agent ``name``, or waits for the hub to register it."""
+        if name in self._agents and not self._holds(call, name):
+            return True
+        return any(
+            isinstance(c.request, RegisterRequest)
+            and c.request.agent_id == name
+            and c.caller != call.caller
+            for c in self._calls.values()
+        )
 
     async def _publish(self, publication: Publication) -> None:
         """An agent's goes to the hub."""

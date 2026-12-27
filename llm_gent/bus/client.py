@@ -95,7 +95,7 @@ class Client:
 
     def __init__(self, name: str, bus: Chan[Any]) -> None:
         self.name = name
-        self._id = uuid4().hex
+        self.id = uuid4().hex  # also in another process, where the agent has a copy
         self._bus = bus
 
     def register(self, request: RegisterRequest, mailbox: Mailbox, timeout: float) -> Response:
@@ -128,7 +128,7 @@ class Client:
 
     def _call(self, to: str, request: Request, mailbox: Mailbox | None) -> Call:
         """A call of this client, with a Chan of its own for the reply."""
-        return Call(self.name, to, request, Chan(None), self._id, mailbox)
+        return Call(self.name, to, request, Chan(None), self.id, mailbox)
 
     def _chunks(self, call: Call, timeout: float) -> Iterator[Response]:
         """Make the call, and yield its reply; the bus is told once that has ended."""

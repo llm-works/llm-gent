@@ -157,15 +157,16 @@ class TestCoreStop:
         assert info.status == State.CREATED.value
 
     @patch("llm_gent.runtime.core.AgentService")
-    def test_stop_running_agent(self, mock_svc_cls, core, registry, services, bus):
+    def test_stop_running_agent(self, mock_svc_cls, core, registry, services, bus, client):
         """Stop removes the agent's service, waits for it to end and sets STOPPED."""
         _register_agent(registry)
         core.start("test-agent")
-        bus.holder.assert_called_once_with("test-agent")
+        assert mock_svc_cls.call_args.kwargs["bus"] is client  # what it registers with
 
         info = core.stop("test-agent")
 
-        bus.forget.assert_called_once_with(bus.holder.return_value)  # it may have been killed
+        bus.held_by.assert_called_once_with(client)
+        bus.forget.assert_called_once_with(bus.held_by.return_value)  # it may have been killed
         assert info.status == State.STOPPED.value
         services.remove.assert_called_once_with("test-agent", timeout=7.0)
         services.remove.return_value.join.assert_called_once_with()
@@ -195,7 +196,7 @@ class TestCoreStop:
 
         core.stop("test-agent")
 
-        assert core._holders == {}
+        assert core._registrants == {}
 
     @patch("llm_gent.runtime.core.AgentService")
     def test_a_stop_spares_an_agent_restarted_as_it_finishes(
@@ -203,14 +204,15 @@ class TestCoreStop:
     ):
         """The bus is to forget the agent the stop was called for, not the name's next one."""
         _register_agent(registry)
-        bus.holder.side_effect = ["first", "second"]
+        bus.client.side_effect = ["first", "second"]
         core.start("test-agent")
 
         with patch.object(core, "_lg") as lg:  # its "agent stopped" comes once a start may
             lg.info.side_effect = lambda *_, **__: core.start("test-agent")
             core.stop("test-agent")
 
-        bus.forget.assert_called_once_with("first")
+        bus.held_by.assert_called_once_with("first")
+        bus.forget.assert_called_once_with(bus.held_by.return_value)
 
 
 # =============================================================================
