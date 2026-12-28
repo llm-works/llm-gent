@@ -399,6 +399,18 @@ class TestAKilledAgent:
         assert "process exited with code -9" in entry.error
 
 
+def test_an_ask_of_a_frozen_agent_ends_at_its_timeout(threads, hub):
+    """The agent's process can neither answer nor keep the time."""
+    hub.start_agent("a", _echo_config("a", "process"))
+    pid = hub._services.current("a", timeout=5.0).process.detail().pid
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        asked = threads.submit(hub.ask, "a", "hello", timeout=0.1)
+        assert isinstance(asked.exception(10.0), TimeoutError)
+    finally:
+        os.kill(pid, signal.SIGCONT)  # frozen, it would hold the hub's stop up to its limit
+
+
 def test_the_entry_of_an_agent_that_ended_by_itself_says_so(hub):
     entry = hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"returns": True}))
 

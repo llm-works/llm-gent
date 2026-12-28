@@ -31,7 +31,7 @@ from llm_gent.bus.transport import MEMBERSHIP
 from llm_gent.core.agent import AskStep
 from llm_gent.hub import Hub, HubConfig
 from llm_gent.hub.heartbeat import HeartbeatService
-from llm_gent.hub.registry import AgentType
+from llm_gent.hub.registry import AgentHealth, AgentType
 from llm_gent.runtime.handler import Answer
 
 
@@ -895,6 +895,17 @@ class TestHubStopAgent:
         hub._services.remove.return_value.join.assert_called_once()
         assert "agent-1" not in hub._injected
         assert hub.registry.get("agent-1") is None
+
+    def test_the_entry_kept_from_its_start_says_it_is_down(self, hub):
+        """Also if the hub has not seen its run end: a thread may run on past its stop."""
+        entry, run = hub.registry.register("agent-1", AgentType.INJECTED), MagicMock()
+        hub._injected["agent-1"] = object()
+        assert hub.registry.run_started("agent-1", run)
+
+        hub.stop_agent("agent-1")
+
+        assert (entry.health, entry.is_alive()) == (AgentHealth.UNHEALTHY, False)
+        run.end.assert_called_once_with()
 
     def test_stop_agent_without_runner(self, hub):
         """stop_agent works even if no runner exists for the agent."""

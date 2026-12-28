@@ -402,7 +402,8 @@ class Hub:
         entry = self._registry.get(name)
         self._registry.unregister(name)
         if entry is not None and entry.run is not None:  # a thread left running does not end it
-            entry.run.end()
+            run, entry.run = entry.run, None  # not before: a restart's run could still come
+            run.end()
         self._injected.pop(name, None)  # last: the name is another program's to take from here
         self._lg.info("agent stopped", extra={"agent": name})
 
