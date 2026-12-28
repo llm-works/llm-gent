@@ -29,7 +29,10 @@ class AskStep:
 
 
 OnAskStep = Callable[[AskStep], None]
-"""Takes the steps of an ask as the agent reports them."""
+"""Takes the steps of an ask as the agent reports them.
+
+It may block, while the caller has too much unread: a coroutine calls it in a thread.
+"""
 
 
 class Chat(ABC):
@@ -50,7 +53,7 @@ class Chat(ABC):
             question: The question to answer.
             session: The id of the session to continue, as an earlier answer
                 returned it; ``None`` opens a new session.
-            on_step: Called with each step of the ask while it runs.
+            on_step: Called with each step of the ask while it runs; may block.
 
         Returns:
             The answer; its ``session`` continues the conversation.

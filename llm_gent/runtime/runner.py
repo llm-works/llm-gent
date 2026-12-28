@@ -494,7 +494,9 @@ class AgentRunner(BaseAgentRunner, Service):
                 self._lg.warning(
                     "broadcast not handled", extra={"agent": self._agent_id, "exception": e}
                 )
-        self._inbox.close()  # the bus has stopped: the run fails, as nobody can ask the agent
+        # The bus has stopped, or the agent's next run has its place: the run fails, as nobody can
+        # ask it
+        self._inbox.close()
 
     def _handle_broadcast(self, message: Message) -> None:
         """Handle broadcast messages from hub (system-tier).

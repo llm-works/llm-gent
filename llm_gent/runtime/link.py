@@ -9,7 +9,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from appinfra.runtime import (
-    BacklogError,
     Chan,
     ChanClosedError,
     ChanReply,
@@ -51,8 +50,8 @@ class Run:
     def stream(self, request: Request, timeout: float) -> Iterator[Response]:
         """Send ``request``; its reply chunk by chunk.
 
-        The last is a failed response if the agent is busy, the run ends first, or the chunks are
-        read too slowly.
+        The last is a failed response if the agent is busy, or the run ends first. The agent waits
+        while too much of the reply is unread.
 
         Raises:
             TimeoutError: No chunk came within ``timeout`` seconds.
@@ -64,5 +63,3 @@ class Run:
         except RuntimeError as e:
             error = no_answer(self._name, self._client, e)
             yield Response(id=request.id, success=False, error=error)
-        except BacklogError as e:
-            yield Response(id=request.id, success=False, error=str(e))

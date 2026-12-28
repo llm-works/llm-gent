@@ -61,7 +61,8 @@ class Handler(Protocol):
             session: The session to continue, as an earlier answer returned
                 it; ``None`` opens a new one.
             kwargs: Keyword arguments of the agent's own ``ask``.
-            on_step: For a streamed ask, takes each step while it runs.
+            on_step: For a streamed ask, takes each step while it runs; may block, so a
+                coroutine calls it in a thread.
 
         Returns:
             The answer and its session.

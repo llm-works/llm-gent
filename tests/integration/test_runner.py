@@ -3,7 +3,11 @@
 
 """The runners on a real runtime: an agent's own loop, and AgentRunner as a service."""
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 from appinfra.runtime import (
@@ -18,13 +22,16 @@ from appinfra.runtime import (
 )
 from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import RestartPolicy, Services
+from llm_saia import TaskResult
 
-from llm_gent.bus.protocol import FeedbackRequest
+from llm_gent.agents.default.agent import OnIteration
+from llm_gent.bus.protocol import AskRequest, FeedbackRequest
 from llm_gent.bus.transport import ZMQWorkerBus
 from llm_gent.runtime import Answer
 from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner
 
-from ..unit.test_runner import MockHandler, StubService
+from ..unit.test_runner import MockHandler, StubService, _managed
+from ..unit.test_sessions import _agent
 from ._ports import start_on_free_ports, worker_config
 from .test_hub import _start_hub
 
@@ -133,6 +140,37 @@ class TestManagedAgentLoop:
         task = runtime.spawn(_run_own_loop, target=target)
 
         assert task.wait(timeout=30.0) == (["hello"], "FeedbackResponse")
+
+
+def test_a_chat_agents_steps_wait_for_a_slow_reader():
+    """It reports them on the event loop of its ask, which a wait would block."""
+    behind = threading.Event()
+    made = SimpleNamespace(input_tokens=1, output_tokens=1, tool_calls=[])
+
+    async def complete(prompt: str, on_iteration: OnIteration) -> TaskResult:
+        try:
+            for i in range(6):
+                if i == 2:  # the step before is unread: there is no room for this one
+                    behind.set()
+                await on_iteration(i, made)
+        finally:  # it failed on the way: the reader is not to wait for it
+            behind.set()
+        return TaskResult(completed=True, output="done", iterations=6, history=[])
+
+    saia = MagicMock(complete=complete)
+    saia.compose.return_value = "hi"
+    runner = _managed(_agent(saia), inbox_config=InboxConfig(max_unread=1))
+    with ThreadPoolExecutor(1) as pool:
+        served = pool.submit(runner._serve_next, 10.0, StopSignal())
+        chunks = runner._inbox.client().stream(AskRequest(question="hi", stream=True), 10.0)
+        first = next(chunks)
+        assert behind.wait(10.0)
+
+        *steps, last = chunks
+
+        served.result(10.0)
+    assert (last.success, last.error, last.response) == (True, None, "done")
+    assert [s.data["iteration"] for s in (first, *steps)] == list(range(6))
 
 
 class TestAgentRunnerService:
