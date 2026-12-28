@@ -123,8 +123,9 @@ class BaseAgentRunner(ABC):
             key, request = self._inbox.recv(timeout, stop=stop)
         except (TimeoutError, StoppedError):
             return
-        response = self._handle_request(request, partial(self._inbox.reply, key, final=False))
-        self._inbox.reply(key, response)
+        # A step waits for its caller to read, or leave, once too much is unread
+        send = partial(self._inbox.reply, key, final=False, timeout=None, stop=stop)
+        self._inbox.reply(key, self._handle_request(request, send))
 
     def _close_inbox(self) -> None:
         """Take no more requests, and fail those that came too late to be served."""
@@ -402,7 +403,9 @@ class AgentRunner(BaseAgentRunner, Service):
         services.spawn(bus := ZMQWorkerBus.discover(lg, "http://hub:8080"))
         services.spawn(AgentRunner(lg, MyHandler(), "my-agent", bus)).wait_ready()
 
-    Broadcasts are handled on the runtime's event loop, also while the agent is busy.
+    ``inbox_config`` limits what the agent takes on: with ``max_pending`` requests unanswered it
+    is busy, and one more fails. Its ``response_timeout`` has no effect: a request has its
+    caller's. Broadcasts are handled on the runtime's event loop, also while the agent is busy.
     """
 
     default_target = Target.LOCAL  # the handler lives in this process
@@ -415,10 +418,11 @@ class AgentRunner(BaseAgentRunner, Service):
         bus: ZMQWorkerBus,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        inbox_config: InboxConfig = InboxConfig(),
     ) -> None:
         super().__init__(lg=lg, agent_id=agent_id, handler=handler)
         self._bus = bus.client(agent_id)
-        self._inbox_config = bus.config.inbox
+        self._inbox_config = inbox_config
         self._capabilities = capabilities or []
         self._metadata = metadata or {}
         self.depends_on = (bus.name,)

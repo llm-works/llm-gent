@@ -20,8 +20,9 @@ import sys
 import urllib.parse
 import urllib.request
 from abc import abstractmethod
+from collections import Counter
 from collections.abc import AsyncGenerator, Awaitable, Callable, Hashable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
 from uuid import uuid4
@@ -41,13 +42,14 @@ from appinfra.runtime import (
 )
 from appinfra.service import AsyncService
 
-from .client import HUB, Call, Client, Join, Publication
+from .client import HUB, Call, Client, Join, Publication, no_answer
 from .protocol import (
     MESSAGE_REGISTRY,
     Envelope,
     Message,
     RegisterRequest,
     Request,
+    RequestAbandoned,
     Response,
     UnregisterRequest,
 )
@@ -92,8 +94,6 @@ class WorkerBusConfig:
     router_port: int = 5555
     pub_port: int = 5556
     sub_port: int = 5557
-    inbox: InboxConfig = field(default_factory=InboxConfig)
-    """The limits of each agent's Inbox: the requests that may wait for it, among them."""
 
     @property
     def router_addr(self) -> str:
@@ -140,7 +140,7 @@ class _Asked:
     """A call the bus has not answered yet.
 
     ``peer`` is the ZMQ identity of the program it comes from, None if that is
-    this one; ``gone`` is set once its caller, if of this program, has left.
+    this one; ``gone`` is set once its caller has left.
     """
 
     call: Call
@@ -168,7 +168,7 @@ class _Bus(AsyncService):
         self._inbox = Inbox(_BUS_INBOX)
         self._notes: Chan[Publication | Holder] = Chan(None)
         self._agents: dict[str, Join | bytes] = {}  # bytes: its program's ZMQ identity
-        self._newest: dict[str, Join] = {}  # by name, of this program's agents, joining ones too
+        self._joining: Counter[str] = Counter()  # by name, the Joins the hub has yet to answer
         self._asked: dict[str, set[_Asked]] = {}  # by the agent asked
         self._replies: dict[str, Chan[Response]] = {}  # from other programs, by the id asked with
         self._handlers: dict[str, list[MessageHandler]] = {}
@@ -300,18 +300,21 @@ class _Bus(AsyncService):
     async def _from_program(self, peer: bytes | None, asked: _Asked) -> AsyncGenerator[Response]:
         """The reply from another program, a failure if there is none, or it is not connected."""
         call, asked_with = asked.call, uuid4().hex  # the request's own id may be sent twice
+        request, final = _envelope(call, call.request, asked_with), False
         replies = self._replies[asked_with] = Chan(None)
         try:
-            if peer is None or not await self._sent(peer, _envelope(call, asked_with)):
+            if peer is None or not await self._sent(peer, request):
+                final = True
                 yield call.failure(f"agent {call.to} is not on the bus")
-                return
-            final = False
             while not final:
                 chunk = await replies.arecv(stop=asked.gone)
                 chunk.id, final = call.request.id, _is_final(chunk)
                 yield chunk
         finally:
             del self._replies[asked_with]
+            if peer is not None and not final and call.to != HUB:  # the hub answers at once
+                abandoned = RequestAbandoned(id=asked_with)
+                await self._guarded(self._sent(peer, _envelope(call, abandoned, asked_with)))
 
     async def _answer(self, key: Hashable, response: Response, final: bool) -> None:
         """Send a client a chunk of its reply; one that reads slowly is waited for."""
@@ -338,31 +341,44 @@ class _Bus(AsyncService):
 
     async def _seat(self, asked: _Asked) -> None:
         """Have an agent of this program on the bus until it leaves, unless the hub refuses it."""
-        join, refused = cast(Join, asked.call), False
-        self._newest[join.source] = join
+        join = cast(Join, asked.call)
+        answer: Response | None = None
         try:
-            [response] = [chunk async for chunk in self._chunks(asked)]
-            refused = not response.success
-            if not refused:
-                await self._put(join.source, join)
-            await asked.reply(response, refused)
-            if not refused:
+            answer = await self._registered(asked, join)
+            await asked.reply(answer, not answer.success)
+            if answer.success:
                 await asked.gone.stopped()
         finally:
             try:
-                await self._unseat(asked, join, refused)
+                await self._unseat(asked, join, unanswered=answer is None)
             finally:
                 join.notices.close()
 
-    async def _unseat(self, asked: _Asked, join: Join, refused: bool) -> None:
+    async def _registered(self, asked: _Asked, join: Join) -> Response:
+        """The hub's answer to a Join; the agent is on the bus then, unless refused."""
+        name = join.source
+        self._joining[name] += 1
+        try:
+            [answer] = [chunk async for chunk in self._chunks(asked)]
+            if answer.success:
+                await self._put(name, join)
+            return answer
+        finally:
+            self._joining[name] -= 1
+            if not self._joining[name]:
+                del self._joining[name]
+
+    async def _unseat(self, asked: _Asked, join: Join, unanswered: bool) -> None:
         """Take an agent off the bus: it has left, or the bus is stopping."""
         name = join.source
-        if asked.gone.is_set() and self._agents.get(name) is join:
-            await self._drop(name, f"agent {name} has left the bus")
-        if self._newest.get(name) is join:  # else the hub has its next run under that name
-            del self._newest[name]
-            if not refused:
-                await self._guarded(self._unregister(name))
+        if held := self._agents.get(name) is join:
+            del self._agents[name]
+            if asked.gone.is_set():  # else finalize() fails the calls to it
+                await self._fail(name, f"agent {name} has left the bus")
+        # The hub knows the agents here by name only: it is not told while another has, or may
+        # soon have, this one. Nor once the bus has forgotten the agent: the name is not its own.
+        if (held or unanswered) and name not in self._agents and name not in self._joining:
+            await self._guarded(self._unregister(name))
 
     @abstractmethod
     async def _unregister(self, name: str) -> None:
@@ -374,8 +390,11 @@ class _Bus(AsyncService):
         self._agents[name] = agent
 
     async def _drop(self, name: str, error: str) -> None:
-        """Forget an agent, and fail the calls it leaves."""
-        if self._agents.pop(name, None) is not None:
+        """Forget an agent, have it know if it is here, and fail the calls it leaves."""
+        agent = self._agents.pop(name, None)
+        if isinstance(agent, Join):
+            agent.notices.close()
+        if agent is not None:
             await self._fail(name, error)
 
     @abstractmethod
@@ -428,7 +447,7 @@ class _Bus(AsyncService):
             await asyncio.sleep(0)  # receiving does not yield while messages wait
 
     async def _from_peer(self, frames: list[bytes]) -> None:
-        """Take another program's request, or its reply, or a chunk of one, to a call sent there."""
+        """Take another program's request, that it is given up, or a reply to a call sent there."""
         envelope = Envelope.from_bytes(frames[-1])
         try:
             message = envelope.unwrap(MESSAGE_REGISTRY)
@@ -439,6 +458,8 @@ class _Bus(AsyncService):
             await self._asked_by(frames[0], envelope, message)
         elif isinstance(message, Response):
             self._replied(message)
+        elif isinstance(message, RequestAbandoned):
+            self._abandoned(frames[0], envelope.target or HUB, message.id)
 
     async def _asked_by(self, peer: bytes, envelope: Envelope, request: Request) -> None:
         """Answer another program's request."""
@@ -454,6 +475,13 @@ class _Bus(AsyncService):
             await self._worked_on(asked, self._pass_on)
         else:
             self._start(asked, self._pass_on)
+
+    def _abandoned(self, peer: bytes, to: str, request_id: str) -> None:
+        """End the work on another program's request to agent ``to``: its caller has left."""
+        for asked in self._asked.get(to, ()):
+            if asked.peer == peer and asked.call.request.id == request_id:
+                asked.gone.set()
+                return
 
     def _replied(self, response: Response) -> None:
         """Give a call sent to another program its reply; dropped if it waits no more."""
@@ -480,9 +508,9 @@ def _is_final(response: Response) -> bool:
     return getattr(response, "is_final", True)
 
 
-def _envelope(call: Call, asked_with: str) -> Envelope:
-    """A call as sent to another program, which replies to the id ``asked_with``."""
-    envelope = call.request.to_envelope()
+def _envelope(call: Call, message: Message, asked_with: str) -> Envelope:
+    """A message of a call to another program, which knows the call by the id ``asked_with``."""
+    envelope = message.to_envelope()
     envelope.source, envelope.target = call.source, call.to
     envelope.payload["id"] = asked_with
     return envelope
@@ -498,7 +526,9 @@ async def _from_agent(agent: Join, asked: _Asked) -> AsyncGenerator[Response]:
                 yield chunk
     except ChanClosedError:
         yield call.failure(f"agent {call.to} is not on the bus")
-    except (BacklogError, RuntimeError) as e:  # read too slowly, or too many wait for it
+    except RuntimeError as e:
+        yield call.failure(no_answer(call.to, agent.inbox, e))
+    except BacklogError as e:  # read too slowly
         yield call.failure(str(e))
 
 
@@ -641,7 +671,7 @@ class ZMQWorkerBus(_Bus):
 
     def __init__(self, lg: Logger, config: WorkerBusConfig | None = None) -> None:
         super().__init__(lg)
-        self.config = config or WorkerBusConfig()
+        self._config = config or WorkerBusConfig()
         self.subscribe(BROADCAST, self._tell_agents)
 
     @classmethod
@@ -656,7 +686,7 @@ class ZMQWorkerBus(_Bus):
     async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
         """Connect to the hub; what is sent before it is there waits for it."""
         self._check_not_ended()
-        cfg = self.config
+        cfg = self._config
         ctx = zmq.asyncio.Context()
         sockets = _Sockets(ctx, *(ctx.socket(k) for k in (zmq.DEALER, zmq.PUB, zmq.SUB)))
         # No limit: past one, a send fails; requests pile up while the hub is away

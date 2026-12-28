@@ -54,8 +54,14 @@ class Publication:
     message: Message
 
 
+def no_answer(name: str, inbox: InboxClient, error: RuntimeError) -> str:
+    """Why asking agent ``name`` through ``inbox`` raised ``error``: it is busy if that is full."""
+    busy = inbox.pending_count >= inbox.config.max_pending
+    return f"agent {name} {'is busy' if busy else 'did not answer'}: {error}"
+
+
 class Membership:
-    """An agent's place on the bus: until it leaves, or its process ends."""
+    """An agent's place on the bus: until it leaves, or nothing refers to this any more."""
 
     def __init__(self, reply: Generator[Response], notices: Chan[Message]) -> None:
         """The place that the bus keeps while ``reply``, to the agent's Join, is open."""
@@ -89,6 +95,8 @@ class Client:
         timeout: float,
     ) -> Membership:
         """Put the agent on the bus, to be asked through ``inbox``; see :class:`Join`.
+
+        Keep the result: the agent leaves once nothing refers to it.
 
         Raises:
             RuntimeError: The hub refused it, or the bus stopped meanwhile.

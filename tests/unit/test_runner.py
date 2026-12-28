@@ -36,7 +36,7 @@ from llm_gent.bus.protocol import (
     ShutdownRequest,
     ShutdownResponse,
 )
-from llm_gent.bus.transport import HEARTBEAT, WorkerBusConfig
+from llm_gent.bus.transport import HEARTBEAT
 from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
 from llm_gent.runtime.handler import Answer, Handler
 from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner, _AgentHandler
@@ -70,9 +70,7 @@ def chat_agent():
 @pytest.fixture
 def bus():
     """The bus of an external runner's program."""
-    bus = MagicMock()
-    bus.config = WorkerBusConfig()
-    return bus
+    return MagicMock()
 
 
 @pytest.fixture
@@ -777,20 +775,22 @@ class TestServeNext:
         assert (key, response.response) == ("k-1", "42")
 
     def test_the_steps_of_a_streamed_ask_go_before_its_response(self, chat_agent):
+        """A step waits, until the stop, while its caller has too much to read."""
+
         def ask(question: str, session: str | None, on_step: OnAskStep) -> ExecutionResult:
             on_step(AskStep("model_call", {"iteration": 1}))
             return ExecutionResult(success=True, content="42", session="s")
 
         chat_agent.ask.side_effect = ask
-        runner = _managed(chat_agent)
+        runner, stop = _managed(chat_agent), StopSignal()
         runner._inbox = MagicMock()
         runner._inbox.recv.return_value = ("k-1", AskRequest(question="test?", stream=True))
 
-        runner._serve_next(None, StopSignal())
+        runner._serve_next(None, stop)
 
         step, last = runner._inbox.reply.call_args_list
         assert isinstance(step.args[1], AskProgress)
-        assert step.kwargs == {"final": False}
+        assert step.kwargs == {"final": False, "timeout": None, "stop": stop}
         assert isinstance(last.args[1], AskResponse)
         assert last.kwargs == {}
 
@@ -1039,15 +1039,22 @@ class TestAgentRunnerService:
         with pytest.raises(RuntimeError, match="'ext-agent' is not running"):
             runner.request_shutdown()
 
-    def test_setup_joins_the_bus(self, ext_runner):
-        ext_runner.setup()
+    def test_setup_joins_the_bus(self, bus, handler):
+        """With an Inbox of the limits the runner was given."""
+        limits, about = InboxConfig(max_pending=3), {"version": "1.0"}
+        runner = AgentRunner(
+            MagicMock(), handler, "ext-agent", bus, ["search"], about, inbox_config=limits
+        )
 
-        request, inbox, notices = ext_runner._bus.join.call_args.args
+        runner.setup()
+
+        request, inbox, notices = runner._bus.join.call_args.args
         assert request.agent_id == "ext-agent"
-        assert request.capabilities == ["search", "summarize"]
-        assert request.metadata == {"version": "1.0"}
+        assert request.capabilities == ["search"]
+        assert request.metadata == about
         assert isinstance(inbox, InboxClient)
-        assert notices is ext_runner._notices
+        assert inbox.config is limits
+        assert notices is runner._notices
 
     def test_a_refused_registration_fails_the_setup(self, ext_runner):
         error = RuntimeError("registration refused: not you")

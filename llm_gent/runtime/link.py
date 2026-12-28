@@ -18,6 +18,7 @@ from appinfra.runtime import (
     StopSignal,
 )
 
+from ..bus.client import no_answer
 from ..bus.protocol import AgentStats, Request, Response
 
 
@@ -50,15 +51,18 @@ class Run:
     def stream(self, request: Request, timeout: float) -> Iterator[Response]:
         """Send ``request``; its reply chunk by chunk.
 
-        The last is a failed response if the run ends first, or the chunks are read too slowly.
+        The last is a failed response if the agent is busy, the run ends first, or the chunks are
+        read too slowly.
 
         Raises:
             TimeoutError: No chunk came within ``timeout`` seconds.
-            RuntimeError: Too many requests wait for the agent's answer already.
         """
         try:
             yield from self._client.stream(request, timeout, stop=self._over)
         except (StoppedError, ChanClosedError):
             yield Response(id=request.id, success=False, error=f"agent {self._name} has stopped")
+        except RuntimeError as e:
+            error = no_answer(self._name, self._client, e)
+            yield Response(id=request.id, success=False, error=error)
         except BacklogError as e:
             yield Response(id=request.id, success=False, error=str(e))

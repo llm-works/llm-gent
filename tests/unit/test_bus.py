@@ -192,6 +192,7 @@ class TestMessages:
             "shutdown_notice",
             "agent_joined",
             "agent_left",
+            "request_abandoned",
             "response",
         }
         assert set(MESSAGE_REGISTRY.keys()) == expected
@@ -293,14 +294,14 @@ class TestDiscover:
         bus = ZMQWorkerBus.discover(MagicMock(), url)
 
         urlopen.assert_called_once_with("http://hub:8080/bus/config", timeout=5)
-        assert bus.config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
 
     def test_a_hub_that_names_no_host_is_the_one_asked(self, urlopen):
         urlopen.body.return_value = b'{"router_port": 1, "pub_port": 2, "sub_port": 3}'
 
         bus = ZMQWorkerBus.discover(MagicMock(), "http://10.0.1.5:8080")
 
-        assert bus.config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
 
     def test_an_unreachable_hub_is_a_connection_error(self, urlopen):
         urlopen.side_effect = OSError("refused")

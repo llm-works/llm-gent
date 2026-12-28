@@ -66,8 +66,8 @@ class HubConfig:
     """Configuration for the swarm hub."""
 
     bus: CoordinatorBusConfig = field(default_factory=CoordinatorBusConfig)
-    # Limits of each injected agent's Inbox: by default 100 unanswered requests, one more is
-    # refused (max_pending); a streamed answer read too slowly is cut off (max_unread).
+    # Limits of each injected agent's Inbox: with max_pending requests unanswered, by default 100,
+    # it is busy and one more fails; a streamed answer waits while max_unread bytes are unread.
     # response_timeout has no effect: every call of the hub has a timeout of its own
     inbox: InboxConfig = field(default_factory=InboxConfig)
     dead_timeout: float = 90.0
@@ -438,7 +438,8 @@ class Hub:
         Raises:
             KeyError: No agent of that name is registered.
             RuntimeError: The agent's response is a failure or no answer, it is not running, stops
-                before it answers, or has too many requests waiting (``HubConfig.inbox``).
+                before it answers, or is busy (``HubConfig.inbox`` sets when, for an
+                ``AgentRunner`` its ``inbox_config``).
             TimeoutError: No response came within ``timeout`` seconds.
             ChanClosedError: The bus an external agent is on has stopped.
         """

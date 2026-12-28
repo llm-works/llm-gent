@@ -21,9 +21,11 @@ LIMIT = 10.0
 class BusAgent:
     """Agent ``name`` of the program whose bus is ``bus``; it leaves once nothing refers to it."""
 
-    def __init__(self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str) -> None:
+    def __init__(
+        self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str, max_pending: int = 100
+    ) -> None:
         self.client = bus.client(name)
-        self.inbox = Inbox(InboxConfig())
+        self.inbox = Inbox(InboxConfig(max_pending=max_pending))
         self.notices: Chan[Message] = Chan(None)
         self._membership: Membership | None = None
 

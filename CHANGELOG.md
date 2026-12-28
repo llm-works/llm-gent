@@ -83,9 +83,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `AgentRegistry`, `AgentHandle`, `AgentInfo`, `State` (and its alias `AgentState`) and
   `server.create_app`.
 - Breaking: an injected agent is not on the bus: the hub asks it through an appinfra `Inbox` of its
-  own, so other programs cannot ask it or see it join or leave. `HubConfig.inbox` sets its limits:
-  by default 100 unanswered requests, one more is refused. `ManagedAgentRunner` and `AgentService`
-  take `runs` and `inbox_config`; the runner has no `relay()`.
+  own, so other programs cannot ask it or see it join or leave. `ManagedAgentRunner` and
+  `AgentService` take `runs` and `inbox_config`; the runner has no `relay()`.
 - An injected agent is healthy while it can be asked, not by heartbeats (`Hub.get_insights()` has
   None as its `last_heartbeat`); one that is not restarted any more stays listed, unhealthy, until
   it is stopped, and its `error` says how it ended.
@@ -144,9 +143,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ZMQWorkerBus.discover(lg, hub_url)`, and gives it to each `AgentRunner`. Removed:
   `AgentRunner.connect()` and the bus configs' `recv_timeout_ms`.
 - Breaking: an agent joins with its client's `join()`, giving the bus its `Inbox` and a Chan for the
-  broadcasts, and sends with `submit()`, `stream()`, `publish()`. `WorkerBusConfig.inbox` limits an
-  `AgentRunner`'s Inbox, by default to 100 waiting requests. Removed from `ZMQWorkerBus`:
+  broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from `ZMQWorkerBus`:
   `agent_id`, `transport`, `publish()`, `send_to_agent()` and `publish_heartbeat()`.
+- An agent with 100 unanswered requests is busy: one more fails at once and says so.
+  `HubConfig.inbox` and, for an `AgentRunner`, its `inbox_config` set the limit.
+- An agent does not start on a request whose caller has given up, also one in another program.
 - Breaking: `AgentRunner.relay()` returns the other agent's own response; `RelayRequest` and
   `RelayResponse` are removed.
 - Breaking: join and leave notices go out on the topic `membership`, for other programs, no longer
