@@ -3,6 +3,7 @@
 
 """Built-in traits for composable agent capabilities."""
 
+from .bus import BusBinding, BusTrait
 from .cost import CostTrait
 from .directive import Directive, DirectiveTrait, MethodTrait
 from .http import HTTPConfig, HTTPTrait
@@ -14,6 +15,9 @@ from .training import ManifestNotFoundError, TrainingConfig, TrainingTrait
 
 
 __all__ = [
+    # Bus
+    "BusBinding",
+    "BusTrait",
     # Cost
     "CostTrait",  # cq: keep llm_gent.core.traits repeats this list
     # Directive/Method

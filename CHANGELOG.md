@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Streamed asks: `ask(..., on_step=)` reports each model call answering the question as an
   `AskStep`; `Hub.ask_stream` yields the steps, then the answer, and
   `POST /agents/{name}/ask/stream` sends them as server-sent events.
+- `BusTrait`: an agent with a `bus: {}` section, or `agent.use(BusTrait)`, asks other agents by name
+  (`agent.require(BusTrait).ask(...)`, `ask_stream`) and can be asked by them, also by and in other
+  programs. A platform has the trait from `PlatformFactory.with_bus(bus.link())`, a hub's always.
+- `llm_gent.runtime.AgentHandler`: with it, an `AgentRunner` serves an `Agent` in a program outside
+  the hub.
 
 ### Changed
 
@@ -82,9 +87,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: `Hub` alone starts and manages agents. Removed from `llm_gent.runtime`: `Core`,
   `AgentRegistry`, `AgentHandle`, `AgentInfo`, `State` (and its alias `AgentState`) and
   `server.create_app`.
-- Breaking: an injected agent is not on the bus: the hub asks it through an appinfra `Inbox` of its
-  own, so other programs cannot ask it or see it join or leave. `ManagedAgentRunner` and
-  `AgentService` take `runs` and `inbox_config`; the runner has no `relay()`.
+- Breaking: the hub asks an injected agent through an appinfra `Inbox` of its own. Without a
+  `BusTrait` it is not on the bus: other programs cannot ask it or see it join or leave.
+  `ManagedAgentRunner` and `AgentService` take `runs` and `inbox_config`; the runner has no
+  `relay()`.
+- Breaking: `Hub.broadcast()` reaches the agents of other programs only, not the hub's own.
 - An injected agent is healthy while it can be asked, not by heartbeats (`Hub.get_insights()` has
   None as its `last_heartbeat`); one that is not restarted any more stays listed, unhealthy, until
   it is stopped, and its `error` says how it ended.

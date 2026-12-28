@@ -39,7 +39,7 @@ from llm_gent.bus.protocol import (
 from llm_gent.bus.transport import HEARTBEAT
 from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
 from llm_gent.runtime.handler import Answer, Handler
-from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner, _AgentHandler
+from llm_gent.runtime.runner import AgentHandler, AgentRunner, ManagedAgentRunner
 
 
 pytestmark = pytest.mark.unit
@@ -201,31 +201,31 @@ class TestHandlerProtocol:
 
 
 # =============================================================================
-# _AgentHandler adapter
+# AgentHandler adapter
 # =============================================================================
 
 
 class TestAgentHandler:
-    """Tests for the _AgentHandler adapter that wraps Agent as Handler."""
+    """Tests for the AgentHandler adapter that wraps Agent as Handler."""
 
     def test_on_ask_delegates_to_agent(self, chat_agent):
         """on_ask calls agent.ask() in the session, with its kwargs, and answers."""
         chat_agent.ask.return_value = ExecutionResult(success=True, content="hello", session="s-1")
         on_step = MagicMock()
 
-        result = _AgentHandler(chat_agent).on_ask("question?", "s-1", {"job": "j-1"}, on_step)
+        result = AgentHandler(chat_agent).on_ask("question?", "s-1", {"job": "j-1"}, on_step)
 
         assert result == Answer(response="hello", session="s-1")
         chat_agent.ask.assert_called_once_with("question?", "s-1", on_step=on_step, job="j-1")
 
     def test_an_agent_without_chat_is_refused(self, mock_agent):
         with pytest.raises(TypeError, match="agent test-agent has no chat"):
-            _AgentHandler(mock_agent).on_ask("question?", None, {}, None)
+            AgentHandler(mock_agent).on_ask("question?", None, {}, None)
         mock_agent.ask.assert_not_called()
 
     def test_on_feedback_delegates_to_agent(self, mock_agent):
         """on_feedback calls agent.record_feedback()."""
-        adapter = _AgentHandler(mock_agent)
+        adapter = AgentHandler(mock_agent)
 
         adapter.on_feedback("good job")
 
@@ -233,7 +233,7 @@ class TestAgentHandler:
 
     def test_on_shutdown_is_noop(self, mock_agent):
         """on_shutdown does nothing (runner handles shutdown via stop event)."""
-        adapter = _AgentHandler(mock_agent)
+        adapter = AgentHandler(mock_agent)
         adapter.on_shutdown()  # Should not raise
 
 
@@ -846,7 +846,7 @@ class TestManagedRunLoop:
 
 
 class TestManagedRequestHandling:
-    """Tests for ManagedAgentRunner request dispatch (via _AgentHandler adapter)."""
+    """Tests for ManagedAgentRunner request dispatch (via AgentHandler adapter)."""
 
     def test_handle_ask(self, chat_agent):
         """Ask request calls agent.ask() and returns response and session."""
@@ -1045,9 +1045,11 @@ class TestAgentRunnerService:
         runner = AgentRunner(
             MagicMock(), handler, "ext-agent", bus, ["search"], about, inbox_config=limits
         )
+        runner.stopping = StopSignal()  # appinfra sets it before setup()
 
         runner.setup()
 
+        assert runner._bus.join.call_args.kwargs == {"timeout": 5.0, "stop": runner.stopping}
         request, inbox, notices = runner._bus.join.call_args.args
         assert request.agent_id == "ext-agent"
         assert request.capabilities == ["search"]

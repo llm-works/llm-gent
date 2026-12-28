@@ -772,7 +772,12 @@ class TestPublish:
 
     def test_heartbeats_do_not_queue_with_the_requests(self, swarm):
         """An agent slower than the hub's heartbeat would never get to a request behind them."""
-        agent = swarm.join(swarm.hub, "a")
+        agent = swarm.join(swarm.programs[0], "a")
+        connected: queue.Queue[Message] = queue.Queue()
+        swarm.programs[0].subscribe("news", connected.put)
+        send_until(
+            lambda: swarm.hub.publish("news", FeedbackRequest(message="hi")), _got(connected)
+        )
         for i in range(3):
             swarm.hub.broadcast(HeartbeatRequest(round_id=str(i)))
         with ThreadPoolExecutor(1) as pool:

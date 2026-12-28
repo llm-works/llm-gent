@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from appinfra.runtime import Chan, Inbox, InboxConfig
+from appinfra.runtime import Chan, Inbox, InboxConfig, StopSignal
 
 from llm_gent.bus.client import Membership
 from llm_gent.bus.protocol import Message, RegisterRequest
@@ -32,7 +32,9 @@ class BusAgent:
     def join(self, timeout: float = LIMIT, **fields: Any) -> BusAgent:
         """Register the agent, with ``fields``, and return it."""
         request = RegisterRequest(agent_id=self.client.name, **fields)
-        self._membership = self.client.join(request, self.inbox.client(), self.notices, timeout)
+        self._membership = self.client.join(
+            request, self.inbox.client(), self.notices, timeout, StopSignal()
+        )
         return self
 
     def leave(self, timeout: float = LIMIT) -> None:

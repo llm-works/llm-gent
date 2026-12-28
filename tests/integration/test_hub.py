@@ -3,6 +3,7 @@
 
 """Integration tests for the Hub with real ZMQ bus."""
 
+import contextlib
 import os
 import queue
 import signal
@@ -31,15 +32,16 @@ from llm_gent.bus.protocol import (
     AgentLeft,
     AgentStats,
     AskRequest,
-    HeartbeatRequest,
     HeartbeatResponse,
     ShutdownNotice,
 )
 from llm_gent.bus.transport import HEARTBEAT, ZMQWorkerBus
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
+from llm_gent.core.platform import Factory as PlatformFactory
+from llm_gent.core.traits import BusTrait
 from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
-from llm_gent.runtime import AgentRunner, Answer
+from llm_gent.runtime import AgentHandler, AgentRunner, Answer
 from llm_gent.runtime.link import RunStarted
 from llm_gent.runtime.server import AgentServerConfig
 from llm_gent.runtime.service import spawn_agent
@@ -95,25 +97,43 @@ def hub(hub_on_ports):
     return hub_on_ports[0]
 
 
-def test_a_broadcast_reaches_the_agents_whatever_it_is(hub):
-    agent = BusAgent(hub.bus, "a").join()
+@pytest.fixture
+def program_services(test_logger):
+    """The Services of a program outside the hub."""
+    with Runtime(test_logger) as rt:
+        yield Services.start(rt)
 
-    hub.broadcast(AgentJoined(agent_id="b"))
 
-    while isinstance(message := agent.notices.recv(5.0), HeartbeatRequest):
-        pass
-    assert message == AgentJoined(agent_id="b")
+@pytest.fixture
+def program(hub_on_ports, program_services, test_logger):
+    """That program's bus."""
+    bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
+    program_services.spawn(bus).wait_ready()
+    return bus
+
+
+@pytest.fixture
+def notices(hub, program):
+    """What the program is told of who joins and leaves, from now on."""
+    connected, got = threading.Event(), queue.Queue[Any]()
+    program.subscribe("connected", lambda _: connected.set())
+    program.subscribe("membership", got.put)
+    send_until(lambda: hub.publish("connected", ShutdownNotice()), connected.wait)
+    return got
 
 
 class TestAgentsOfAnotherProgram:
     """Agents of a program outside the hub register over that program's one bus."""
 
-    @pytest.fixture
-    def program(self, hub_on_ports, test_logger):
-        with Runtime(test_logger) as rt:
-            bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
-            Services.start(rt).spawn(bus).wait_ready()
-            yield bus
+    def test_a_broadcast_reaches_them_whatever_it_is(self, hub, program):
+        agent, got = BusAgent(program, "a").join(), []
+
+        def arrived(wait: float) -> bool:
+            with contextlib.suppress(TimeoutError):
+                got.append(agent.notices.recv(wait))
+            return AgentJoined(agent_id="b") in got
+
+        send_until(lambda: hub.broadcast(AgentJoined(agent_id="b")), arrived)
 
     def test_every_one_registers(self, hub, program):
         agents = [
@@ -131,12 +151,7 @@ class TestAgentsOfAnotherProgram:
 
         assert [a.id for a in hub.registry.list_agents()] == ["b"]
 
-    def test_their_program_is_told_who_joins_and_leaves(self, hub, program):
-        connected, notices = threading.Event(), queue.Queue[Any]()
-        program.subscribe("connected", lambda _: connected.set())
-        program.subscribe("membership", notices.put)
-        send_until(lambda: hub.publish("connected", ShutdownNotice()), connected.wait)
-
+    def test_their_program_is_told_who_joins_and_leaves(self, program, notices):
         BusAgent(program, "a").join().leave()
 
         joined, left = notices.get(timeout=5.0), notices.get(timeout=5.0)
@@ -194,6 +209,22 @@ class _Echo(ChatAgent):
         if question == "hang":
             threading.Event().wait(60.0)  # its process is killed before
         return ExecutionResult(success=True, content=f"{self.name}: {question}", session="s")
+
+
+class _Passes(_Echo):
+    """Passes "b: hi" on to agent b, "hi", over the bus, and answers with b's steps and answer."""
+
+    def ask(
+        self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
+    ) -> ExecutionResult:
+        to, _, rest = question.partition(": ")
+        if not rest:
+            return super().ask(question, session, on_step=on_step)
+        *steps, answer = self.require(BusTrait).ask_stream(to, rest, timeout=20.0)
+        for step in steps:
+            if on_step is not None:
+                on_step(step)
+        return ExecutionResult(success=True, content=answer.response, session=answer.session)
 
 
 class _DeafService(Service):
@@ -258,9 +289,10 @@ class Factory(DefaultFactory):
             "scheduled_cycles": _Cycles,
             "own_cycles": _OwnCycles,
             "returns": _Returns,
+            "bus": _Passes,
             "echo": _Echo,
         }
-        chosen = next((kind for key, kind in kinds.items() if config.get(key)), agent_class)
+        chosen = next((kind for key, kind in kinds.items() if key in config), agent_class)
         return super()._new_agent(chosen, config)
 
 
@@ -408,14 +440,7 @@ def test_the_entry_of_an_agent_that_ended_by_itself_says_so(hub):
 
 
 class TestOfAnotherPrograms:
-    """The hub's agents are not on the bus: other programs' agents see none of them."""
-
-    @pytest.fixture
-    def program(self, hub_on_ports, test_logger):
-        with Runtime(test_logger) as rt:
-            bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
-            Services.start(rt).spawn(bus).wait_ready()
-            yield bus
+    """The hub's agents without a BusTrait: other programs' agents see none of them."""
 
     def test_their_names_are_refused(self, hub, program):
         hub.start_agent("a", _echo_config("a", "thread"))
@@ -431,6 +456,81 @@ class TestOfAnotherPrograms:
         response = program.client("b").submit("a", AskRequest(question="hello"), 5.0)
 
         assert response.error == "agent a is not on the bus"
+
+
+class TestAgentsWithABusTrait:
+    """They ask each other by name: agents of the hub, and of another program."""
+
+    @pytest.fixture
+    def start(self, hub, program, program_services, test_logger):
+        """Starts agent ``name`` ``where``: as the hub's, on a thread or in a process, or there."""
+        factory = PlatformFactory(test_logger).with_bus(program.link())
+        with factory.from_config({}) as platform:
+
+            def started(name: str, where: str) -> None:
+                config = _echo_config(name, where)
+                config["bus"] = {}
+                if where != "other program":
+                    hub.start_agent(name, config)
+                    return
+                agent = Factory(platform).create(config)
+                agent.start()
+                runner = AgentRunner(test_logger, AgentHandler(agent), name, program)
+                program_services.spawn(runner).wait_ready()
+
+            yield started
+
+    @pytest.mark.parametrize(
+        ("asker", "asked"),
+        [
+            ("thread", "thread"),
+            ("process", "process"),
+            ("process", "other program"),
+            ("other program", "process"),
+            ("other program", "other program"),
+        ],
+    )
+    def test_one_asks_the_other(self, hub, start, asker, asked):
+        start("a", asker)
+        start("b", asked)
+
+        answer = hub.ask("a", "b: hi", timeout=20.0)
+        chunks = list(hub.ask_stream("a", "b: hi", timeout=20.0))
+
+        assert answer == Answer("b: hi", "s")
+        assert chunks == [AskStep("thinking", {"about": "hi"}), answer]
+
+    @pytest.mark.parametrize("asker", ["thread", "other program"])
+    @pytest.mark.parametrize("asked", ["nobody", "off-the-bus"])
+    def test_asking_one_that_is_not_on_the_bus_fails_at_once(self, hub, start, asker, asked):
+        start("a", asker)
+        hub.start_agent("off-the-bus", _echo_config("off-the-bus", "thread"))
+
+        with pytest.raises(RuntimeError, match=f"agent {asked} is not on the bus"):
+            hub.ask("a", f"{asked}: hi", timeout=20.0)
+
+    def test_other_programs_are_told_who_joins_and_leaves(self, hub, notices, start):
+        start("a", "process")
+        hub.stop_agent("a")
+
+        joined, left = notices.get(timeout=5.0), notices.get(timeout=5.0)
+        assert joined == AgentJoined(agent_id="a", agent_type="injected")
+        assert left == AgentLeft(agent_id="a", reason="shutdown")
+
+    def test_one_whose_process_was_killed_is_back_once_restarted(self, hub, program, start):
+        start("a", "process")
+        first = hub._services.current("a", timeout=5.0)
+
+        os.kill(first.process.detail().pid, signal.SIGKILL)
+        first.join()
+        hub._services.current("a", after=first, timeout=30.0).wait_ready()
+
+        answer = program.client("b").submit("a", AskRequest(question="hi"), 20.0)
+        assert answer.response == "a: hi"
+
+    def test_an_agent_the_hub_did_not_start_is_not_let_on_its_bus(self, hub):
+        with pytest.raises(RuntimeError, match="agent x is not one of the hub's"):
+            BusAgent(hub.bus, "x").join()
 
 
 @pytest.fixture

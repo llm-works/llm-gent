@@ -7,7 +7,7 @@ Each program has one bus. Its agents and the hub talk to it over its Inbox;
 ZMQ, with an envelope protocol, is only between programs.
 """
 
-from .client import HUB, Client, Membership
+from .client import HUB, Client, Link, Membership
 from .protocol import (
     AgentJoined,
     AgentLeft,
@@ -40,6 +40,7 @@ __all__ = [
     # Client
     "HUB",
     "Client",
+    "Link",
     "Membership",
     # Protocol
     "AgentJoined",

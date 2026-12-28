@@ -6,8 +6,9 @@
 The Hub is the single coordinator for a swarm. It owns:
 - Unified agent registry (membership, health, config, state)
 - appinfra Services on a runtime of its own (injected agents as services, with restart policies)
-- the bus of its process, one of those services: agents of other programs are asked over it,
-  its own (injected) ones over an Inbox each
+- the bus of its process, one of those services: the hub asks agents of other programs over it,
+  its own (injected) ones over an Inbox each. One of those with a BusTrait is on the bus too, to
+  ask other agents and be asked by them
 
 All agent operations go through the Hub: start, stop, ask, feedback.
 """
@@ -28,8 +29,6 @@ from ..bus.client import HUB
 from ..bus.protocol import (
     AgentJoined,
     AgentLeft,
-    AskProgress,
-    AskRequest,
     ErrorRequest,
     ErrorResponse,
     FeedbackRequest,
@@ -45,8 +44,7 @@ from ..bus.protocol import (
     UnregisterResponse,
 )
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
-from ..core.agent.chat import AskStep
-from ..runtime.handler import Answer, answer
+from ..runtime.asker import Asker
 from ..runtime.service import AgentService, spawn_agent, stop_agent, target_of
 from .heartbeat import HeartbeatService
 from .registry import AgentEntry, AgentType, Registry
@@ -79,7 +77,7 @@ class HubConfig:
     stop_timeout: float = 30.0
 
 
-class Hub:
+class Hub(Asker):
     """Swarm hub coordinator.
 
     Single entry point for all agent operations: registration, lifecycle,
@@ -119,6 +117,8 @@ class Hub:
         self._services: Services | None = None  # started by start()
         # The injected agents by name, starting ones too: a token of the start each came from
         self._injected: dict[str, object] = {}
+        # Those of them that other programs know to be on the bus
+        self._on_bus: set[str] = set()
         # By agent name; re-entrant, as a signal handler may call stop() on the thread that has one
         self._turns: dict[str, threading.RLock] = {}
 
@@ -238,7 +238,7 @@ class Hub:
             self._lg.warning("failed to broadcast shutdown notice", extra={"exception": e})
 
     def _publish_membership(self, notice: AgentJoined | AgentLeft) -> None:
-        """Tell the other programs that an agent of one of them has joined or left."""
+        """Tell the other programs that an agent has joined the bus or left it."""
         try:
             self._bus.publish(MEMBERSHIP, notice)
         except Exception as e:
@@ -261,7 +261,7 @@ class Hub:
         """Start an injected agent as a service on the hub's runtime.
 
         Registers the agent and spawns an AgentService with restart policy, returning once it
-        can be asked. It is not on the bus: other programs do not see it.
+        can be asked: by the hub alone, unless it has a ``BusTrait``.
 
         Raises:
             ValueError: The name is taken: by a running agent or by the hub.
@@ -332,6 +332,7 @@ class Hub:
                 llm_config=llm_config or self._llm_config,
                 runs=self._runs.chan,
                 inbox_config=self._config.inbox,
+                bus=self._bus.link(),
                 learn_config=learn_config or self._learn_config,
                 variables=self._variables,
                 factory_module=config.get("module", self._factory_module),
@@ -404,6 +405,9 @@ class Hub:
         if entry is not None and entry.run is not None:  # a thread left running does not end it
             run, entry.run = entry.run, None  # not before: a restart's run could still come
             run.end()
+        holder = self._bus.holder(name)
+        if self._tell_left(name):  # it has not left by itself: killed, or a thread left running
+            self._bus.forget(holder)
         self._injected.pop(name, None)  # last: the name is another program's to take from here
         self._lg.info("agent stopped", extra={"agent": name})
 
@@ -421,57 +425,11 @@ class Hub:
     # Agent communication
     # =========================================================================
 
-    def ask(
-        self,
-        name: str,
-        question: str,
-        session: str | None = None,
-        *,
-        kwargs: dict[str, Any] | None = None,
-        timeout: float = 60.0,
-    ) -> Answer:
-        """Ask an agent a question; its answer, and the session it ran in.
-
-        ``session`` is one an earlier answer returned, ``None`` a new one; ``kwargs`` are
-        keyword arguments of the agent's own ``ask``, passed through unread.
+    def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:
+        """As :meth:`Asker.forward`: over the agent's Inbox if it is the hub's own, else the bus.
 
         Raises:
             KeyError: No agent of that name is registered.
-            RuntimeError: The agent's response is a failure or no answer, it is not running, stops
-                before it answers, or is busy (``HubConfig.inbox`` sets when, for an
-                ``AgentRunner`` its ``inbox_config``).
-            TimeoutError: No response came within ``timeout`` seconds.
-            ChanClosedError: The bus an external agent is on has stopped.
-        """
-        req = AskRequest(question=question, session=session, kwargs=kwargs or {})
-        *_, response = self.forward(name, req, timeout)
-        return answer(name, response)
-
-    def ask_stream(
-        self,
-        name: str,
-        question: str,
-        session: str | None = None,
-        *,
-        kwargs: dict[str, Any] | None = None,
-        timeout: float = 60.0,
-    ) -> Iterator[AskStep | Answer]:
-        """Ask as :meth:`ask` does, yielding the agent's steps as it reports them, then the answer.
-
-        ``timeout`` bounds the wait for each step, not the whole ask.
-        """
-        req = AskRequest(question=question, session=session, kwargs=kwargs or {}, stream=True)
-        for chunk in self.forward(name, req, timeout):
-            if isinstance(chunk, AskProgress):
-                yield AskStep(chunk.name, chunk.data)
-            else:
-                yield answer(name, chunk)
-
-    def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:
-        """Send ``request`` to agent ``name``; its reply chunk by chunk, as the agent sends it.
-
-        A streamed ask's reply is its :class:`AskProgress` chunks, then the
-        response; any other reply is the response alone.
         """
         entry = self._require_agent(name)
         if entry.agent_type is not AgentType.INJECTED:
@@ -495,7 +453,7 @@ class Hub:
             raise RuntimeError(f"Agent {name} feedback failed: {resp.error}")
 
     def broadcast(self, message: Message) -> None:
-        """Broadcast a message to all agents on the bus."""
+        """Broadcast a message to all agents of other programs."""
         self._bus.broadcast(message)
 
     def publish(self, topic: str, message: Message) -> None:
@@ -508,10 +466,11 @@ class Hub:
 
     def _handle_bus_request(self, request: Request, peer: bytes | None) -> Response:
         """Dispatch incoming bus requests from agents, ``peer`` being their program if not this."""
+        own = peer is None
         if isinstance(request, RegisterRequest):
-            return self._handle_register(request)
+            return self._handle_own_join(request) if own else self._handle_register(request)
         if isinstance(request, UnregisterRequest):
-            return self._handle_unregister(request)
+            return self._handle_own_leave(request) if own else self._handle_unregister(request)
         if isinstance(request, HeartbeatRequest):
             return self._handle_heartbeat_p2p(request)
         if isinstance(request, ErrorRequest):
@@ -553,6 +512,33 @@ class Hub:
         if was_registered:
             self._publish_membership(AgentLeft(agent_id=req.agent_id, reason="voluntary"))
         return UnregisterResponse(id=req.id, agent_id=req.agent_id)
+
+    def _handle_own_join(self, req: RegisterRequest) -> Response:
+        """An agent of this program joins the bus: only an injected one may."""
+        name = req.agent_id
+        entry = self._registry.get(name)
+        if entry is None or entry.agent_type is not AgentType.INJECTED:
+            error = f"agent {name} is not one of the hub's"
+            return Response(id=req.id, success=False, error=error)
+        if name not in self._on_bus:  # else its next run joins before its last one has left
+            self._on_bus.add(name)
+            joined = AgentJoined(agent_id=name, agent_type=entry.agent_type.value)
+            self._publish_membership(joined)
+        return RegisterResponse(id=req.id, agent_id=name, registered_at=entry.registered_at)
+
+    def _handle_own_leave(self, req: UnregisterRequest) -> UnregisterResponse:
+        """An injected agent has left the bus, as a run of it ended; its entry stays."""
+        self._tell_left(req.agent_id)
+        return UnregisterResponse(id=req.id, agent_id=req.agent_id)
+
+    def _tell_left(self, name: str) -> bool:
+        """Tell other programs that injected agent *name* is off the bus; False if they know."""
+        try:
+            self._on_bus.remove(name)  # atomic: the bus and a stop of the agent may both come here
+        except KeyError:
+            return False
+        self._publish_membership(AgentLeft(agent_id=name, reason="shutdown"))
+        return True
 
     def _handle_error(self, req: ErrorRequest) -> ErrorResponse:
         """Handle error escalation from agent."""

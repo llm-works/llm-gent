@@ -42,7 +42,7 @@ from appinfra.runtime import (
 )
 from appinfra.service import AsyncService
 
-from .client import HUB, Call, Client, Join, Publication, no_answer
+from .client import HUB, Call, Client, Join, Link, Publication, no_answer
 from .protocol import (
     MESSAGE_REGISTRY,
     Envelope,
@@ -55,7 +55,7 @@ from .protocol import (
 )
 
 
-#: The topic every agent gets.
+#: The topic every agent of another program gets; the hub follows its own through their runs.
 BROADCAST = "broadcast"
 #: The topic agents answer the hub's heartbeats on.
 HEARTBEAT = "heartbeat"
@@ -176,9 +176,13 @@ class _Bus(AsyncService):
         self._sockets: _Sockets | None = None
         self._ended = StopSignal()  # set however the run ends, also as it fails
 
+    def link(self) -> Link:
+        """The bus for any agent of this program: a platform with a ``BusTrait`` is given it."""
+        return Link(self._inbox.client(), self._notes)
+
     def client(self, name: str) -> Client:
         """The bus as agent ``name`` uses it."""
-        return Client(name, self._inbox.client(), self._notes)
+        return self.link().client(name)
 
     def subscribe(self, topic: str, handler: MessageHandler) -> None:
         """Call ``handler`` with what comes in on ``topic``; "" takes the topics without a handler.
@@ -401,13 +405,6 @@ class _Bus(AsyncService):
     async def _publish(self, publication: Publication) -> None:
         """Send on what an agent here, or the hub, published."""
 
-    def _tell_agents(self, message: Message) -> None:
-        """Post a broadcast to every agent here."""
-        for agent in self._agents.values():
-            if isinstance(agent, Join):
-                with contextlib.suppress(ChanClosedError):  # it is leaving
-                    agent.notices.post(message)
-
     def _dispatch(self, topic: str, message: Message) -> None:
         """Call the topic's handlers."""
         for handler in self._handlers.get(topic) or self._handlers.get("") or ():
@@ -596,7 +593,7 @@ class ZMQCoordinatorBus(_Bus):
             self._notes.post(holder)
 
     def broadcast(self, message: Message) -> None:
-        """Send ``message`` to every agent."""
+        """Send ``message`` to every agent of the other programs."""
         self.publish(BROADCAST, message)
 
     def publish(self, topic: str, message: Message) -> None:
@@ -646,13 +643,11 @@ class ZMQCoordinatorBus(_Bus):
         return await self._sent(agent, Response(id="").to_envelope())  # to no call: it is dropped
 
     async def _publish(self, publication: Publication) -> None:
-        """The hub's goes to the agents, an agent's to the hub."""
-        if publication.source != HUB:
+        """The hub's goes to the other programs, an agent's to the hub."""
+        if publication.source == HUB:
+            await self._send_topic(publication)
+        else:
             self._dispatch(publication.topic, publication.message)
-            return
-        await self._send_topic(publication)
-        if publication.topic == BROADCAST:
-            self._tell_agents(publication.message)
 
 
 # =============================================================================
@@ -715,6 +710,13 @@ class ZMQWorkerBus(_Bus):
     async def _publish(self, publication: Publication) -> None:
         """An agent's goes to the hub."""
         await self._send_topic(publication)
+
+    def _tell_agents(self, message: Message) -> None:
+        """Post a broadcast of the hub to every agent here."""
+        for agent in self._agents.values():
+            if isinstance(agent, Join):
+                with contextlib.suppress(ChanClosedError):  # it is leaving
+                    agent.notices.post(message)
 
 
 def _fetch_config(url: str) -> WorkerBusConfig:

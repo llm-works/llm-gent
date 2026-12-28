@@ -10,7 +10,7 @@ from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from appinfra.runtime import Chan, ChanClosedError, InboxClient
+from appinfra.runtime import Chan, ChanClosedError, InboxClient, StopSignal
 
 from .protocol import Message, RegisterRequest, Request, Response, UnregisterRequest
 
@@ -36,9 +36,9 @@ class Call:
 class Join(Call):
     """An agent's registration: it is on the bus for as long as its client reads the reply.
 
-    It is asked through ``inbox``, and gets the hub's broadcasts on
-    ``notices``: a heartbeat or a shutdown notice then waits for no request.
-    The bus closes ``notices`` once the agent is off it, or as it stops.
+    It is asked through ``inbox``. The bus closes ``notices`` once the agent
+    is off it, or as it stops. Outside the hub's program, the hub's broadcasts
+    come on it: a heartbeat or a shutdown notice then waits for no request.
     """
 
     inbox: InboxClient
@@ -93,6 +93,7 @@ class Client:
         inbox: InboxClient,
         notices: Chan[Message],
         timeout: float,
+        stop: StopSignal,
     ) -> Membership:
         """Put the agent on the bus, to be asked through ``inbox``; see :class:`Join`.
 
@@ -101,11 +102,12 @@ class Client:
         Raises:
             RuntimeError: The hub refused it, or the bus stopped meanwhile.
             TimeoutError: No response came within ``timeout`` seconds.
+            StoppedError: ``stop`` was set meanwhile.
             ChanClosedError: The bus has stopped.
         """
         if request.agent_id != self.name:
             raise ValueError(f"client of {self.name} cannot register {request.agent_id}")
-        reply = self._reply(Join(self.name, HUB, request, inbox, notices), timeout)
+        reply = self._reply(Join(self.name, HUB, request, inbox, notices), timeout, stop)
         response = next(reply)
         if not response.success:
             reply.close()
@@ -126,12 +128,24 @@ class Client:
         """As :meth:`submit`, yielding each chunk of the reply; ``timeout`` bounds each wait."""
         if isinstance(request, RegisterRequest | UnregisterRequest):
             raise ValueError("an agent registers with join(), and unregisters as it leaves")
-        return self._reply(Call(self.name, to, request), timeout)
+        return self._reply(Call(self.name, to, request), timeout, None)
 
-    def _reply(self, call: Call, timeout: float) -> Generator[Response]:
+    def _reply(self, call: Call, timeout: float, stop: StopSignal | None) -> Generator[Response]:
         """Send ``call`` to the bus, and yield its reply; the bus knows once this is closed."""
-        yield from self._bus.stream(call, timeout)
+        yield from self._bus.stream(call, timeout, stop=stop)
 
     def publish(self, topic: str, message: Message) -> None:
         """Publish ``message``: the hub to every agent's program, an agent to the hub."""
         self._publications.post(Publication(self.name, topic, message))
+
+
+@dataclass(frozen=True)
+class Link:
+    """A program's bus as all of its agents reach it: from any thread, in any process."""
+
+    bus: InboxClient
+    publications: Chan[Any]
+
+    def client(self, name: str) -> Client:
+        """The bus as agent ``name`` uses it."""
+        return Client(name, self.bus, self.publications)

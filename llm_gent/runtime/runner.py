@@ -24,6 +24,7 @@ from appinfra.runtime import (
     Chan,
     ChanReply,
     Inbox,
+    InboxClient,
     InboxConfig,
     Scope,
     StoppedError,
@@ -188,10 +189,11 @@ class BaseAgentRunner(ABC):
 # =============================================================================
 
 
-class _AgentHandler:
-    """Adapts a RunnableAgent instance to the Handler protocol."""
+class AgentHandler:
+    """An agent as the Handler of its runner; whoever makes it starts and stops the agent."""
 
     def __init__(self, agent: RunnableAgent) -> None:
+        """The handler that has ``agent`` answer."""
         self._agent = agent
 
     def on_ask(
@@ -232,7 +234,7 @@ class ManagedAgentRunner(BaseAgentRunner):
         service: Service,
         schedule_interval: float | None = None,
     ) -> None:
-        super().__init__(lg=lg, agent_id=agent.name, handler=_AgentHandler(agent))
+        super().__init__(lg=lg, agent_id=agent.name, handler=AgentHandler(agent))
         self._agent = agent
         self._runs = runs
         self._inbox = Inbox(inbox_config)
@@ -264,6 +266,10 @@ class ManagedAgentRunner(BaseAgentRunner):
             return RunStarted(self._agent_id, self._inbox.client(), self._stats, accepted)
 
         self._runs.call(started, stop=self._stop)
+
+    def client(self) -> InboxClient:
+        """A client of the agent's Inbox, for someone else than the hub to ask it."""
+        return self._inbox.client()
 
     def serve(self) -> None:
         """Serve and run the agent until stopped: the service's run.
@@ -448,7 +454,7 @@ class AgentRunner(BaseAgentRunner, Service):
         )
         try:
             self._membership = self._bus.join(
-                request, self._inbox.client(), self._notices, timeout=5.0
+                request, self._inbox.client(), self._notices, timeout=5.0, stop=self._stop
             )
         except Exception as e:
             self._lg.warning(

@@ -136,6 +136,11 @@ class AgentConfigYAML(BaseModel):
 
     Without it the agent has no chat."""
 
+    bus: dict[str, Any] | None = None
+    """The agent is on the bus: it can ask other agents by name, and they can ask it.
+
+    The section has no settings yet: ``bus: {}``. Without it only the hub can ask the agent."""
+
     events: dict[str, EventHandlerConfig] = {}
     """Event handlers keyed by event name (schedule, question)."""
 
@@ -174,7 +179,9 @@ class AgentConfigYAML(BaseModel):
             config["events"] = {name: handler.model_dump() for name, handler in self.events.items()}
 
     def _add_optional_fields(self, config: DotDict) -> None:
-        """Add directive, method, tools and schedule when set."""
+        """Add bus, directive, method, tools and schedule when set."""
+        if self.bus is not None:
+            config["bus"] = self.bus
         if self.directive is not None:
             config["directive"] = (
                 self.directive if isinstance(self.directive, str) else self.directive.model_dump()

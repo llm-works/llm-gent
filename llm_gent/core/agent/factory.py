@@ -219,8 +219,8 @@ class Factory:
             return
         if not self._platform.trait_factory.creates(trait_name):
             raise ConfigError(
-                f"trait '{trait_name.value}' is not on this platform: the platform builds it "
-                "from its config (memory and rating need a memory section)"
+                f"trait '{trait_name.value}' is not on this platform: memory and rating need a "
+                "memory section in its config, bus a PlatformFactory.with_bus()"
             )
         agent.add_trait(self._create_trait(trait_name, agent))
         self._lg.debug("created trait", extra={"agent": agent.name, "trait": trait_name.value})

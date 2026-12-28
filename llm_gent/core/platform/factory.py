@@ -15,8 +15,10 @@ from llm_infer.client import ChatClient, EmbeddingClient
 from llm_infer.client import Factory as LLMClientFactory
 from llm_kelt.core import Database
 
+from ...bus.client import Link
 from ..role import Role
 from ..tools.factory import Factory as ToolFactory
+from ..traits.builtin.bus import BusTrait
 from ..traits.builtin.memory import MemoryTrait
 from ..traits.builtin.rating import RatingTrait
 from ..traits.builtin.training import TrainingConfig, TrainingTrait
@@ -39,7 +41,8 @@ class Factory:
     the memory section's ``schema`` and ``adapters`` (empty without one), and,
     with memory configured, the shared :class:`MemoryTrait`, whose memory
     schema is prepared here, and the :class:`RatingTrait` over it and the
-    router. Each agent binds the scoped ones it uses (memory, rating) and holds
+    router. With :meth:`with_bus`, it holds the :class:`BusTrait` of the program's bus.
+    Each agent binds the scoped ones it uses (memory, rating, bus) and holds
     its own binding of each; training it reaches directly.
 
     Example:
@@ -59,6 +62,13 @@ class Factory:
         self._lg = lg
         self._llm: ChatClient | None = None
         self._saia_factory: SAIAFactory = _NoSAIAFactory()
+        self._bus: Link | None = None
+
+    def with_bus(self, link: Link) -> Factory:
+        """A copy of this factory whose platforms' agents can use the bus ``link`` leads to."""
+        factory = copy.copy(self)
+        factory._bus = link
+        return factory
 
     def with_llm(self, client: ChatClient) -> Factory:
         """A copy of this factory whose platforms use ``client`` as their model router.
@@ -87,13 +97,10 @@ class Factory:
         settings = config if isinstance(config, Config) else Config.model_validate(config)
         router_config = settings.router_config()
         owned: list[Closeable] = []
-        traits = TraitRegistry(self._lg)
         try:
             router = self._router(router_config, owned)
             memory = self._memory(settings.memory, owned)
-            if memory is not None:
-                traits.register(memory)
-                traits.register(RatingTrait(self._lg, router, memory))
+            traits = self._traits(router, memory)
             traits.register(_training(self._lg, settings.memory))
             _start_traits(self._lg, traits)  # platform traits run from here until close()
         except Exception:
@@ -121,6 +128,16 @@ class Factory:
         router = LLMClientFactory(self._lg).from_config(DotDict(router_config))
         owned.append(router)
         return router
+
+    def _traits(self, router: ChatClient, memory: MemoryTrait | None) -> TraitRegistry:
+        """The traits a platform has only with memory, or with a bus."""
+        traits = TraitRegistry(self._lg)
+        if memory is not None:
+            traits.register(memory)
+            traits.register(RatingTrait(self._lg, router, memory))
+        if self._bus is not None:
+            traits.register(BusTrait(self._bus))
+        return traits
 
     def _memory(
         self, memory_config: dict[str, Any] | None, owned: list[Closeable]
