@@ -11,12 +11,14 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from appinfra import DotDict
 from fastapi import APIRouter
 
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.traits.builtin.http import HTTPConfig, HTTPTrait
 
 from ._ports import serve_on_a_free_port, start_on_free_ports
+from ._zmq import holds, send_until
 from .test_hub import _echo_config, _start_hub, _start_server
 
 
@@ -90,12 +92,12 @@ class TestServe:
 
     @pytest.fixture
     def http(self, test_logger, monkeypatch) -> Generator[httpx.Client]:
-        """A client of the server, whose hub has one agent, "a"."""
+        """A client of the server, whose hub has one agent, "a", which completes three cycles."""
         monkeypatch.setattr(ServeTool, "lg", test_logger)
         with contextlib.ExitStack() as started:  # stops what has started, also when a step fails
             hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
             started.callback(hub.stop)
-            hub.start_agent("a", _echo_config("a", "thread"))
+            hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"own_cycles": True}))
             server, url = _start_server(ports)
             started.callback(server.stop)
             stopped = threading.Event()
@@ -107,6 +109,15 @@ class TestServe:
 
     def test_its_agents_are_listed(self, http):
         assert [a["name"] for a in http.get("/agents").json()["agents"]] == ["a"]
+
+    def test_an_agents_status_cycles_and_last_run_are_told(self, http):
+        send_until(
+            lambda: None, holds(lambda: http.get("/agents/a").json().get("cycle_count") == 3)
+        )
+
+        agent = http.get("/agents/a").json()
+        assert agent["status"] == "healthy"
+        assert agent["last_run"] is not None
 
     def test_an_ask_is_answered_by_the_agent(self, http):
         response = http.post("/agents/a/ask", json={"question": "hello"})

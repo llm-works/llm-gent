@@ -19,6 +19,7 @@ from ..bus.health import AgentHealth as AgentHealth
 from ..bus.health import AgentRecord, HeartbeatRegistry
 from ..bus.health import AgentType as AgentType
 from ..bus.protocol import AgentStats
+from ..runtime.link import Run
 
 
 @dataclass
@@ -43,10 +44,24 @@ class AgentEntry(AgentRecord):
 
     # Lifecycle
     restart_count: int = 0
-    error: str | None = None
+    error: str | None = None  # how an injected agent ended that is not restarted any more
+    run: Run | None = None  # an injected agent's, while it can be asked
 
     # Timeout for health derivation (seconds without heartbeat before dead).
     dead_timeout: float = 90.0
+
+    def is_alive(self, timeout_secs: float | None = None) -> bool:
+        """An injected agent: if it can be asked now. An external one: by its heartbeats."""
+        if self.agent_type is AgentType.INJECTED:
+            return self.run is not None
+        return super().is_alive(timeout_secs)
+
+    @property
+    def health(self) -> AgentHealth:
+        """An injected agent is healthy while it can be asked; an external one by its heartbeats."""
+        if self.agent_type is AgentType.INJECTED:
+            return AgentHealth.HEALTHY if self.is_alive() else AgentHealth.UNHEALTHY
+        return super().health
 
     @property
     def schedule_interval(self) -> float | None:
@@ -96,35 +111,47 @@ class Registry(HeartbeatRegistry[AgentEntry]):
             self._put(entry)
             return entry
 
-    def register_or_merge(
+    def claim(
         self,
         agent_id: str,
-        agent_type: AgentType = AgentType.EXTERNAL,
+        agent_type: AgentType,
+        config: DotDict | None = None,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
-    ) -> AgentEntry:
-        """Atomically register or merge an agent.
+    ) -> AgentEntry | None:
+        """:meth:`register` an agent unless its name is taken; None if it is.
 
-        If the agent is already registered as INJECTED, merges
-        capabilities/metadata without overwriting the type or config.
-        Otherwise registers as a new external agent.
+        An external agent's name is not taken for an external one: it registers again.
         """
-        now = datetime.now(UTC)
         with self._lock:
-            existing = self._agents.get(agent_id)
-            if existing is not None and existing.agent_type == AgentType.INJECTED:
-                if capabilities:
-                    existing.capabilities = capabilities
-                if metadata:
-                    existing.metadata.update(metadata)
-                existing.last_heartbeat = now
-                return existing
-            return self.register(
-                agent_id=agent_id,
-                agent_type=agent_type,
-                capabilities=capabilities,
-                metadata=metadata,
-            )
+            holder = self._agents.get(agent_id)
+            if holder is not None and AgentType.INJECTED in (holder.agent_type, agent_type):
+                return None
+            return self.register(agent_id, agent_type, config, capabilities, metadata)
+
+    def run_started(self, agent_id: str, run: Run) -> bool:
+        """An injected agent can be asked through ``run``; False if it is not registered."""
+        with self._lock:
+            entry = self._agents.get(agent_id)
+            if entry is None or entry.agent_type is not AgentType.INJECTED:
+                return False
+            entry.run = run
+            entry.stats = AgentStats()  # it counts anew
+            return True
+
+    def run_reported(self, agent_id: str, run: Run, stats: AgentStats) -> None:
+        """``run`` of an injected agent has sent its stats."""
+        with self._lock:
+            entry = self._agents.get(agent_id)
+            if entry is not None and entry.run is run:
+                self._keep_stats(entry, stats)
+
+    def run_ended(self, agent_id: str, run: Run) -> None:
+        """An injected agent can be asked through ``run`` no more."""
+        with self._lock:
+            entry = self._agents.get(agent_id)
+            if entry is not None and entry.run is run:  # else its next run has started
+                entry.run = None
 
     def get(self, agent_id: str) -> AgentEntry | None:
         """Get an agent's entry."""
@@ -132,18 +159,21 @@ class Registry(HeartbeatRegistry[AgentEntry]):
             return self._agents.get(agent_id)
 
     def heartbeat(self, agent_id: str, stats: AgentStats | None = None) -> bool:
-        """Update heartbeat timestamp and optional stats. Returns False if unknown."""
+        """An external agent has sent a heartbeat; False if none of that name is registered."""
         with self._lock:
             entry = self._agents.get(agent_id)
-            if entry is None:
+            if entry is None or entry.agent_type is AgentType.INJECTED:
                 return False
-            now = datetime.now(UTC)
-            entry.last_heartbeat = now
+            entry.last_heartbeat = datetime.now(UTC)
             if stats is not None:
-                if stats.ticks > entry.stats.ticks:
-                    entry.last_run = now
-                entry.stats = stats
+                self._keep_stats(entry, stats)
             return True
+
+    def _keep_stats(self, entry: AgentEntry, stats: AgentStats) -> None:
+        """Take over an agent's ``stats``; the caller holds the lock."""
+        if stats.ticks > entry.stats.ticks:
+            entry.last_run = datetime.now(UTC)
+        entry.stats = stats
 
     def list_agents(self) -> list[AgentEntry]:
         """Get all registered agents."""

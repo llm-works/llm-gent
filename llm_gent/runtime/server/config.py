@@ -217,7 +217,7 @@ class HubConfigYAML(BaseModel):
     """ZMQ SUB port for heartbeats/events."""
 
     dead_timeout: float = Field(default=90.0, gt=0)
-    """Seconds without heartbeat before agent is considered dead."""
+    """Seconds without a heartbeat before another program's agent is unhealthy; dead after twice."""
 
     health_check_interval: float = Field(default=30.0, gt=0)
     """Seconds between health check sweeps."""

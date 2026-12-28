@@ -75,20 +75,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ConversationTrait` is removed.
 - Breaking: chat is opt-in. `ask` moves from `Runnable` to the `Chat` mixin; a prompt agent with a
   `chat` section (the sessions' settings, replacing `conversation`) is a `ChatAgent`, and the
-  runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub`/`Core` ask
-  pass the agent's own `ask` keywords; `Handler.on_ask` takes them and `on_step`.
+  runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub` ask pass the
+  agent's own `ask` keywords; `Handler.on_ask` takes them and `on_step`.
 - Breaking: injected agents run as services of an appinfra `Services`, `execution: process` in a
-  process of their own (`Target.ISOLATED`). `Core` requires the `Services` it spawns them on and a
-  `stop_timeout`, `ManagedAgentRunner` the `service` it runs in.
-  `llm_gent.runtime.State` is llm-gent's own enum, with the same status strings; the `AgentState`
-  alias is removed.
+  process of their own (`Target.ISOLATED`); `ManagedAgentRunner` requires the `service` it runs in.
+- Breaking: `Hub` alone starts and manages agents. Removed from `llm_gent.runtime`: `Core`,
+  `AgentRegistry`, `AgentHandle`, `AgentInfo`, `State` (and its alias `AgentState`) and
+  `server.create_app`.
+- Breaking: an injected agent is not on the bus: the hub asks it through an appinfra `Inbox` of its
+  own, so other programs cannot ask it or see it join or leave. `HubConfig.inbox` sets its limits:
+  by default 100 unanswered requests, one more is refused. `ManagedAgentRunner` and `AgentService`
+  take `runs` and `inbox_config`; the runner has no `relay()`.
+- An injected agent is healthy while it can be asked, not by heartbeats (`Hub.get_insights()` has
+  None as its `last_heartbeat`); one that is not restarted any more stays listed, unhealthy, until
+  it is stopped, and its `error` says how it ended.
+- Breaking: an agent with its own `run_once()` calls `_count_cycle()` for each cycle it completes,
+  in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
 - A stopped agent has the new hub setting `stop_timeout` (default 30 s) to end; then its process is
   killed, a thread left running. An agent's start has no time limit.
 - `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
   heartbeat runs as a service on its `Services`.
-- Agent runners wait on their bus channel instead of polling it, so a request is handled as it
+- Agent runners wait on their channel instead of polling the bus, so a request is handled as it
   arrives; a runner whose channel closes ends its run as failed (an agent running its own loop,
   once its `run()` returns). An agent's own `run()` runs on its service's task and must return once
   `this_task().stop` is set; that stop also ends request serving (a request being handled
@@ -112,21 +121,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: an agent's own tables are on its memory binding: `agent.require(MemoryTrait).storage`.
   `StorageTrait` and the `storage` trait name are removed; a config requiring `storage` raises,
   naming the move.
-- Breaking: a process has one bus, an appinfra service that alone uses the ZMQ sockets; its agents
-  and the hub talk to it over Chans, `bus.client(name)`. `Hub` and `Core` take no `bus_config`;
-  `ManagedAgentRunner` takes a `bus` client in its place. `llm_gent.bus.channel`, with the ZMQ
-  transports, is removed.
+- Breaking: a process has one bus, an appinfra service that alone uses the ZMQ sockets; the hub and
+  external agents talk to it over Chans, `bus.client(name)`. `Hub` and `ManagedAgentRunner` take no
+  `bus_config`. `llm_gent.bus.channel`, with the ZMQ transports, is removed.
 - Breaking: handlers given to a bus's `on_request()` and `subscribe()` run on the runtime's event
   loop: one that blocks holds up the bus, and one that calls `submit()` gets a `RuntimeError`.
   `subscribe()` adds a handler to a topic; before, it replaced the one there.
 - Breaking: an ask raises `KeyError` for an unknown agent, `RuntimeError` for a failed response (at
-  once if the agent is not on the bus, or stops, restarts or is removed before it answers),
-  `TimeoutError` when none comes in time, as when the agent's process is killed and not restarted,
-  and `ChanClosedError` if the bus has stopped.
+  once if the agent is not running, or stops, restarts or is killed before it answers),
+  `TimeoutError` when none comes in time, as when an external agent's program is killed, and
+  `ChanClosedError` if the bus an external agent is on has stopped.
 - Breaking: `Hub.stop_agent` raises `KeyError` for an unknown agent, also for one already stopped;
   `POST /agents/{name}/stop` answers 404 for it, before 200.
 - Breaking: an agent's name is its own until it unregisters or its program has gone: another
-  program's registration under it fails, as does one under the name `hub`.
+  program's registration under it fails, as does one under the name `hub`. `Registry.claim()`
+  replaces `register_or_merge()`: it returns None if the name is taken.
 - Breaking: a bus is spawned on a `Services`, the hub's after `bind()`, and runs once; `start()` and
   `stop()` are removed. `ZMQCoordinatorBus` also loses `create_agent_transport()`,
   `remove_agent_transport()` (now `forget(bus.holder(name))`), `set_route_validator()` and
@@ -138,7 +147,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its requests and the broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from
   `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()` and
   `publish_heartbeat()`.
-- Breaking: a runner's `relay()` returns the other agent's own response; `RelayRequest` and
+- Breaking: `AgentRunner.relay()` returns the other agent's own response; `RelayRequest` and
   `RelayResponse` are removed.
 - Breaking: join and leave notices go out on the topic `membership`, for other programs, no longer
   to every agent.
@@ -167,8 +176,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Anthropic refuses a schema with a `dict` field.
 - The serve API's routes failed every request with "Request must have an 'id' attribute": they
   passed the IPC channel the request id where it takes the request.
-- `Hub.start_agent()` returns once the agent has registered, so an ask right after it reaches the
-  agent, and refuses a name already running instead of taking down the agent that holds it.
+- `Hub.start_agent()` returns once the agent can be asked, and refuses a name already running
+  instead of taking down the agent that holds it.
 - `llm-gent stop` waits for the gateway's reply instead of reporting a failed connection after 30 s.
 - `llm-gent serve` applies `server.response_timeout` to a route's wait for the hub, before always
   60 s; an agent still has 60 s to answer an ask.

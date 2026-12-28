@@ -3,8 +3,8 @@
 
 """Agent management routes.
 
-REST API for managing agent lifecycle via Core.
-Routes use IPC to communicate with main process where Core runs.
+REST API for managing agent lifecycle via the hub.
+Routes use IPC to communicate with the main process, where the hub runs.
 """
 
 from __future__ import annotations
@@ -293,7 +293,7 @@ def create_management_routes() -> APIRouter:
     Returns a new router instance each time, allowing safe mounting
     to multiple apps or test isolation.
 
-    Routes use IPC to communicate with main process where Core runs.
+    Routes use IPC to communicate with the main process, where the hub runs.
     """
     router = APIRouter(tags=["Agent Management"])
 

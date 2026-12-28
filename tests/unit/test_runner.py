@@ -5,10 +5,19 @@
 
 import asyncio
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, PropertyMock, patch
 
 import pytest
-from appinfra.runtime import Chan, ChanClosedError, StoppedError, StopSignal, Target
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    InboxClient,
+    InboxConfig,
+    Latest,
+    StoppedError,
+    StopSignal,
+    Target,
+)
 from appinfra.service import Service
 
 from llm_gent.agents.default import ChatAgent
@@ -63,7 +72,7 @@ def chat_agent():
 
 @pytest.fixture
 def bus():
-    """A bus's client; for an external runner, the bus itself."""
+    """The bus of an external runner's program."""
     return MagicMock()
 
 
@@ -109,11 +118,21 @@ class StubService(Service):
         self.stopping.set()
 
 
+def _managed(agent: Any, **kwargs: Any) -> ManagedAgentRunner:
+    """A ManagedAgentRunner of ``agent`` whose hub is a mock; ``kwargs`` override its arguments."""
+    defaults = {"runs": MagicMock(), "inbox_config": InboxConfig(), "service": StubService()}
+    return ManagedAgentRunner(lg=MagicMock(), agent=agent, **(defaults | kwargs))
+
+
 @pytest.fixture
-def managed_runner(mock_agent, bus):
-    """Create ManagedAgentRunner (not connected to bus)."""
-    lg = MagicMock()
-    return ManagedAgentRunner(lg=lg, agent=mock_agent, bus=bus, service=StubService())
+def managed_runner(mock_agent):
+    """Create ManagedAgentRunner (its hub not told yet)."""
+    return _managed(mock_agent)
+
+
+def _handle(runner: AgentRunner | ManagedAgentRunner, request: Request) -> Response:
+    """The runner's response to ``request``; what precedes it goes nowhere."""
+    return runner._handle_request(request, MagicMock())
 
 
 class MockHandler:
@@ -249,12 +268,12 @@ class TestRunningProperty:
 
 
 # =============================================================================
-# Broadcast handling (BaseAgentRunner)
+# Broadcast handling (AgentRunner)
 # =============================================================================
 
 
 class TestBroadcastHandling:
-    """Tests for _handle_broadcast dispatch in BaseAgentRunner."""
+    """Tests for _handle_broadcast dispatch in AgentRunner."""
 
     def test_heartbeat_dispatches_to_respond(self, ext_runner):
         """HeartbeatRequest dispatches to _respond_heartbeat."""
@@ -413,7 +432,7 @@ class TestHandleRequest:
         """AskRequest dispatched to _handle_ask."""
         handler.ask_response = "42"
 
-        resp = ext_runner._handle_request(_call(AskRequest(question="meaning?")))
+        resp = _handle(ext_runner, AskRequest(question="meaning?"))
 
         assert isinstance(resp, AskResponse)
         assert resp.success is True
@@ -421,14 +440,14 @@ class TestHandleRequest:
 
     def test_feedback_request_dispatched(self, ext_runner, handler):
         """FeedbackRequest dispatched to _handle_feedback."""
-        resp = ext_runner._handle_request(_call(FeedbackRequest(message="nice")))
+        resp = _handle(ext_runner, FeedbackRequest(message="nice"))
 
         assert isinstance(resp, FeedbackResponse)
         assert resp.success is True
 
     def test_shutdown_request_dispatched(self, ext_runner):
         """ShutdownRequest dispatched to _handle_shutdown."""
-        resp = ext_runner._handle_request(_call(ShutdownRequest()))
+        resp = _handle(ext_runner, ShutdownRequest())
 
         assert isinstance(resp, ShutdownResponse)
         assert resp.success is True
@@ -436,7 +455,7 @@ class TestHandleRequest:
 
     def test_unknown_request_returns_error(self, ext_runner):
         """Unknown request type returns error response."""
-        resp = ext_runner._handle_request(_call(RegisterRequest(agent_id="x")))
+        resp = _handle(ext_runner, RegisterRequest(agent_id="x"))
 
         assert resp.success is False
         assert "unknown" in resp.error
@@ -471,18 +490,19 @@ class TestHandleAsk:
 
     def test_a_streamed_ask_sends_each_step_before_the_response(self, ext_runner, handler):
         handler.ask_steps = [AskStep("model_call", {"iteration": 1})]
-        call = _call(AskRequest(question="what?", stream=True))
+        request, send = AskRequest(question="what?", stream=True), MagicMock()
 
-        resp = ext_runner._handle_request(call)
+        resp = ext_runner._handle_request(request, send)
 
-        step = AskProgress(id=call.request.id, name="model_call", data={"iteration": 1})
-        assert call.replies.recv(0) == step
+        send.assert_called_once_with(
+            AskProgress(id=request.id, name="model_call", data={"iteration": 1})
+        )
         assert resp.response == "test answer"
 
     def test_an_ask_not_streamed_takes_no_steps(self, ext_runner, handler):
         handler.on_ask = MagicMock(return_value=Answer("a", "s-1"))
 
-        ext_runner._handle_request(_call(AskRequest(question="what?", kwargs={"job": "j-1"})))
+        _handle(ext_runner, AskRequest(question="what?", kwargs={"job": "j-1"}))
 
         handler.on_ask.assert_called_once_with("what?", None, {"job": "j-1"}, None)
 
@@ -542,7 +562,7 @@ class TestHandleShutdown:
 
 
 # =============================================================================
-# Relay (BaseAgentRunner)
+# Relay (AgentRunner)
 # =============================================================================
 
 
@@ -568,51 +588,27 @@ class TestRelay:
 class TestManagedAgentRunner:
     """Tests for ManagedAgentRunner initialization."""
 
-    def test_runner_init(self, mock_agent, bus):
-        """Runner initializes with its client of the bus."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(lg=lg, agent=mock_agent, bus=bus, service=StubService())
+    def test_runner_init(self, managed_runner, mock_agent):
+        """Runner is named after its agent, and has no schedule by default."""
+        assert managed_runner._agent is mock_agent
+        assert managed_runner.agent_id == "test-agent"
+        assert managed_runner._ticker is None
 
-        assert runner._agent is mock_agent
-        assert runner._bus is bus
-        assert runner._ticker is None
-
-    def test_runner_init_with_schedule(self, mock_agent, bus):
+    def test_runner_init_with_schedule(self, mock_agent):
         """Runner creates Ticker when schedule_interval provided."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=60.0,
-        )
+        assert _managed(mock_agent, schedule_interval=60.0)._ticker is not None
 
-        assert runner._ticker is not None
-
-    def test_runner_init_zero_schedule_no_ticker(self, mock_agent, bus):
+    def test_runner_init_zero_schedule_no_ticker(self, mock_agent):
         """Schedule interval of 0 (continuous) does not create a Ticker."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=0,
-        )
-
-        assert runner._ticker is None
+        assert _managed(mock_agent, schedule_interval=0)._ticker is None
 
 
 class TestManagedAgentRunnerStopping:
     """The service's signal stops the runner's loops; a shutdown retires the service."""
 
-    def _runner(self, mock_agent, bus, service):
-        return ManagedAgentRunner(lg=MagicMock(), agent=mock_agent, bus=bus, service=service)
-
-    def test_stops_running_once_the_signal_is_set(self, mock_agent, bus):
+    def test_stops_running_once_the_signal_is_set(self, mock_agent):
         service = StubService()
-        runner = self._runner(mock_agent, bus, service)
+        runner = _managed(mock_agent, service=service)
         assert runner._running is True
 
         service.stopping.set()
@@ -623,24 +619,22 @@ class TestManagedAgentRunnerStopping:
         "stop",
         [
             lambda r: r.request_shutdown(),
-            lambda r: r._handle_broadcast(ShutdownNotice(reason="bye")),
-            lambda r: r._handle_request(_call(ShutdownRequest())),
+            lambda r: _handle(r, ShutdownRequest()),
         ],
-        ids=["request_shutdown", "notice", "request"],
+        ids=["request_shutdown", "request"],
     )
-    def test_a_shutdown_retires_the_service(self, mock_agent, bus, stop):
+    def test_a_shutdown_retires_the_service(self, mock_agent, stop):
         """Setting its signal alone would leave the restart policy in force."""
         service = StubService()
-        runner = self._runner(mock_agent, bus, service)
 
-        stop(runner)
+        stop(_managed(mock_agent, service=service))
 
         assert service.retired
 
-    def test_framework_loop_waits_on_the_signal(self, mock_agent, bus):
+    def test_framework_loop_waits_on_the_signal(self, mock_agent):
         """A wait for a request ends on the signal; the loop then ends before waiting again."""
         service = StubService()
-        runner = self._runner(mock_agent, bus, service)
+        runner = _managed(mock_agent, service=service)
 
         with patch.object(
             runner, "_serve_next", side_effect=lambda *_: service.stopping.set()
@@ -649,14 +643,8 @@ class TestManagedAgentRunnerStopping:
 
         poll.assert_called_once_with(None, service.stopping)  # message-only: no bound
 
-    def test_framework_loop_waits_until_the_next_cycle(self, mock_agent, bus):
-        runner = ManagedAgentRunner(
-            lg=MagicMock(),
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=60.0,
-        )
+    def test_framework_loop_waits_until_the_next_cycle(self, mock_agent):
+        runner = _managed(mock_agent, schedule_interval=60.0)
         runner._ticker = MagicMock()
         runner._ticker.time_until_next_tick.return_value = 12.0
         runner._ticker.try_tick.return_value = True
@@ -671,15 +659,9 @@ class TestManagedAgentRunnerStopping:
 
         mock_agent.run_once.assert_called_once()
 
-    def test_no_cycle_runs_once_stopped_during_the_wait(self, mock_agent, bus):
+    def test_no_cycle_runs_once_stopped_during_the_wait(self, mock_agent):
         service = StubService()
-        runner = ManagedAgentRunner(
-            lg=MagicMock(),
-            agent=mock_agent,
-            bus=bus,
-            service=service,
-            schedule_interval=0,
-        )
+        runner = _managed(mock_agent, service=service, schedule_interval=0)
 
         with patch.object(runner, "_serve_next", side_effect=lambda *_: service.stopping.set()):
             runner._run_framework_loop()
@@ -760,50 +742,120 @@ class TestManagedAgentLoop:
 class TestManagedLifecycle:
     """connect(), serve() and disconnect(): the steps of the service's setup, run and finalize."""
 
-    def test_connect_joins_the_bus_and_registers(self, managed_runner):
-        with patch.object(managed_runner, "_connect_bus") as connect:
-            managed_runner.connect()
-        connect.assert_called_once_with()
+    def test_connect_tells_the_hub_how_to_ask_the_agent(self, managed_runner):
+        managed_runner.connect()
 
-    def test_serve_runs_the_loop_and_heeds_broadcasts_meanwhile(
+        make = managed_runner._runs.call.call_args.args[0]
+        msg = make(accepted := MagicMock())
+        assert (msg.name, msg.accepted) == ("test-agent", accepted)
+        assert msg.stats is managed_runner._stats
+        assert isinstance(msg.client, InboxClient)
+        assert managed_runner._runs.call.call_args.kwargs == {"stop": managed_runner._stop}
+
+    def test_a_run_stopped_meanwhile_does_not_tell_the_hub(self, managed_runner):
+        """The hub may have given up on it, and have another start's run by now."""
+        managed_runner._stop.set()
+
+        with pytest.raises(StoppedError, match="agent test-agent was stopped as it started"):
+            managed_runner.connect()
+
+        managed_runner._runs.call.assert_not_called()
+
+    def test_serve_runs_the_loop_and_reports_cycles_meanwhile(
         self, managed_runner, task, scope_cls
     ):
         """In a coroutine of the run's own scope: the loop may be busy for long."""
-        managed_runner._mailbox = _mailbox()
         scope = scope_cls.return_value
         with patch.object(managed_runner, "_run_loop", scope.run):
             managed_runner.serve()
 
         scope_cls.assert_called_once_with(task)
         scope.spawn.assert_called_once_with(
-            managed_runner._heed,
-            managed_runner._mailbox.broadcasts,
-            name="heed-test-agent",
-            target=Target.LOCAL,
+            managed_runner._report, name="report-test-agent", target=Target.LOCAL
         )
         calls = [c[0] for c in scope.mock_calls]
         assert calls == ["__enter__", "spawn", "run", "__exit__"]
 
-    def test_disconnect_unregisters_then_stops_the_agent(self, managed_runner, mock_agent):
-        order = MagicMock()
-        mock_agent.stop = order.stop
-        with patch.object(managed_runner, "_disconnect_bus", order.disconnect):
-            managed_runner.disconnect()
-        assert [c[0] for c in order.mock_calls] == ["disconnect", "stop"]
+    def test_disconnect_fails_what_was_not_served(self, managed_runner):
+        """A caller hears that the agent has stopped, instead of waiting out its limit."""
+        inbox = managed_runner._inbox = MagicMock()
+        inbox.__iter__.return_value = iter([("k-1", AskRequest(question="late"))])
+
+        managed_runner.disconnect()
+
+        inbox.close.assert_called_once_with()
+        key, response = inbox.reply.call_args.args
+        assert (key, response.success) == ("k-1", False)
+        assert response.error == "agent test-agent has stopped"
+
+    def test_disconnect_sends_the_last_stats_and_stops_the_agent(self, managed_runner, mock_agent):
+        """The Chan of its stats is closed: the hub takes that for the run's end."""
+        mock_agent.cycle_count = 3
+
+        managed_runner.disconnect()
+
+        assert managed_runner._stats.recv(0) == AgentStats(ticks=3)
+        with pytest.raises(ChanClosedError):
+            managed_runner._stats.recv(0)
+        mock_agent.stop.assert_called_once_with()
+
+    def test_each_cycle_is_reported(self, managed_runner, mock_agent):
+        mock_agent.cycles = Latest(0)
+        type(mock_agent).cycle_count = PropertyMock(side_effect=mock_agent.cycles.get)
+
+        async def reported() -> list[int]:
+            ticks = []
+            reporting = asyncio.create_task(managed_runner._report())
+            for cycles in (1, 2):
+                mock_agent.cycles.set(cycles)
+                ticks.append((await managed_runner._stats.arecv(5.0)).ticks)
+            reporting.cancel()
+            return ticks
+
+        assert asyncio.run(reported()) == [1, 2]
 
 
-class TestManagedGetStats:
-    """Tests for ManagedAgentRunner._get_stats."""
+class TestManagedServeNext:
+    """ManagedAgentRunner._serve_next(): a request of its Inbox, answered under its key."""
 
-    def test_returns_agent_cycle_count(self, mock_agent, bus):
-        """Stats include the agent's cycle count."""
-        mock_agent.cycle_count = 42
-        lg = MagicMock()
-        runner = ManagedAgentRunner(lg=lg, agent=mock_agent, bus=bus, service=StubService())
+    def test_a_request_is_handled_and_answered_under_its_key(self, chat_agent):
+        chat_agent.ask.return_value = ExecutionResult(success=True, content="42", session="s")
+        runner, stop = _managed(chat_agent), StopSignal()
+        runner._inbox = MagicMock()
+        runner._inbox.recv.return_value = ("k-1", AskRequest(question="test?"))
 
-        stats = runner._get_stats()
+        runner._serve_next(2.5, stop)
 
-        assert stats == {"ticks": 42, "errors": 0}
+        runner._inbox.recv.assert_called_once_with(2.5, stop=stop)
+        key, response = runner._inbox.reply.call_args.args
+        assert (key, response.response) == ("k-1", "42")
+
+    def test_the_steps_of_a_streamed_ask_go_before_its_response(self, chat_agent):
+        def ask(question: str, session: str | None, on_step: OnAskStep) -> ExecutionResult:
+            on_step(AskStep("model_call", {"iteration": 1}))
+            return ExecutionResult(success=True, content="42", session="s")
+
+        chat_agent.ask.side_effect = ask
+        runner = _managed(chat_agent)
+        runner._inbox = MagicMock()
+        runner._inbox.recv.return_value = ("k-1", AskRequest(question="test?", stream=True))
+
+        runner._serve_next(None, StopSignal())
+
+        step, last = runner._inbox.reply.call_args_list
+        assert isinstance(step.args[1], AskProgress)
+        assert step.kwargs == {"final": False}
+        assert isinstance(last.args[1], AskResponse)
+        assert last.kwargs == {}
+
+    @pytest.mark.parametrize("error", [TimeoutError(), StoppedError()])
+    def test_no_request_in_time_or_a_stop_returns_quietly(self, managed_runner, error):
+        managed_runner._inbox = MagicMock()
+        managed_runner._inbox.recv.side_effect = error
+
+        managed_runner._serve_next(None, StopSignal())  # Should not raise
+
+        managed_runner._inbox.reply.assert_not_called()
 
 
 class TestManagedOnStopped:
@@ -828,21 +880,19 @@ class TestManagedOnStopped:
 class TestManagedRunLoop:
     """Tests for ManagedAgentRunner._run_loop delegation."""
 
-    def test_delegates_to_agent_run_when_available(self, mock_agent, bus):
+    def test_delegates_to_agent_run_when_available(self, mock_agent):
         """When agent has run(), delegates to _run_agent_loop."""
         mock_agent.run = MagicMock()  # Agent has a run() method
-        lg = MagicMock()
-        runner = ManagedAgentRunner(lg=lg, agent=mock_agent, bus=bus, service=StubService())
+        runner = _managed(mock_agent)
 
         with patch.object(runner, "_run_agent_loop") as mock_agent_loop:
             runner._run_loop()
             mock_agent_loop.assert_called_once()
 
-    def test_falls_back_to_framework_loop(self, mock_agent, bus):
+    def test_falls_back_to_framework_loop(self, mock_agent):
         """When agent has no run(), uses _run_framework_loop."""
         del mock_agent.run  # Remove run attribute
-        lg = MagicMock()
-        runner = ManagedAgentRunner(lg=lg, agent=mock_agent, bus=bus, service=StubService())
+        runner = _managed(mock_agent)
 
         with patch.object(runner, "_run_framework_loop") as mock_fw_loop:
             runner._run_loop()
@@ -852,16 +902,13 @@ class TestManagedRunLoop:
 class TestManagedRequestHandling:
     """Tests for ManagedAgentRunner request dispatch (via _AgentHandler adapter)."""
 
-    def test_handle_ask(self, chat_agent, bus):
+    def test_handle_ask(self, chat_agent):
         """Ask request calls agent.ask() and returns response and session."""
         chat_agent.ask.return_value = ExecutionResult(
             success=True, content="Test answer", session="s-new"
         )
-        runner = ManagedAgentRunner(
-            lg=MagicMock(), agent=chat_agent, bus=bus, service=StubService()
-        )
 
-        resp = runner._handle_request(_call(AskRequest(question="What?")))
+        resp = _handle(_managed(chat_agent), AskRequest(question="What?"))
 
         assert isinstance(resp, AskResponse)
         assert resp.success is True
@@ -870,19 +917,16 @@ class TestManagedRequestHandling:
         chat_agent.ask.assert_called_once_with("What?", None, on_step=None)
 
     def test_an_ask_of_an_agent_without_chat_fails(self, managed_runner):
-        resp = managed_runner._handle_request(_call(AskRequest(question="What?")))
+        resp = _handle(managed_runner, AskRequest(question="What?"))
 
         assert resp.success is False
         assert resp.error == "agent test-agent has no chat"
 
-    def test_handle_ask_error(self, chat_agent, bus):
+    def test_handle_ask_error(self, chat_agent):
         """Ask request returns error response on exception."""
         chat_agent.ask.side_effect = RuntimeError("LLM failed")
-        runner = ManagedAgentRunner(
-            lg=MagicMock(), agent=chat_agent, bus=bus, service=StubService()
-        )
 
-        resp = runner._handle_request(_call(AskRequest(question="What?")))
+        resp = _handle(_managed(chat_agent), AskRequest(question="What?"))
 
         assert isinstance(resp, AskResponse)
         assert resp.success is False
@@ -890,7 +934,7 @@ class TestManagedRequestHandling:
 
     def test_handle_feedback(self, managed_runner, mock_agent):
         """Feedback request calls agent.record_feedback()."""
-        resp = managed_runner._handle_request(_call(FeedbackRequest(message="Good job!")))
+        resp = _handle(managed_runner, FeedbackRequest(message="Good job!"))
 
         assert isinstance(resp, FeedbackResponse)
         assert resp.success is True
@@ -898,7 +942,7 @@ class TestManagedRequestHandling:
 
     def test_handle_shutdown(self, managed_runner):
         """Shutdown request sets running to False."""
-        resp = managed_runner._handle_request(_call(ShutdownRequest()))
+        resp = _handle(managed_runner, ShutdownRequest())
 
         assert isinstance(resp, ShutdownResponse)
         assert resp.success is True
@@ -906,52 +950,18 @@ class TestManagedRequestHandling:
 
     def test_handle_unknown_request(self, managed_runner):
         """Unknown request type returns error response."""
-        resp = managed_runner._handle_request(_call(RegisterRequest(agent_id="x")))
+        resp = _handle(managed_runner, RegisterRequest(agent_id="x"))
 
         assert resp.success is False
         assert "unknown" in resp.error
 
 
-class TestManagedBroadcastHandling:
-    """Tests for ManagedAgentRunner broadcast handling."""
-
-    def test_handle_heartbeat_broadcast(self, managed_runner):
-        """HeartbeatRequest triggers heartbeat response."""
-        managed_runner._bus = MagicMock()
-        req = HeartbeatRequest(round_id="r1")
-
-        managed_runner._handle_broadcast(req)
-
-        managed_runner._bus.publish.assert_called_once()
-
-    def test_handle_shutdown_notice(self, managed_runner):
-        """ShutdownNotice sets stop event."""
-        notice = ShutdownNotice(reason="test", grace_period_secs=1.0)
-
-        managed_runner._handle_broadcast(notice)
-
-        assert managed_runner._running is False
-
-    def test_handle_unknown_broadcast(self, managed_runner):
-        """Unknown broadcast type is silently ignored."""
-        msg = MagicMock(spec=[])
-
-        managed_runner._handle_broadcast(msg)  # Should not raise
-
-
 class TestManagedScheduling:
     """Tests for scheduled execution."""
 
-    def test_should_run_cycle_continuous(self, mock_agent, bus):
+    def test_should_run_cycle_continuous(self, mock_agent):
         """Continuous mode (interval=0) always runs cycle."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=0,
-        )
+        runner = _managed(mock_agent, schedule_interval=0)
 
         assert runner._should_run_cycle() is True
 
@@ -959,31 +969,17 @@ class TestManagedScheduling:
         """Message-only mode (no interval) never runs cycle."""
         assert managed_runner._should_run_cycle() is False
 
-    def test_should_run_cycle_with_ticker(self, mock_agent, bus):
+    def test_should_run_cycle_with_ticker(self, mock_agent):
         """Scheduled mode delegates to ticker.try_tick()."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=60.0,
-        )
+        runner = _managed(mock_agent, schedule_interval=60.0)
         runner._ticker.try_tick = MagicMock(return_value=True)
 
         assert runner._should_run_cycle() is True
         runner._ticker.try_tick.assert_called_once()
 
-    def test_should_run_cycle_ticker_not_ready(self, mock_agent, bus):
+    def test_should_run_cycle_ticker_not_ready(self, mock_agent):
         """Ticker not ready returns False."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=60.0,
-        )
+        runner = _managed(mock_agent, schedule_interval=60.0)
         runner._ticker.try_tick = MagicMock(return_value=False)
 
         assert runner._should_run_cycle() is False
@@ -1003,28 +999,14 @@ class TestManagedScheduling:
 class TestManagedExecutionMode:
     """Tests for _get_execution_mode."""
 
-    def test_continuous_mode(self, mock_agent, bus):
+    def test_continuous_mode(self, mock_agent):
         """Schedule interval 0 => continuous mode."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=0,
-        )
+        runner = _managed(mock_agent, schedule_interval=0)
         assert runner._get_execution_mode() == "continuous"
 
-    def test_scheduled_mode(self, mock_agent, bus):
+    def test_scheduled_mode(self, mock_agent):
         """Positive schedule interval with ticker => scheduled mode."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=30.0,
-        )
+        runner = _managed(mock_agent, schedule_interval=30.0)
         assert runner._get_execution_mode() == "scheduled"
 
     def test_message_only_mode(self, managed_runner):
@@ -1035,44 +1017,23 @@ class TestManagedExecutionMode:
 class TestManagedNextCycleIn:
     """Tests for _next_cycle_in."""
 
-    def test_with_ticker(self, mock_agent, bus):
+    def test_with_ticker(self, mock_agent):
         """With ticker, the wait is ticker.time_until_next_tick()."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=60.0,
-        )
+        runner = _managed(mock_agent, schedule_interval=60.0)
         runner._ticker.time_until_next_tick = MagicMock(return_value=5.0)
 
         assert runner._next_cycle_in() == 5.0
 
-    def test_with_ticker_negative_clamped(self, mock_agent, bus):
+    def test_with_ticker_negative_clamped(self, mock_agent):
         """Negative time_until_next_tick is clamped to 0."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=60.0,
-        )
+        runner = _managed(mock_agent, schedule_interval=60.0)
         runner._ticker.time_until_next_tick = MagicMock(return_value=-1.0)
 
         assert runner._next_cycle_in() == 0.0
 
-    def test_continuous_mode(self, mock_agent, bus):
+    def test_continuous_mode(self, mock_agent):
         """Continuous mode (interval=0) returns 0."""
-        lg = MagicMock()
-        runner = ManagedAgentRunner(
-            lg=lg,
-            agent=mock_agent,
-            bus=bus,
-            service=StubService(),
-            schedule_interval=0,
-        )
+        runner = _managed(mock_agent, schedule_interval=0)
         assert runner._next_cycle_in() == 0.0
 
     def test_message_only_mode(self, managed_runner):

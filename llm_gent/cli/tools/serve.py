@@ -433,7 +433,7 @@ class ServeTool(Tool):
 
 
 def _forward(hub: Hub, req: AskAgentRequest) -> Generator[BusResponse]:
-    """The agent's reply to the ask ``req`` carries, chunk by chunk, as the bus delivers it.
+    """The agent's reply to the ask ``req`` carries, chunk by chunk, as the agent sends it.
 
     A failure to get the reply (no such agent, a timeout) is its last chunk.
     """

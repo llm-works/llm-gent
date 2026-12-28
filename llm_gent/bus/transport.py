@@ -451,12 +451,6 @@ class ZMQCoordinatorBus(_Bus):
         """Who holds ``name`` now, to give to :meth:`forget`."""
         return Holder(name, self._agents.get(name))
 
-    def held_by(self, client: Client) -> Holder:
-        """The holder of ``client``'s name if ``client`` registered it, else nobody."""
-        agent = self._agents.get(client.name)
-        its_own = isinstance(agent, _Local) and agent.client == client.id
-        return Holder(client.name, agent if its_own else None)
-
     def forget(self, holder: Holder) -> None:
         """Drop an agent, wherever it is: requests to it fail, also those it has not answered.
 

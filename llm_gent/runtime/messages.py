@@ -1,11 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Agent-specific message types for runtime communication.
-
-Defines the message protocol between Core (main process) and AgentService
-(subprocess/thread).
-"""
+"""Agent-specific message types for runtime communication."""
 
 from __future__ import annotations
 

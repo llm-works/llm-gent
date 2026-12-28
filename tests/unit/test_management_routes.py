@@ -18,7 +18,6 @@ from fastapi import FastAPI
 from llm_gent.bus.protocol import AskProgress, AskResponse
 from llm_gent.core.agent import Identity, SessionConfig, Sessions
 from llm_gent.core.errors import SessionNotFoundError
-from llm_gent.runtime.server import create_app
 from llm_gent.runtime.server.management import create_management_routes
 from llm_gent.runtime.server.protocol.management import (
     FeedbackAgentResponse,
@@ -45,52 +44,6 @@ def _session_rejection(session: str) -> str:
     with pytest.raises(SessionNotFoundError) as rejected, sessions.use(session):
         pass
     return str(rejected.value)
-
-
-class TestCreateApp:
-    """Tests for create_app factory function."""
-
-    async def test_creates_fastapi_app(self):
-        """create_app returns a FastAPI application."""
-        mock_core = MagicMock()
-        mock_core.registry.list_agents.return_value = []
-
-        app = create_app(mock_core)
-
-        assert isinstance(app, FastAPI)
-        assert app.title == "Agent Gateway"
-
-    async def test_stores_core_in_state(self):
-        """create_app stores core in app.state."""
-        mock_core = MagicMock()
-
-        app = create_app(mock_core)
-
-        assert app.state.core is mock_core
-
-    async def test_includes_management_routes(self):
-        """create_app includes management routes."""
-        mock_core = MagicMock()
-        mock_core.registry.list_agents.return_value = []
-
-        app = create_app(mock_core)
-        # Add mock ipc_channel for IPC-based routes
-        mock_channel = AsyncMock()
-        mock_channel.submit.return_value = MgmtHealthResponse(id="1", status="ok", agent_count=0)
-        app.state.ipc_channel = mock_channel
-
-        async with _client(app) as client:
-            response = await client.get("/health")
-
-        assert response.status_code == 200
-
-    async def test_custom_title(self):
-        """create_app accepts custom title."""
-        mock_core = MagicMock()
-
-        app = create_app(mock_core, title="Custom Gateway")
-
-        assert app.title == "Custom Gateway"
 
 
 def _submit_contract(request, timeout=None):

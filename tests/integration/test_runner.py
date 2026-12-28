@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 from appinfra.runtime import (
     Chan,
+    InboxClient,
+    InboxConfig,
     Runtime,
     StopSignal,
     Target,
@@ -17,7 +19,6 @@ from appinfra.runtime import (
 from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import RestartPolicy, Services
 
-from llm_gent.bus.client import HUB, Call, Client, Mailbox
 from llm_gent.bus.protocol import FeedbackRequest
 from llm_gent.bus.transport import ZMQWorkerBus
 from llm_gent.runtime import Answer
@@ -35,17 +36,14 @@ class _OwnLoopAgent:
     """An agent with its own run(): it sends itself a request and returns once it is served."""
 
     name = "own-loop"
-    cycle_count = 0
 
-    def __init__(self, inbox: Chan[Any]) -> None:
+    def __init__(self) -> None:
         self.feedback: list[str] = []
         self.reply = ""
-        self._inbox = inbox
+        self.inbox: InboxClient | None = None  # its own, once a runner has it
 
     def run(self) -> None:
-        replies = Chan[Any](None)
-        self._inbox.post(Call(HUB, self.name, FeedbackRequest(message="hello"), replies, "hub-1"))
-        self.reply = type(replies.recv(10.0)).__name__
+        self.reply = type(self.inbox.submit(FeedbackRequest(message="hello"), 10.0)).__name__
 
     def record_feedback(self, message: str) -> None:
         self.feedback.append(message)
@@ -54,14 +52,22 @@ class _OwnLoopAgent:
         pass
 
 
+def _runner(agent: Any, service: StubService) -> ManagedAgentRunner:
+    """A runner of ``agent``, with no hub to tell."""
+    return ManagedAgentRunner(
+        lg=this_task().lg,
+        agent=agent,
+        runs=Chan(None),
+        inbox_config=InboxConfig(),
+        service=service,
+    )
+
+
 def _run_own_loop() -> tuple[list[str], str]:
     """In a task: an agent's own loop, served by the runner; the feedback and the reply."""
-    inbox = Chan[Any](None)
-    agent = _OwnLoopAgent(inbox)
-    runner = ManagedAgentRunner(
-        lg=this_task().lg, agent=agent, bus=Client(agent.name, Chan(None)), service=StubService()
-    )
-    runner._mailbox = Mailbox(requests=inbox, broadcasts=Chan(None))
+    agent = _OwnLoopAgent()
+    runner = _runner(agent, StubService())
+    agent.inbox = runner._inbox.client()
     runner._run_agent_loop()  # returns once the poller task has ended
     return agent.feedback, agent.reply
 
@@ -70,7 +76,6 @@ class _StopAwareAgent:
     """An agent with its own run() that returns on its task's stop, as the contract asks."""
 
     name = "stop-aware"
-    cycle_count = 0
 
     def __init__(self, serving_ended: StopSignal) -> None:
         self.running = StopSignal()
@@ -90,10 +95,7 @@ def _run_until_stopped(agent: _StopAwareAgent, serving_ended: StopSignal) -> Non
     """In a task: an agent's own loop, with the run task's stop as the service's stopping."""
     service = StubService()
     service.stopping = this_task().stop
-    runner = ManagedAgentRunner(
-        lg=this_task().lg, agent=agent, bus=Client(agent.name, Chan(None)), service=service
-    )
-    runner._mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
+    runner = _runner(agent, service)
     serve = runner._serve_requests
 
     def serve_then_mark() -> None:

@@ -3,8 +3,8 @@
 
 """Protocol messages for agent management API.
 
-These messages enable IPC between the FastAPI subprocess and main process
-where Core runs.
+These messages enable IPC between the FastAPI subprocess and the main
+process, where the hub runs.
 """
 
 from __future__ import annotations

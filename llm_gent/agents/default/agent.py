@@ -252,7 +252,7 @@ class Agent(BaseAgent):
         start_t = time.start()
         result = asyncio.run(self._run_once_pipeline())
         result.latency_ms = int(time.since(start_t))
-        self._cycle_count += 1
+        self._count_cycle()
         self._store_result(result)
 
         self._lg.info(

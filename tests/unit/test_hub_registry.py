@@ -4,6 +4,7 @@
 """Tests for the hub unified agent registry."""
 
 from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
 
 import pytest
 from appinfra import DotDict
@@ -104,46 +105,124 @@ class TestAgentEntryScheduleInterval:
 # ---------------------------------------------------------------------------
 
 
-class TestRegistryRegisterOrMerge:
-    """Tests for register_or_merge, focusing on the INJECTED merge path."""
+class TestRegistryClaim:
+    """claim(): a name for one agent, unless another holds it."""
 
-    def test_merge_into_injected(self):
+    @pytest.mark.parametrize("agent_type", [AgentType.INJECTED, AgentType.EXTERNAL])
+    def test_a_free_name_is_registered(self, agent_type):
         reg = Registry()
-        cfg = DotDict({"key": "val"})
-        reg.register("bot", AgentType.INJECTED, config=cfg)
 
-        result = reg.register_or_merge(
-            "bot",
-            agent_type=AgentType.EXTERNAL,
-            capabilities=["search"],
-            metadata={"version": 2},
-        )
+        entry = reg.claim("bot", agent_type, DotDict({"key": "val"}), ["search"], {"v": 1})
 
-        assert result.agent_type == AgentType.INJECTED
-        assert result.capabilities == ["search"]
-        assert result.metadata["version"] == 2
-        assert result.config.get("key") == "val"
+        assert entry is reg.get("bot")
+        assert (entry.agent_type, entry.capabilities) == (agent_type, ["search"])
+        assert (entry.config.get("key"), entry.metadata) == ("val", {"v": 1})
 
-    def test_merge_updates_heartbeat(self):
+    @pytest.mark.parametrize(
+        ("holder", "claimant"),
+        [
+            (AgentType.INJECTED, AgentType.EXTERNAL),
+            (AgentType.EXTERNAL, AgentType.INJECTED),
+            (AgentType.INJECTED, AgentType.INJECTED),
+        ],
+    )
+    def test_a_name_held_is_refused_and_its_entry_kept(self, holder, claimant):
         reg = Registry()
-        reg.register("bot", AgentType.INJECTED)
-        entry = reg.get("bot")
-        entry.last_heartbeat = datetime.now(UTC) - timedelta(seconds=5)
-        old_hb = entry.last_heartbeat
-        reg.register_or_merge("bot")
-        assert reg.get("bot").last_heartbeat > old_hb
+        entry = reg.register("bot", holder)
 
-    def test_merge_no_caps_preserves_existing(self):
-        reg = Registry()
-        reg.register("bot", AgentType.INJECTED, capabilities=["chat"])
-        reg.register_or_merge("bot", metadata={"v": 1})
-        assert reg.get("bot").capabilities == ["chat"]
+        assert reg.claim("bot", claimant) is None
 
-    def test_new_external_when_not_injected(self):
+        assert reg.get("bot") is entry
+
+    def test_an_external_agent_registers_again(self):
+        """As after a restart of its program."""
         reg = Registry()
-        result = reg.register_or_merge("new-bot", capabilities=["search"])
-        assert result.agent_type == AgentType.EXTERNAL
-        assert result.capabilities == ["search"]
+        reg.claim("bot", AgentType.EXTERNAL, capabilities=["v1"])
+
+        assert reg.claim("bot", AgentType.EXTERNAL, capabilities=["v2"]) is not None
+
+        assert reg.get("bot").capabilities == ["v2"]
+
+
+class TestRegistryRuns:
+    """The runs of an injected agent: its health and stats are those of the one that is up."""
+
+    @pytest.fixture
+    def reg(self):
+        """A registry with an injected agent "a"."""
+        reg = Registry(dead_timeout=10.0)
+        reg.register("a", AgentType.INJECTED)
+        return reg
+
+    def test_healthy_while_a_run_is_up(self, reg):
+        entry, run = reg.get("a"), MagicMock()
+        assert entry.health is AgentHealth.UNHEALTHY
+
+        assert reg.run_started("a", run) is True
+        assert (entry.health, entry.run) == (AgentHealth.HEALTHY, run)
+
+        reg.run_ended("a", run)
+        assert (entry.health, entry.run) == (AgentHealth.UNHEALTHY, None)
+
+    def test_time_passing_changes_nothing(self, reg):
+        """An agent without cycles has nothing to tell, for as long as it runs."""
+        reg.run_started("a", MagicMock())
+        reg.get("a").last_heartbeat = datetime.now(UTC) - timedelta(days=1)
+
+        assert reg.get("a").health is AgentHealth.HEALTHY
+        assert reg.healthy_count == 1
+
+    def test_one_that_is_not_up_is_not_cleaned_up_as_dead(self, reg):
+        """Its stop does that: its name is taken until then."""
+        reg.get("a").last_heartbeat = datetime.now(UTC) - timedelta(days=1)
+
+        assert reg.cleanup_dead() == []
+
+    def test_a_run_of_an_agent_that_is_not_injected_is_refused(self, reg):
+        reg.register("ext", AgentType.EXTERNAL)
+
+        assert reg.run_started("ext", MagicMock()) is False
+        assert reg.run_started("ghost", MagicMock()) is False
+
+    def test_its_stats_are_kept(self, reg):
+        run = MagicMock()
+        reg.run_started("a", run)
+
+        reg.run_reported("a", run, AgentStats(ticks=2))
+
+        assert reg.get("a").stats.ticks == 2
+        assert reg.get("a").last_run is not None
+
+    def test_a_heartbeat_does_not_change_its_stats(self, reg):
+        """It is another program's, whose agent had the name before and still answers the hub."""
+        run = MagicMock()
+        reg.run_started("a", run)
+        reg.run_reported("a", run, AgentStats(ticks=7))
+
+        assert reg.heartbeat("a", AgentStats(ticks=0)) is False
+
+        assert reg.get("a").stats.ticks == 7
+
+    def test_the_next_run_counts_anew(self, reg):
+        first = MagicMock()
+        reg.run_started("a", first)
+        reg.run_reported("a", first, AgentStats(ticks=2))
+        last_run = reg.get("a").last_run
+
+        reg.run_started("a", MagicMock())
+
+        assert (reg.get("a").stats.ticks, reg.get("a").last_run) == (0, last_run)
+
+    def test_the_last_words_of_a_run_that_was_replaced_are_ignored(self, reg):
+        """A thread that ran past its stop limit ends after the next run has started."""
+        old, new = MagicMock(), MagicMock()
+        reg.run_started("a", old)
+        reg.run_started("a", new)
+
+        reg.run_reported("a", old, AgentStats(ticks=9))
+        reg.run_ended("a", old)
+
+        assert (reg.get("a").run, reg.get("a").stats.ticks) == (new, 0)
 
 
 class TestRegistryHeartbeat:
@@ -278,7 +357,7 @@ class TestRegistryWaitEmpty:
     def test_true_once_the_last_agent_unregisters(self):
         reg = Registry()
         reg.register("a")
-        reg.register_or_merge("b")
+        reg.claim("b", AgentType.EXTERNAL)
         reg.unregister("a")
         assert reg.wait_empty(timeout=0) is False
         reg.unregister("b")

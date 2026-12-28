@@ -44,7 +44,7 @@ class Handler(Protocol):
 
     Implement this to define how an agent responds to incoming messages
     from the hub. The runner calls these methods when it receives the
-    corresponding request type on the bus.
+    corresponding request type.
     """
 
     def on_ask(
