@@ -8,19 +8,26 @@ import errno
 import queue
 import socket
 import threading
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Hashable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, ClassVar
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 import zmq
 import zmq.asyncio
-from appinfra.runtime import Chan, ChanClosedError, Runtime
+from appinfra.runtime import (
+    ChanClosedError,
+    Inbox,
+    Runtime,
+    StoppedError,
+    StopSignal,
+    TaskState,
+)
 from appinfra.service import NotReadyError, Services
 
-from llm_gent.bus.client import HUB, Call, Client, Mailbox
+from llm_gent.bus.client import HUB, Client, Join
 from llm_gent.bus.protocol import (
     AgentStats,
     AskProgress,
@@ -45,6 +52,7 @@ from llm_gent.bus.transport import (
     ZMQWorkerBus,
 )
 from llm_gent.runtime import AgentRunner, Answer
+from tests.integration._agents import LIMIT, BusAgent
 from tests.integration._ports import (
     coordinator_config,
     start_on_free_ports,
@@ -55,8 +63,8 @@ from tests.integration._zmq import holds, send_until
 
 pytestmark = pytest.mark.integration
 
-LIMIT = 10.0
-"""Seconds a wait may take before the test fails."""
+_Reply = Callable[[Request], Iterable[Response]]
+"""What an agent answers a request with, chunk by chunk."""
 
 
 def _register(request: Request, _: bytes | None) -> Response:
@@ -77,18 +85,15 @@ class _Swarm:
     programs: list[ZMQWorkerBus]
     programs_services: list[Services]
 
-    def join(self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str) -> tuple[Client, Chan[Any]]:
-        """Register agent ``name`` on ``bus``; its client and the Chan its requests come on."""
-        client = bus.client(name)
-        response, inbox = self.register(client)
-        assert response.success
-        return client, inbox
+    agents: list[BusAgent] = field(default_factory=list)
 
-    def register(self, client: Client) -> tuple[Response, Chan[Any]]:
-        """Try to register the agent of ``client``; the hub's response, and as :meth:`join`."""
-        mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
-        request = RegisterRequest(agent_id=client.name)
-        return client.register(request, mailbox, LIMIT), mailbox.requests
+    def join(
+        self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str, max_pending: int = 100
+    ) -> BusAgent:
+        """Register agent ``name`` on ``bus``, where it stays until the test ends or it leaves."""
+        agent = BusAgent(bus, name, max_pending).join()
+        self.agents.append(agent)
+        return agent
 
 
 def _bound_bus(lg: Any, ports: list[int]) -> tuple[ZMQCoordinatorBus, list[int]]:
@@ -117,18 +122,17 @@ def swarm(test_logger) -> Generator[_Swarm, None, None]:
 
 @pytest.fixture
 def serve() -> Generator[Callable[..., None], None, None]:
-    """Answers what comes to an agent's Chan, on a thread each, until the test ends."""
-    served: list[tuple[Chan[Any], threading.Thread]] = []
+    """Answers what comes to an agent's Inbox, on a thread each, until the test ends."""
+    served: list[tuple[Inbox, threading.Thread]] = []
 
-    def start(inbox: Chan[Any], reply: Callable[[Call], None]) -> None:
+    def start(agent: BusAgent, reply: _Reply) -> None:
         def run() -> None:
-            for item in inbox:
-                if isinstance(item, Call):
-                    reply(item)
+            for key, request in agent.inbox:
+                _answer(agent, key, reply(request))
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        served.append((inbox, thread))
+        served.append((agent.inbox, thread))
 
     yield start
     for inbox, thread in served:
@@ -136,14 +140,41 @@ def serve() -> Generator[Callable[..., None], None, None]:
         thread.join(LIMIT)
 
 
-def _echo(call: Call) -> None:
-    """Answer an ask with its question, two steps ahead of it if streamed."""
-    request = call.request
+def _answer(agent: BusAgent, key: Hashable, chunks: Iterable[Response]) -> None:
+    """Answer the request of ``key`` with ``chunks``."""
+    *steps, last = chunks
+    for step in steps:
+        agent.inbox.reply(key, step, final=False, timeout=LIMIT)
+    agent.inbox.reply(key, last)
+
+
+def _echo(request: Request) -> Iterator[Response]:
+    """The answer to an ask: its question, after two steps if streamed."""
     assert isinstance(request, AskRequest)
     if request.stream:
         for step in ("one", "two"):
-            call.answer(AskProgress(id=request.id, name=step))
-    call.answer(AskResponse(id=request.id, response=request.question, session=call.source))
+            yield AskProgress(id=request.id, name=step)
+    yield AskResponse(id=request.id, response=request.question)
+
+
+def _idle(bus: ZMQCoordinatorBus | ZMQWorkerBus) -> bool:
+    """True if ``bus`` keeps nothing of any request; those to the hub are its agents' Joins."""
+    return not bus._replies and set(bus._asked) <= {HUB}
+
+
+def _wait_left(bus: ZMQCoordinatorBus | ZMQWorkerBus, agent: BusAgent) -> None:
+    """Wait until ``bus`` is done with ``agent``: leave() does not, once another has its place."""
+
+    def done() -> bool:
+        joins = [a.call for a in list(bus._asked.get(HUB, ())) if isinstance(a.call, Join)]
+        return all(join.notices is not agent.notices for join in joins)
+
+    send_until(lambda: None, holds(done))
+
+
+def _killed(bus: ZMQCoordinatorBus | ZMQWorkerBus) -> None:
+    """Have ``bus`` end as in a program that is killed: its agents do not unregister."""
+    bus._unregister = AsyncMock()  # type: ignore[method-assign]
 
 
 class _Vote(Request):
@@ -161,12 +192,22 @@ class _Voted(Response):
 class TestRequests:
     """Requests between the hub and agents of its process, or of another program."""
 
-    def test_an_agent_registers_and_unregisters_from_another_program(self, swarm):
-        client, _ = swarm.join(swarm.programs[0], "a")
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_an_agent_registers_as_it_joins_and_unregisters_as_it_leaves(self, swarm, home):
+        got: list[Request] = []
 
-        response = client.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT)
+        def handler(request: Request, peer: bytes | None) -> Response:
+            got.append(request)
+            return _register(request, peer)
 
-        assert isinstance(response, UnregisterResponse)
+        swarm.hub.on_request(handler)
+        agent = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")
+        assert [type(r) for r in got] == [RegisterRequest]
+
+        agent.leave()
+
+        assert [type(r) for r in got] == [RegisterRequest, UnregisterRequest]
+        assert {r.agent_id for r in got} == {"a"}
 
     def test_a_failed_response_arrives_as_one(self, swarm):
         client = swarm.programs[0].client("a")
@@ -192,14 +233,14 @@ class TestRequests:
         """The hub's process and two other programs: the asker names the agent, no more."""
         bus = swarm.hub if home == "hub" else swarm.programs[0]
         askers = {"hub": swarm.hub, "same program": bus, "other program": swarm.programs[1]}
-        serve(swarm.join(bus, "echo")[1], _echo)
+        serve(swarm.join(bus, "echo"), _echo)
         client = askers[asker].client("asker")
         ask = AskRequest(question="hi", stream=True)
 
         *steps, last = client.stream("echo", ask, LIMIT)
 
         assert [s.name for s in steps] == ["one", "two"]
-        assert (last.response, last.session) == ("hi", "asker")
+        assert last.response == "hi"
 
     @pytest.mark.parametrize("where", ["hub", "program"])
     def test_asking_an_agent_nobody_knows_fails_at_once(self, swarm, where):
@@ -209,18 +250,19 @@ class TestRequests:
 
         assert response.error == "agent nobody is not on the bus"
 
-    def test_an_agent_that_unregistered_is_not_asked(self, swarm):
-        client, inbox = swarm.join(swarm.programs[0], "a")
-        client.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT)
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_an_agent_that_has_left_is_not_asked(self, swarm, home):
+        agent = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")
+        agent.leave()
 
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
 
-        assert not response.success
-        assert len(inbox) == 0
+        assert response.error == "agent a is not on the bus"
+        with pytest.raises(TimeoutError):
+            agent.inbox.recv(0)
 
-    def test_an_agent_whose_chan_is_closed_is_not_on_the_bus(self, swarm):
-        _, inbox = swarm.join(swarm.hub, "a")
-        inbox.close()
+    def test_an_agent_whose_inbox_is_closed_is_not_on_the_bus(self, swarm):
+        swarm.join(swarm.hub, "a").inbox.close()
 
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
 
@@ -229,6 +271,7 @@ class TestRequests:
     def test_an_agent_whose_program_has_gone_is_not_on_the_bus(self, swarm):
         """Its program ended without unregistering it: asking it fails, and does not wait."""
         swarm.join(swarm.programs[0], "a")
+        _killed(swarm.programs[0])
         swarm.programs_services[0].remove(swarm.programs[0].name).join()
         client = swarm.hub.client(HUB)
 
@@ -239,33 +282,68 @@ class TestRequests:
             return False
 
         send_until(lambda: None, holds(refused))
-        assert swarm.hub._calls == {}
+        send_until(lambda: None, holds(lambda: _idle(swarm.hub)))
 
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_a_caller_that_gives_up_leaves_nothing_behind(self, swarm, serve, home):
         """Its request is forgotten, as is the next one, which is answered."""
-        _, inbox = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")
+        agent = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")
         client = swarm.hub.client(HUB)
         with pytest.raises(TimeoutError):
             client.submit("a", AskRequest(question="unread"), 0.01)
 
-        serve(inbox, _echo)
+        serve(agent, _echo)
 
         assert client.submit("a", AskRequest(question="hi"), LIMIT).response == "hi"
-        send_until(lambda: None, holds(lambda: swarm.hub._calls == {}))
+        send_until(lambda: None, holds(lambda: _idle(swarm.hub)))
+
+    @pytest.mark.parametrize("asker", ["hub", "same program", "other program"])
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_an_agent_knows_when_its_caller_has_given_up(self, swarm, serve, home, asker):
+        """It has room for one request: that of the caller which has left is the next one's."""
+        bus = swarm.hub if home == "hub" else swarm.programs[0]
+        askers = {"hub": swarm.hub, "same program": bus, "other program": swarm.programs[1]}
+        agent, client = swarm.join(bus, "a", max_pending=1), askers[asker].client("asker")
+        chunks = client.stream("a", AskRequest(question="given up", stream=True), LIMIT)
+        with ThreadPoolExecutor(1) as pool:
+            step = pool.submit(next, chunks)
+            key, request = agent.inbox.recv(LIMIT)
+            agent.inbox.reply(key, AskProgress(id=request.id, name="one"), final=False)
+            step.result(LIMIT)
+
+        chunks.close()
+
+        assert agent.inbox.gone(key).wait(LIMIT)
+        serve(agent, _echo)
+        assert client.submit("a", AskRequest(question="hi"), LIMIT).response == "hi"
+
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_an_agent_with_no_room_for_a_request_is_busy(self, swarm, home):
+        """The request fails at once; the one the agent has goes on."""
+        agent = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a", max_pending=1)
+        client = swarm.hub.client(HUB)
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(client.submit, "a", AskRequest(question="first"), LIMIT)
+            key, request = agent.inbox.recv(LIMIT)
+
+            refused = client.submit("a", AskRequest(question="second"), LIMIT)
+
+            agent.inbox.reply(key, AskResponse(id=request.id, response="hi"))
+            assert asked.result(LIMIT).response == "hi"
+        assert not refused.success
+        assert (refused.error or "").startswith("agent a is busy: ")
 
     def test_one_request_sent_to_two_agents_gets_each_ones_answer(self, swarm):
         """The callers share the request, and so its id: each gets the answer to its own call."""
-        inboxes = [
-            swarm.join(p, name)[1] for p, name in zip(swarm.programs, ("a", "b"), strict=True)
-        ]
+        agents = [swarm.join(p, name) for p, name in zip(swarm.programs, ("a", "b"), strict=True)]
         client, ask = swarm.hub.client(HUB), AskRequest(question="hi")
         with ThreadPoolExecutor(2) as pool:
             asked = [pool.submit(client.submit, name, ask, LIMIT) for name in ("a", "b")]
-            calls = [inbox.recv(LIMIT) for inbox in inboxes]
+            got = [(agent, *agent.inbox.recv(LIMIT)) for agent in agents]
 
-            for call in reversed(calls):
-                call.answer(AskResponse(id=call.request.id, response=f"from {call.to}"))
+            for agent, key, request in reversed(got):
+                text = f"from {agent.client.name}"
+                agent.inbox.reply(key, AskResponse(id=request.id, response=text))
 
             answers = [a.result(LIMIT) for a in asked]
         assert [a.response for a in answers] == ["from a", "from b"]
@@ -277,7 +355,7 @@ class TestRequests:
         here, there = swarm.programs[0], swarm.hub
         if home == "program":
             here, there = there, here
-        serve(swarm.join(there, "a")[1], _echo)
+        serve(swarm.join(there, "a"), _echo)
 
         response = here.client("asker").submit("a", _Vote(), LIMIT)
 
@@ -288,8 +366,7 @@ class TestRequests:
         here, there = swarm.programs[0], swarm.hub
         if home == "program":
             here, there = there, here
-        inbox = swarm.join(there, "a")[1]
-        serve(inbox, lambda call: call.answer(_Voted(id=call.request.id)))
+        serve(swarm.join(there, "a"), lambda request: [_Voted(id=request.id)])
 
         response = here.client("asker").submit("a", AskRequest(question="hi"), LIMIT)
 
@@ -298,16 +375,16 @@ class TestRequests:
     @pytest.mark.parametrize("asker", ["hub", "same program", "other program"])
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_a_request_the_agent_leaves_unanswered_fails(self, swarm, home, asker):
-        """Its caller does not wait for its limit once the agent has unregistered."""
+        """Its caller does not wait for its limit once the agent has left."""
         bus = swarm.hub if home == "hub" else swarm.programs[0]
         askers = {"hub": swarm.hub, "same program": bus, "other program": swarm.programs[1]}
-        agent, inbox = swarm.join(bus, "a")
+        agent = swarm.join(bus, "a")
         client = askers[asker].client("asker")
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            inbox.recv(LIMIT)
+            agent.inbox.recv(LIMIT)
 
-            agent.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT)
+            agent.leave()
 
             assert asked.result(LIMIT).error == "agent a has left the bus"
 
@@ -317,110 +394,182 @@ class TestNames:
 
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_a_name_in_use_is_refused_to_another_program(self, swarm, serve, home):
-        serve(swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")[1], _echo)
+        serve(swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a"), _echo)
 
-        refused, _ = swarm.register(swarm.programs[1].client("a"))
+        with pytest.raises(RuntimeError, match="registration refused: agent name a is taken"):
+            swarm.join(swarm.programs[1], "a")
 
-        assert (refused.success, refused.error) == (False, "agent name a is taken")
         ask = AskRequest(question="hi")
         assert swarm.hub.client(HUB).submit("a", ask, LIMIT).response == "hi"
 
     @pytest.mark.parametrize("home", ["hub", "program"])
-    def test_an_agent_is_not_unregistered_by_another_program(self, swarm, serve, home):
-        serve(swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")[1], _echo)
-        other = swarm.programs[1].client("a")
+    def test_an_agent_is_told_that_its_next_run_has_its_place(self, swarm, home):
+        """Its notices end, as nobody can ask it any more."""
+        bus = swarm.hub if home == "hub" else swarm.programs[0]
+        displaced = swarm.join(bus, "a")
 
-        refused = other.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT)
+        swarm.join(bus, "a")
 
-        assert not refused.success
-        ask = AskRequest(question="hi")
-        assert swarm.hub.client(HUB).submit("a", ask, LIMIT).response == "hi"
+        with pytest.raises(ChanClosedError):
+            displaced.notices.recv(LIMIT)
+
+    def test_an_agent_on_the_hubs_bus_is_told_that_it_was_forgotten(self, swarm):
+        forgotten = swarm.join(swarm.hub, "a")
+
+        swarm.hub.forget(swarm.hub.holder("a"))
+
+        with pytest.raises(ChanClosedError):
+            forgotten.notices.recv(LIMIT)
+
+    @pytest.mark.parametrize("following", ["hub", "other program", "not on the bus"])
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_an_agent_the_hub_forgot_does_not_unregister_the_next(
+        self, swarm, serve, home, following
+    ):
+        """Wherever the next of its name is; once it has left, its own program finds that one."""
+        unregistered: list[Request] = []
+
+        def handler(request: Request, peer: bytes | None) -> Response:
+            if isinstance(request, UnregisterRequest):
+                unregistered.append(request)
+            return _register(request, peer)
+
+        swarm.hub.on_request(handler)
+        own = swarm.hub if home == "hub" else swarm.programs[0]
+        forgotten, ask = swarm.join(own, "a"), AskRequest(question="hi")
+        swarm.hub.forget(swarm.hub.holder("a"))
+        assert not swarm.hub.client(HUB).submit("a", ask, LIMIT).success  # it is forgotten
+        buses = {"hub": swarm.hub, "other program": swarm.programs[1]}
+        if following in buses:
+            serve(swarm.join(buses[following], "a"), _echo)
+
+        forgotten.leave()
+
+        _wait_left(own, forgotten)
+        assert unregistered == []
+        for bus in (swarm.hub, own) if following in buses else ():
+            assert bus.client("asker").submit("a", ask, LIMIT).response == "hi"
 
     @pytest.mark.parametrize("where", ["hub", "program"])
     def test_the_hubs_name_is_refused(self, swarm, where):
         """Its bus still reaches the hub: another agent registers."""
         bus = swarm.hub if where == "hub" else swarm.programs[0]
 
-        refused, _ = swarm.register(bus.client(HUB))
+        with pytest.raises(RuntimeError, match="agent name hub is taken"):
+            swarm.join(bus, HUB)
 
-        assert refused.error == "agent name hub is taken"
         swarm.join(bus, "a")
 
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_an_agents_next_run_takes_its_name(self, swarm, serve, home):
         """The run before was killed: what waits for it fails, and it unregisters nothing late."""
         bus = swarm.hub if home == "hub" else swarm.programs[0]
-        killed, unread = swarm.join(bus, "a")
+        killed = swarm.join(bus, "a")
         client = swarm.hub.client(HUB)
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            unread.recv(LIMIT)
+            killed.inbox.recv(LIMIT)
 
-            serve(swarm.join(bus, "a")[1], _echo)
+            serve(swarm.join(bus, "a"), _echo)
 
             assert asked.result(LIMIT).error == "agent a has registered anew"
-        assert not killed.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT).success
+        killed.leave()
+        _wait_left(bus, killed)
         assert client.submit("a", AskRequest(question="hi"), LIMIT).response == "hi"
 
     @pytest.mark.parametrize("known", [True, False])
     def test_an_agents_old_run_does_not_unregister_one_that_registers(self, swarm, serve, known):
         """Before the hub has answered: it could not tell the two, both of one program, apart."""
-        bus, ask = swarm.programs[0], AskRequest(question="hi")
-        old = swarm.join(bus, "a")[0] if known else bus.client("a")
-        serve(swarm.join(bus, "b")[1], _echo)
-        registering, answer = threading.Event(), threading.Event()
+        bus, old = swarm.programs[0], BusAgent(swarm.programs[0], "a")
+        answer, given_up = threading.Event(), StopSignal()
 
         def answer_late(request: Request, peer: bytes | None) -> Response:
-            registering.set()
             answer.wait(LIMIT)
             return _register(request, peer)
 
-        swarm.hub.on_request(answer_late)
-        with ThreadPoolExecutor(1) as pool:
-            joined = pool.submit(swarm.join, bus, "a")
-            assert registering.wait(LIMIT)
-            late = old._call(HUB, UnregisterRequest(agent_id="a"), None)
-            bus._chan.post(late)
-            bus.client("asker").submit("b", ask, LIMIT)  # so the bus has taken what came before
-            answer.set()
-            serve(joined.result(LIMIT)[1], _echo)
+        def join_in_vain() -> None:
+            request = RegisterRequest(agent_id="a")
+            join = Join("a", HUB, request, old.inbox.client(), old.notices)
+            with pytest.raises(StoppedError):
+                next(old.client._bus.stream(join, LIMIT, stop=given_up))
 
-        left = late.replies.recv(LIMIT)
-        response = swarm.hub.client(HUB).submit("a", ask, LIMIT)
+        def wait_joining(runs: int) -> None:
+            send_until(lambda: None, holds(lambda: bus._joining["a"] == runs))
+
+        if known:
+            old.join()
+        swarm.hub.on_request(answer_late)
+        with ThreadPoolExecutor(2) as pool:
+            if not known:
+                in_vain = pool.submit(join_in_vain)
+                wait_joining(1)
+            joined = pool.submit(swarm.join, bus, "a")
+            wait_joining(1 if known else 2)
+            if known:
+                old.leave()
+            else:
+                given_up.set()
+                in_vain.result(LIMIT)
+            with pytest.raises(ChanClosedError):  # the bus is done with it
+                old.notices.recv(LIMIT)
+            answer.set()
+            serve(joined.result(LIMIT), _echo)
+
+        response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
         assert (response.success, response.error) == (True, None)
-        assert not left.success
+
+    @pytest.mark.parametrize("refused", [True, False])
+    def test_a_join_that_fails_leaves_the_name_to_its_holder(self, swarm, serve, refused):
+        """Both of one program: the hub still finds the holder, and hears of it once it leaves."""
+        bus, holder, failed = swarm.programs[0], swarm.join(swarm.programs[0], "a"), []
+        serve(holder, _echo)
+        joining, answer = threading.Event(), threading.Event()
+        unregistered: list[str] = []
+
+        def handler(request: Request, peer: bytes | None) -> Response:
+            if isinstance(request, UnregisterRequest):
+                unregistered.append(request.agent_id)
+                return _register(request, peer)
+            joining.set()
+            if refused or not answer.wait(LIMIT):
+                raise ValueError("not now")
+            return _register(request, peer)
+
+        def join() -> None:
+            failed.append(BusAgent(bus, "a"))
+            with pytest.raises(RuntimeError if refused else TimeoutError):
+                failed[-1].join(LIMIT if refused else 0.01)
+
+        swarm.hub.on_request(handler)
+        send_until(join, joining.wait)  # the bus drops a join given up before it was taken
+        answer.set()
+        for agent in failed:
+            with pytest.raises(ChanClosedError):  # the bus is done with it
+                agent.notices.recv(LIMIT)
+
+        assert unregistered == []
+        ask = AskRequest(question="hi")
+        assert swarm.hub.client(HUB).submit("a", ask, LIMIT).response == "hi"
+        holder.leave()
+        assert unregistered == ["a"]
 
     def test_a_name_is_free_once_its_program_has_gone(self, swarm, serve):
         """The program ended without unregistering its agent, which starts again in another."""
         swarm.join(swarm.programs[0], "a")
+        _killed(swarm.programs[0])
         swarm.programs_services[0].remove(swarm.programs[0].name).join()
 
-        joined: list[Chan[Any]] = []
+        joined: list[BusAgent] = []
 
         def register() -> None:
-            response, inbox = swarm.register(swarm.programs[1].client("a"))
-            if response.success:
-                joined.append(inbox)
+            with contextlib.suppress(RuntimeError):  # the hub's socket has not noticed yet
+                joined.append(swarm.join(swarm.programs[1], "a"))
 
-        send_until(register, lambda _: bool(joined))  # the hub's socket may not have noticed yet
+        send_until(register, lambda _: bool(joined))
 
         serve(joined[0], _echo)
         ask = AskRequest(question="hi")
         assert swarm.hub.client(HUB).submit("a", ask, LIMIT).response == "hi"
-
-    def test_a_program_finds_the_new_agent_of_a_name_its_own_has_left(self, swarm, serve):
-        """The hub had forgotten its agent, and so refuses to unregister it."""
-        left, inbox = swarm.join(swarm.programs[0], "a")
-        ask = AskRequest(question="hi")
-        swarm.hub.forget(swarm.hub.holder("a"))
-        assert not swarm.hub.client(HUB).submit("a", ask, LIMIT).success  # it is forgotten
-        assert not left.submit(HUB, UnregisterRequest(agent_id="a"), LIMIT).success
-        inbox.close()
-
-        serve(swarm.join(swarm.programs[1], "a")[1], _echo)
-
-        response = swarm.programs[0].client("asker").submit("a", ask, LIMIT)
-        assert (response.success, response.error) == (True, None)
 
     def test_an_agent_that_registers_after_a_forget_stays(self, swarm, serve):
         """The bus takes a forget() late: the name was free, or another run's, when it was called."""
@@ -433,22 +582,21 @@ class TestNames:
 
         swarm.hub.on_request(forget_first)
         swarm.join(swarm.programs[0], "a")
-        serve(swarm.join(swarm.programs[0], "a")[1], _echo)
+        serve(swarm.join(swarm.programs[0], "a"), _echo)
 
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
         assert (response.success, response.error) == (True, None)
 
     def test_an_agent_leaves_its_own_bus_without_the_hubs_answer(self, swarm):
         """The hub is down: what waits for the agent in its program still fails at once."""
-        agent, inbox = swarm.join(swarm.programs[0], "a")
+        agent = swarm.join(swarm.programs[0], "a")
         client = swarm.programs[0].client("asker")
         swarm.services.remove(swarm.hub.name).join()
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            inbox.recv(LIMIT)
+            agent.inbox.recv(LIMIT)
 
-            with pytest.raises(TimeoutError):
-                agent.submit(HUB, UnregisterRequest(agent_id="a"), 0.01)
+            agent.leave(timeout=0.01)
 
             assert asked.result(LIMIT).error == "agent a has left the bus"
 
@@ -459,26 +607,53 @@ class TestStop:
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_requests_of_another_program_fail(self, swarm, home):
         """Their bus runs on: only the hub's can tell their callers."""
-        _, inbox = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")
+        agent = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a")
         client = swarm.programs[1].client("asker")
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            inbox.recv(LIMIT)
+            agent.inbox.recv(LIMIT)
 
             swarm.services.remove(swarm.hub.name).join()
 
             assert asked.result(LIMIT).error == "the bus has stopped"
 
     def test_requests_waiting_for_an_agent_elsewhere_fail(self, swarm):
-        _, inbox = swarm.join(swarm.programs[0], "a")
+        agent = swarm.join(swarm.programs[0], "a")
         client = swarm.hub.client(HUB)
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            inbox.recv(LIMIT)  # it has arrived, and is never answered
+            agent.inbox.recv(LIMIT)  # it has arrived, and is never answered
 
             swarm.services.remove(swarm.hub.name).join()
 
             assert asked.result(LIMIT).error == "the bus has stopped"
+
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_an_agent_still_on_the_bus_hears_of_it(self, swarm, home):
+        """Its Chan of notices is closed: nothing can reach the agent any more."""
+        bus, services = swarm.hub, swarm.services
+        if home == "program":
+            bus, services = swarm.programs[0], swarm.programs_services[0]
+        agent = swarm.join(bus, "a")
+
+        services.remove(bus.name).join()
+
+        with pytest.raises(ChanClosedError):
+            agent.notices.recv(LIMIT)
+
+    def test_a_bus_that_fails_ends_with_an_agent_on_it(self, swarm):
+        """Its run is over, and the hub's answer to the agent's unregistering cannot come."""
+        bus, services = swarm.programs[0], swarm.programs_services[0]
+        agent, task = swarm.join(bus, "a"), services.current(bus.name, timeout=LIMIT)
+        ended = StopSignal()
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(bus._inbox.client().submit, "no Call", LIMIT, stop=ended)
+
+            with pytest.raises(ChanClosedError):
+                agent.notices.recv(LIMIT)
+            ended.set()
+        assert task.join(LIMIT)
+        assert task.state is TaskState.FAILED
 
     def test_a_request_after_the_stop_is_refused(self, swarm):
         swarm.services.remove(swarm.hub.name).join()
@@ -487,7 +662,7 @@ class TestStop:
             swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
 
     def test_a_program_s_bus_does_not_run_again(self, swarm):
-        """Its clients hold the Chan it has closed: ready, it could not be used."""
+        """Its clients hold the Inbox it has closed: ready, it could not be used."""
         bus, services = swarm.programs[0], swarm.programs_services[0]
         services.remove(bus.name).join()
 
@@ -521,7 +696,7 @@ class TestStop:
         client, ask = bus.client("asker"), AskRequest(question="hi")
         with ThreadPoolExecutor(1) as pool:
             waiting = pool.submit(client.submit, "a", ask, LIMIT)
-            send_until(lambda: None, holds(lambda: len(bus._chan) == 1))
+            send_until(lambda: None, holds(lambda: client._bus.pending_count == 1))
 
             with pytest.raises(NotReadyError):
                 swarm.services.spawn(bus).wait_ready(LIMIT)
@@ -597,18 +772,18 @@ class TestPublish:
 
     def test_heartbeats_do_not_queue_with_the_requests(self, swarm):
         """An agent slower than the hub's heartbeat would never get to a request behind them."""
-        _, inbox = swarm.join(swarm.hub, "a")
+        agent = swarm.join(swarm.hub, "a")
         for i in range(3):
             swarm.hub.broadcast(HeartbeatRequest(round_id=str(i)))
         with ThreadPoolExecutor(1) as pool:
             client = swarm.hub.client(HUB)
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
 
-            call = inbox.recv(LIMIT)
+            key, request = agent.inbox.recv(LIMIT)
 
-            assert isinstance(call, Call)
-            _echo(call)
+            _answer(agent, key, _echo(request))
             assert asked.result(LIMIT).success
+        assert [agent.notices.recv(LIMIT).round_id for _ in range(3)] == ["0", "1", "2"]
 
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_an_agent_publishes_to_the_hub(self, swarm, home):
@@ -665,18 +840,22 @@ class TestStalledProgram:
         there, here = swarm.hub, swarm.programs[0]
         if stalled == "program":
             there, here = here, there
-        agent, inbox = swarm.join(here, "a")
+        agent = swarm.join(here, "a")
         ask = AskRequest(question="hi", stream=True)
-        with ThreadPoolExecutor(2) as pool:
-            asked = pool.submit(lambda: list(there.client("asker").stream("a", ask, LIMIT)))
-            call = inbox.recv(LIMIT)
-            release = self._stall(there, here.publish if here is swarm.hub else agent.publish)
 
+        def chunks() -> Iterator[Response]:
             for i in range(self.CHUNKS):
-                call.answer(AskProgress(id=ask.id, name=str(i), data={"text": "x" * 10_000}))
-            call.answer(AskResponse(id=ask.id, response="done"))
-            pool.submit(here.client("b").submit, "a", AskRequest(question="hi"), LIMIT)
-            _echo(inbox.recv(LIMIT))  # it came after the answers: they have all been sent
+                yield AskProgress(id=ask.id, name=str(i), data={"text": "x" * 10_000})
+            yield AskResponse(id=ask.id, response="done")
+
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(lambda: list(there.client("asker").stream("a", ask, LIMIT)))
+            key, _ = agent.inbox.recv(LIMIT)
+            publish = here.publish if here is swarm.hub else agent.client.publish
+            release = self._stall(there, publish)
+
+            _answer(agent, key, chunks())
+            send_until(lambda: None, holds(lambda: _idle(here)))  # it has sent them all
             release.set()
 
             *steps, last = asked.result(LIMIT)
@@ -702,15 +881,14 @@ class TestManyThreads:
 
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_from_the_hub_to_an_agent(self, swarm, serve, home):
-        serve(swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "echo")[1], _echo)
+        serve(swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "echo"), _echo)
 
         self._ask(swarm.hub.client(HUB), "echo")
 
     def test_from_an_agent_of_another_program(self, swarm, serve):
-        serve(swarm.join(swarm.hub, "echo")[1], _echo)
-        client, _ = swarm.join(swarm.programs[0], "asker")
+        serve(swarm.join(swarm.hub, "echo"), _echo)
 
-        self._ask(client, "echo")
+        self._ask(swarm.join(swarm.programs[0], "asker").client, "echo")
 
 
 class TestFailedBind:

@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from appinfra.runtime import Chan
 
-from llm_gent.bus.client import HUB, Client, Mailbox
+from llm_gent.bus.client import HUB, Client
 from llm_gent.bus.protocol import (
     MESSAGE_REGISTRY,
     AgentStats,
@@ -192,6 +192,7 @@ class TestMessages:
             "shutdown_notice",
             "agent_joined",
             "agent_left",
+            "request_abandoned",
             "response",
         }
         assert set(MESSAGE_REGISTRY.keys()) == expected
@@ -246,25 +247,25 @@ class TestMessages:
 
 
 class TestClientRegisters:
-    """An agent registers with register(), under its client's name; nothing else is sent."""
+    """An agent registers with join(), under its client's name; nothing else is sent."""
 
-    def test_a_registration_without_a_mailbox_is_refused(self):
-        """The hub would take it, and the bus have nowhere to deliver the agent's requests."""
-        bus = Chan(None)
+    @pytest.mark.parametrize("request_type", [RegisterRequest, UnregisterRequest])
+    def test_a_registration_that_is_no_join_is_refused(self, request_type):
+        """The hub would take it, and the bus not know of it."""
+        bus = MagicMock()
 
-        with pytest.raises(ValueError, match=r"registers with register\(\)"):
-            Client("a", bus).submit(HUB, RegisterRequest(agent_id="a"), 0.01)
+        with pytest.raises(ValueError, match=r"registers with join\(\)"):
+            Client("a", bus, Chan(None)).submit(HUB, request_type(agent_id="a"), 0.01)
 
-        assert len(bus) == 0
+        assert bus.mock_calls == []
 
     def test_a_registration_under_another_name_is_refused(self):
-        bus = Chan(None)
-        mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
+        bus, request = MagicMock(), RegisterRequest(agent_id="y")
 
         with pytest.raises(ValueError, match="client of x cannot register y"):
-            Client("x", bus).register(RegisterRequest(agent_id="y"), mailbox, 0.01)
+            Client("x", bus, Chan(None)).join(request, MagicMock(), Chan(None), 0.01)
 
-        assert len(bus) == 0
+        assert bus.mock_calls == []
 
 
 # =============================================================================

@@ -362,6 +362,17 @@ class AgentLeft(Message):
     reason: str = "voluntary"  # voluntary | dead | shutdown
 
 
+# -- Requests between programs --
+
+
+class RequestAbandoned(Message):
+    """Nobody waits for the answer to request ``id`` any more; the other program sends none."""
+
+    message_type: ClassVar[str] = "request_abandoned"
+
+    id: str
+
+
 # =============================================================================
 # Message registry
 # =============================================================================
@@ -387,4 +398,5 @@ MESSAGE_REGISTRY: dict[str, type[Message]] = {
     "shutdown_notice": ShutdownNotice,
     "agent_joined": AgentJoined,
     "agent_left": AgentLeft,
+    "request_abandoned": RequestAbandoned,
 }

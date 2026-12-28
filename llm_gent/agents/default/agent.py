@@ -370,7 +370,8 @@ def _model_calls(on_step: OnAskStep) -> OnIteration:
     async def on_iteration(iteration: int, response: ChatResponse) -> None:
         tokens = response.input_tokens + response.output_tokens
         tools = [call.name for call in response.tool_calls]
-        on_step(AskStep("model_call", {"iteration": iteration, "tools": tools, "tokens": tokens}))
+        data = {"iteration": iteration, "tools": tools, "tokens": tokens}
+        await asyncio.to_thread(on_step, AskStep("model_call", data))  # it may block
 
     return on_iteration
 

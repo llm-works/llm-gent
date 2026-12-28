@@ -3,11 +3,11 @@
 
 """Agent communication bus for swarm orchestration.
 
-Each process has one bus. Its agents and the hub talk to it over Chans; ZMQ,
-with an envelope protocol, is only between programs.
+Each program has one bus. Its agents and the hub talk to it over its Inbox;
+ZMQ, with an envelope protocol, is only between programs.
 """
 
-from .client import HUB, Client, Mailbox
+from .client import HUB, Client, Membership
 from .protocol import (
     AgentJoined,
     AgentLeft,
@@ -40,7 +40,7 @@ __all__ = [
     # Client
     "HUB",
     "Client",
-    "Mailbox",
+    "Membership",
     # Protocol
     "AgentJoined",
     "AgentLeft",

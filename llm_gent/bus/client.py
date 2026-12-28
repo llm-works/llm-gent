@@ -1,19 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""How an agent, or the hub, talks to the bus of its process: over Chans."""
+"""How an agent, or the hub, talks to the bus of its program: over the bus's Inbox."""
 
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+from collections.abc import Generator, Iterator
+from dataclasses import dataclass
 from typing import Any
-from uuid import uuid4
 
-from appinfra.runtime import Chan, ChanClosedError
+from appinfra.runtime import Chan, ChanClosedError, InboxClient
 
-from .protocol import Message, RegisterRequest, Request, Response
+from .protocol import Message, RegisterRequest, Request, Response, UnregisterRequest
 
 
 #: The hub's own name on the bus.
@@ -21,54 +20,29 @@ HUB = "hub"
 
 
 @dataclass
-class Mailbox:
-    """The Chans the bus posts to for an agent: requests on one, the hub's broadcasts on another.
-
-    A heartbeat or a shutdown notice then waits for no request.
-    """
-
-    requests: Chan[Any]
-    broadcasts: Chan[Any]
-
-
-@dataclass
-class Reply:
-    """A response, or a chunk of one, to the call ``call`` of another program."""
-
-    call: str
-    response: Response
-
-
-@dataclass
 class Call:
-    """A request on its way from ``source`` to agent ``to``, and the Chan for its reply.
-
-    ``caller`` is the id of the :class:`Client` that makes it or, for one from
-    another program, that program's ZMQ identity; ``replies`` is then the
-    bus's own Chan. ``mailbox`` is that of an agent that registers.
-    """
+    """A request of ``source`` to agent ``to``."""
 
     source: str
     to: str
     request: Request
-    replies: Chan[Any]
-    caller: str | bytes
-    mailbox: Mailbox | None = None
-    id: str = field(default_factory=lambda: uuid4().hex)  # the request's may be sent twice
-
-    @property
-    def peer(self) -> bytes | None:
-        """The ZMQ identity of the program it comes from; None if that is this one."""
-        return self.caller if isinstance(self.caller, bytes) else None
-
-    def answer(self, response: Response) -> None:
-        """Send back a response, or a chunk of one; dropped once the caller has gone."""
-        with contextlib.suppress(ChanClosedError):
-            self.replies.post(response if self.peer is None else Reply(self.id, response))
 
     def failure(self, error: str) -> Response:
         """A failed response to it."""
         return Response(id=self.request.id, success=False, error=error)
+
+
+@dataclass
+class Join(Call):
+    """An agent's registration: it is on the bus for as long as its client reads the reply.
+
+    It is asked through ``inbox``, and gets the hub's broadcasts on
+    ``notices``: a heartbeat or a shutdown notice then waits for no request.
+    The bus closes ``notices`` once the agent is off it, or as it stops.
+    """
+
+    inbox: InboxClient
+    notices: Chan[Message]
 
 
 @dataclass
@@ -80,35 +54,63 @@ class Publication:
     message: Message
 
 
-@dataclass
-class Finished:
-    """The caller of ``call`` has its answer, or waits for it no more."""
+def no_answer(name: str, inbox: InboxClient, error: RuntimeError) -> str:
+    """Why asking agent ``name`` through ``inbox`` raised ``error``: it is busy if that is full."""
+    busy = inbox.pending_count >= inbox.config.max_pending
+    return f"agent {name} {'is busy' if busy else 'did not answer'}: {error}"
 
-    call: str
+
+class Membership:
+    """An agent's place on the bus: until it leaves, or nothing refers to this any more."""
+
+    def __init__(self, reply: Generator[Response], notices: Chan[Message]) -> None:
+        """The place that the bus keeps while ``reply``, to the agent's Join, is open."""
+        self._reply = reply
+        self._notices = notices
+
+    def leave(self, timeout: float) -> None:
+        """Take the agent off the bus: what it has not answered fails.
+
+        Waits up to ``timeout`` seconds until the hub knows; it may be away.
+        """
+        self._reply.close()
+        with contextlib.suppress(ChanClosedError, TimeoutError):
+            while True:  # past the notices it has not taken
+                self._notices.recv(timeout)
 
 
 class Client:
-    """The bus as ``name``, an agent or the hub, uses it: from any thread, or a process task.
+    """The bus as ``name``, an agent or the hub, uses it: from any thread, in any process."""
 
-    An agent's name is held by the client that registered it.
-    """
-
-    def __init__(self, name: str, bus: Chan[Any]) -> None:
+    def __init__(self, name: str, bus: InboxClient, publications: Chan[Any]) -> None:
         self.name = name
-        self.id = uuid4().hex  # also in another process, where the agent has a copy
         self._bus = bus
+        self._publications = publications
 
-    def register(self, request: RegisterRequest, mailbox: Mailbox, timeout: float) -> Response:
-        """Register an agent, what the bus has for it going to ``mailbox``; the hub's response.
+    def join(
+        self,
+        request: RegisterRequest,
+        inbox: InboxClient,
+        notices: Chan[Message],
+        timeout: float,
+    ) -> Membership:
+        """Put the agent on the bus, to be asked through ``inbox``; see :class:`Join`.
+
+        Keep the result: the agent leaves once nothing refers to it.
 
         Raises:
+            RuntimeError: The hub refused it, or the bus stopped meanwhile.
             TimeoutError: No response came within ``timeout`` seconds.
             ChanClosedError: The bus has stopped.
         """
         if request.agent_id != self.name:
             raise ValueError(f"client of {self.name} cannot register {request.agent_id}")
-        *_, response = self._chunks(self._call(HUB, request, mailbox), timeout)
-        return response
+        reply = self._reply(Join(self.name, HUB, request, inbox, notices), timeout)
+        response = next(reply)
+        if not response.success:
+            reply.close()
+            raise RuntimeError(f"registration refused: {response.error}")
+        return Membership(reply, notices)
 
     def submit(self, to: str, request: Request, timeout: float) -> Response:
         """Send ``request`` to agent ``to``, or the ``HUB``; its response, also a failed one.
@@ -122,28 +124,14 @@ class Client:
 
     def stream(self, to: str, request: Request, timeout: float) -> Iterator[Response]:
         """As :meth:`submit`, yielding each chunk of the reply; ``timeout`` bounds each wait."""
-        if isinstance(request, RegisterRequest):
-            raise ValueError("an agent registers with register(), which gives the bus its mailbox")
-        return self._chunks(self._call(to, request, None), timeout)
+        if isinstance(request, RegisterRequest | UnregisterRequest):
+            raise ValueError("an agent registers with join(), and unregisters as it leaves")
+        return self._reply(Call(self.name, to, request), timeout)
 
-    def _call(self, to: str, request: Request, mailbox: Mailbox | None) -> Call:
-        """A call of this client, with a Chan of its own for the reply."""
-        return Call(self.name, to, request, Chan(None), self.id, mailbox)
-
-    def _chunks(self, call: Call, timeout: float) -> Iterator[Response]:
-        """Make the call, and yield its reply; the bus is told once that has ended."""
-        self._bus.post(call)
-        final = False
-        try:
-            while not final:
-                chunk = call.replies.recv(timeout)
-                final = getattr(chunk, "is_final", True)
-                yield chunk
-        finally:
-            call.replies.close()
-            with contextlib.suppress(ChanClosedError):
-                self._bus.post(Finished(call.id))
+    def _reply(self, call: Call, timeout: float) -> Generator[Response]:
+        """Send ``call`` to the bus, and yield its reply; the bus knows once this is closed."""
+        yield from self._bus.stream(call, timeout)
 
     def publish(self, topic: str, message: Message) -> None:
         """Publish ``message``: the hub to every agent's program, an agent to the hub."""
-        self._bus.post(Publication(self.name, topic, message))
+        self._publications.post(Publication(self.name, topic, message))

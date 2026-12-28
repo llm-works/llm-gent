@@ -280,10 +280,14 @@ class TestAgentAsk:
             await on_iteration(1, response)
             return TaskResult(completed=True, output="done", iterations=1, history=[])
 
+        async def called(function, *args):
+            return function(*args)
+
         saia.complete = AsyncMock(side_effect=complete)
         steps: list[AskStep] = []
 
-        _agent(saia).ask("hello", on_step=steps.append)
+        with patch("llm_gent.agents.default.agent.asyncio.to_thread", called):
+            _agent(saia).ask("hello", on_step=steps.append)
 
         assert steps == [
             AskStep("model_call", {"iteration": 1, "tools": ["complete_task"], "tokens": 7})
