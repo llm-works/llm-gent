@@ -14,9 +14,8 @@ Three classes:
 
 from __future__ import annotations
 
-import contextlib
 from abc import ABC
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from functools import partial
 from operator import ne
 from typing import TYPE_CHECKING, Any
@@ -35,7 +34,6 @@ from appinfra.runtime import (
 from appinfra.service import Service
 from appinfra.time import Ticker, TickerMode
 
-from ..bus.client import HUB, Call, Mailbox
 from ..bus.protocol import (
     AgentStats,
     AskProgress,
@@ -52,7 +50,6 @@ from ..bus.protocol import (
     ShutdownNotice,
     ShutdownRequest,
     ShutdownResponse,
-    UnregisterRequest,
 )
 from ..bus.transport import HEARTBEAT, ZMQWorkerBus
 from ..core.agent.chat import AskStep, Chat, OnAskStep
@@ -76,13 +73,13 @@ _Send = Callable[[Response], object]
 
 
 class BaseAgentRunner(ABC):
-    """ABC for swarm participants: answers an agent's requests with its Handler.
+    """ABC for swarm participants: answers what comes to an agent's Inbox with its Handler.
 
-    Subclasses take the requests from where they come, until ``_stop``, the
-    service's ``stopping``, is set.
+    Subclasses serve it until ``_stop``, the service's ``stopping``, is set.
     """
 
     _service: Service  # whose run this is; set by the subclass
+    _inbox: Inbox  # the run's own; set by the subclass
 
     def __init__(self, lg: Logger, agent_id: str, handler: Handler) -> None:
         self._lg = lg
@@ -116,8 +113,25 @@ class BaseAgentRunner(ABC):
         self._lg.info("runner stopped", extra={"agent": self._agent_id})
 
     # -------------------------------------------------------------------------
-    # Request dispatch
+    # Requests
     # -------------------------------------------------------------------------
+
+    def _serve_next(self, timeout: float | None, stop: StopSignal) -> None:
+        """Handle the next request, waiting up to *timeout* seconds (None: no
+        bound) or until *stop* is set."""
+        try:
+            key, request = self._inbox.recv(timeout, stop=stop)
+        except (TimeoutError, StoppedError):
+            return
+        response = self._handle_request(request, partial(self._inbox.reply, key, final=False))
+        self._inbox.reply(key, response)
+
+    def _close_inbox(self) -> None:
+        """Take no more requests, and fail those that came too late to be served."""
+        self._inbox.close()
+        for key, request in self._inbox:
+            error = f"agent {self._agent_id} has stopped"
+            self._inbox.reply(key, Response(id=request.id, success=False, error=error))
 
     def _handle_request(self, request: Request, send: _Send) -> Response:
         """Dispatch incoming request to handler; ``send`` takes what precedes the response."""
@@ -261,10 +275,7 @@ class ManagedAgentRunner(BaseAgentRunner):
 
     def disconnect(self) -> None:
         """Fail the requests that came too late, and stop the agent: the service's finalize."""
-        self._inbox.close()
-        for key, request in self._inbox:
-            error = f"agent {self._agent_id} has stopped"
-            self._inbox.reply(key, Response(id=request.id, success=False, error=error))
+        self._close_inbox()
         self._send_stats()
         self._stats.close()
         self._on_stopped()
@@ -291,16 +302,6 @@ class ManagedAgentRunner(BaseAgentRunner):
     # -------------------------------------------------------------------------
     # Run loop
     # -------------------------------------------------------------------------
-
-    def _serve_next(self, timeout: float | None, stop: StopSignal) -> None:
-        """Handle the next request, waiting up to *timeout* seconds (None: no
-        bound) or until *stop* is set."""
-        try:
-            key, request = self._inbox.recv(timeout, stop=stop)
-        except (TimeoutError, StoppedError):
-            return
-        response = self._handle_request(request, partial(self._inbox.reply, key, final=False))
-        self._inbox.reply(key, response)
 
     def _run_loop(self) -> None:
         """Main execution loop: handle incoming requests + scheduled cycles."""
@@ -417,9 +418,9 @@ class AgentRunner(BaseAgentRunner, Service):
     ) -> None:
         super().__init__(lg=lg, agent_id=agent_id, handler=handler)
         self._bus = bus.client(agent_id)
+        self._inbox_config = bus.config.inbox
         self._capabilities = capabilities or []
         self._metadata = metadata or {}
-        self._mailbox: Mailbox | None = None  # what the bus has for the agent, once registered
         self.depends_on = (bus.name,)
         self._service = self
 
@@ -433,74 +434,39 @@ class AgentRunner(BaseAgentRunner, Service):
     # -------------------------------------------------------------------------
 
     def setup(self) -> None:
-        """Connect to the bus and register with the hub."""
-        try:
-            self._connect_bus()
-        except Exception:
-            self._disconnect_bus()  # no finalize() follows a failed setup()
-            raise
-
-    def run(self) -> None:
-        """Serve requests until ``stopping`` is set."""
-        self._lg.trace("entering external agent run loop", extra={"agent": self._agent_id})
-        with self._heeding_broadcasts():
-            while self._running:
-                self._serve_next(None, self._stop)
-
-    def finalize(self) -> None:
-        """Unregister and disconnect."""
-        self._disconnect_bus()
-        self._on_stopped()
-
-    # -------------------------------------------------------------------------
-    # Bus lifecycle
-    # -------------------------------------------------------------------------
-
-    def _connect_bus(self) -> None:
-        """Register with the hub, giving the bus the agent's Chans."""
-        self._mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
-        req = RegisterRequest(
+        """Join the bus, which registers the agent with the hub."""
+        self._inbox = Inbox(self._inbox_config)
+        self._notices: Chan[Message] = Chan(None)
+        request = RegisterRequest(
             agent_id=self._agent_id,
             capabilities=self._capabilities,
             metadata=self._metadata,
         )
         try:
-            resp = self._bus.register(req, self._mailbox, timeout=5.0)
-            if not resp.success:
-                raise RuntimeError(f"registration refused: {resp.error}")
-            self._lg.info("registered on bus", extra={"agent": self._agent_id})
+            self._membership = self._bus.join(
+                request, self._inbox.client(), self._notices, timeout=5.0
+            )
         except Exception as e:
             self._lg.warning(
                 "bus registration failed",
                 extra={"agent": self._agent_id, "exception": e},
             )
             raise
+        self._lg.info("registered on bus", extra={"agent": self._agent_id})
 
-    def _disconnect_bus(self) -> None:
-        """Unregister, then fail the requests that came too late to be served."""
-        if self._mailbox is None:
-            return
-        with contextlib.suppress(Exception):
-            self._bus.submit(HUB, UnregisterRequest(agent_id=self._agent_id), timeout=2.0)
-        mailbox, self._mailbox = self._mailbox, None
-        mailbox.broadcasts.close()
-        mailbox.requests.close()
-        for call in mailbox.requests:
-            call.answer(call.failure(f"agent {self._agent_id} has stopped"))
+    def run(self) -> None:
+        """Serve requests until ``stopping`` is set, heeding the hub's broadcasts meanwhile."""
+        self._lg.trace("entering external agent run loop", extra={"agent": self._agent_id})
+        with Scope(this_task()) as scope:
+            scope.spawn(self._heed, name=f"heed-{self._agent_id}", target=Target.LOCAL)
+            while self._running:
+                self._serve_next(None, self._stop)
 
-    def _serve_next(self, timeout: float | None, stop: StopSignal) -> None:
-        """Handle the next request, waiting up to *timeout* seconds (None: no
-        bound) or until *stop* is set."""
-        if self._mailbox is None:
-            raise RuntimeError("not connected to bus")
-        try:
-            call: Call = self._mailbox.requests.recv(timeout, stop=stop)
-        except (TimeoutError, StoppedError):
-            return
-        try:
-            call.answer(self._handle_request(call.request, call.answer))
-        except Exception as e:
-            self._lg.debug("reply failed", extra={"exception": e})
+    def finalize(self) -> None:
+        """Fail the requests that came too late, and leave the bus."""
+        self._close_inbox()
+        self._membership.leave(timeout=2.0)
+        self._on_stopped()
 
     def relay(self, to_agent: str, message: Request, timeout: float = 30.0) -> Response:
         """Send a request to agent ``to_agent``; its response, also a failed one.
@@ -515,25 +481,16 @@ class AgentRunner(BaseAgentRunner, Service):
     # Broadcast handling
     # -------------------------------------------------------------------------
 
-    @contextlib.contextmanager
-    def _heeding_broadcasts(self) -> Iterator[None]:
-        """Handle the hub's broadcasts meanwhile, however long a request takes."""
-        if self._mailbox is None:
-            raise RuntimeError("not connected to bus")
-        with Scope(this_task()) as scope:
-            name = f"heed-{self._agent_id}"
-            scope.spawn(self._heed, self._mailbox.broadcasts, name=name, target=Target.LOCAL)
-            yield
-
-    async def _heed(self, broadcasts: Chan[Any]) -> None:
+    async def _heed(self) -> None:
         """Handle each broadcast as it comes; one that fails is logged."""
-        async for message in broadcasts:
+        async for message in self._notices:
             try:
                 self._handle_broadcast(message)
             except Exception as e:
                 self._lg.warning(
                     "broadcast not handled", extra={"agent": self._agent_id, "exception": e}
                 )
+        self._inbox.close()  # the bus has stopped: the run fails, as nobody can ask the agent
 
     def _handle_broadcast(self, message: Message) -> None:
         """Handle broadcast messages from hub (system-tier).

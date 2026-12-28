@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from appinfra.runtime import Chan
 
-from llm_gent.bus.client import HUB, Client, Mailbox
+from llm_gent.bus.client import HUB, Client
 from llm_gent.bus.protocol import (
     MESSAGE_REGISTRY,
     AgentStats,
@@ -246,25 +246,25 @@ class TestMessages:
 
 
 class TestClientRegisters:
-    """An agent registers with register(), under its client's name; nothing else is sent."""
+    """An agent registers with join(), under its client's name; nothing else is sent."""
 
-    def test_a_registration_without_a_mailbox_is_refused(self):
-        """The hub would take it, and the bus have nowhere to deliver the agent's requests."""
-        bus = Chan(None)
+    @pytest.mark.parametrize("request_type", [RegisterRequest, UnregisterRequest])
+    def test_a_registration_that_is_no_join_is_refused(self, request_type):
+        """The hub would take it, and the bus not know of it."""
+        bus = MagicMock()
 
-        with pytest.raises(ValueError, match=r"registers with register\(\)"):
-            Client("a", bus).submit(HUB, RegisterRequest(agent_id="a"), 0.01)
+        with pytest.raises(ValueError, match=r"registers with join\(\)"):
+            Client("a", bus, Chan(None)).submit(HUB, request_type(agent_id="a"), 0.01)
 
-        assert len(bus) == 0
+        assert bus.mock_calls == []
 
     def test_a_registration_under_another_name_is_refused(self):
-        bus = Chan(None)
-        mailbox = Mailbox(requests=Chan(None), broadcasts=Chan(None))
+        bus, request = MagicMock(), RegisterRequest(agent_id="y")
 
         with pytest.raises(ValueError, match="client of x cannot register y"):
-            Client("x", bus).register(RegisterRequest(agent_id="y"), mailbox, 0.01)
+            Client("x", bus, Chan(None)).join(request, MagicMock(), Chan(None), 0.01)
 
-        assert len(bus) == 0
+        assert bus.mock_calls == []
 
 
 # =============================================================================
@@ -293,14 +293,14 @@ class TestDiscover:
         bus = ZMQWorkerBus.discover(MagicMock(), url)
 
         urlopen.assert_called_once_with("http://hub:8080/bus/config", timeout=5)
-        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+        assert bus.config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
 
     def test_a_hub_that_names_no_host_is_the_one_asked(self, urlopen):
         urlopen.body.return_value = b'{"router_port": 1, "pub_port": 2, "sub_port": 3}'
 
         bus = ZMQWorkerBus.discover(MagicMock(), "http://10.0.1.5:8080")
 
-        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+        assert bus.config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
 
     def test_an_unreachable_hub_is_a_connection_error(self, urlopen):
         urlopen.side_effect = OSError("refused")
