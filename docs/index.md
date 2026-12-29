@@ -116,6 +116,41 @@ with PlatformFactory(lg).with_bus(bus.link()).from_config({"llm": llm_config}) a
     agent.stop()
 ```
 
+### A lead and its helpers
+
+A task can start helpers of its own and give them work directly, without a hub or a bus. Each helper
+has a mailbox (`llm_gent.mailbox`), and a handler that works on one letter at a time:
+
+```python
+async def research(letter: Request | Announcement) -> str | None:
+    if isinstance(letter, Announcement):
+        return None  # each receiver decides what an announcement means to it
+    return await look_up(letter.content)
+
+
+async def lead(topics: list[str]) -> list[str]:
+    async with Scope(this_task()) as scope:  # the helpers stop with it
+        helpers = [
+            await spawn(scope, f"helper-{i}", research, Config(), Target.ISOLATED) for i in range(4)
+        ]
+        clients = [helper.client for helper in helpers]
+        await announce(clients, "sources from this year only")
+        asks = [client.ask(topic) for client, topic in zip(cycle(clients), topics)]
+        return await asyncio.gather(*asks)
+```
+
+- A helper runs where `target` says: on the lead's event loop (`LOCAL`) or in a process of its own
+  (`ISOLATED`), to which its handler is pickled. A client can be handed to any task of the runtime,
+  so helpers can write to each other too.
+- A letter is accepted at once, also while the helper works, and waits its turn. With
+  `Config.capacity` letters waiting the mailbox is full: `ask()` backs off and tries again,
+  `try_ask()` and `tell()` raise `FullError`, and an announcement passes that helper by.
+- `ask()` waits without a limit; `asyncio.timeout()` around it sets one. It raises `GoneError` if
+  the helper stops or its process ends. If the asker leaves instead, its request is dropped and the
+  work on it is cancelled.
+- Two helpers that ask each other at the same time wait for each other.
+- A mailbox is for content. How a helper is doing is its task's to say: `helper.task.state`.
+
 ## Flow composition
 
 **Nodes are verbs; state flows via `ctx.state.data`.** A Flow is an ordered
