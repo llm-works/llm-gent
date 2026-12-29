@@ -414,9 +414,10 @@ class TestLeaving:
             return 3600.0
 
         async def script(lead: _Lead) -> None:
-            helper = await lead.helper(target, config=Config(capacity=0))
+            helper = await lead.helper(target, config=Config(capacity=1))
             at_work = await lead.asked(helper.client, "a")
             await lead.events.arecv(LIMIT)
+            await helper.client.tell("news")  # fills it
             late = asyncio.create_task(helper.client.ask(lead.job("b")))
             await asyncio.wait_for(refused.wait(), LIMIT)
 
