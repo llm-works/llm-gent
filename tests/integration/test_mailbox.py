@@ -4,13 +4,26 @@
 """A lead and its helpers, which talk over mailboxes alone: on the loop, and across processes."""
 
 import asyncio
-from collections.abc import Awaitable, Callable, Generator
+import contextlib
+import os
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from dataclasses import dataclass
 from typing import Any
 from unittest.mock import patch
 
 import pytest
-from appinfra.runtime import Chan, Runtime, Scope, Target, TaskState, this_task
+from appinfra.log import Logger
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    Runtime,
+    Scope,
+    StoppedError,
+    Target,
+    TaskState,
+    this_task,
+)
+from appinfra.runtime import Config as RuntimeConfig
 
 from llm_gent.mailbox import (
     Announcement,
@@ -55,6 +68,19 @@ async def _work(letter: Request | Announcement) -> Any:
     return job.name.upper()
 
 
+def _work_through_a_stop(letter: Request | Announcement) -> Any:
+    """Do a job on a thread, to its end also when it is stopped."""
+    job: _Job = letter.content
+    job.events.post(("started", job.name))
+    with contextlib.suppress(ChanClosedError):
+        try:
+            job.go.recv(LIMIT, stop=this_task().stop)
+        except StoppedError:
+            job.events.post(("stopped", job.name))
+            job.go.recv(LIMIT)
+    return job.name.upper()
+
+
 async def _calculate(letter: Request | Announcement) -> Any:
     """Divide 12 by the request; for 5, answer with what cannot cross to another process."""
     return (lambda: None) if letter.content == 5 else 12 // letter.content
@@ -73,6 +99,31 @@ async def _ask_on(letter: Request | Announcement) -> Any:
     """Ask the mailbox in the request, and answer with its answer."""
     client, content = letter.content
     return await client.ask(content)
+
+
+class _MuteError(Exception):
+    """An error that cannot say what it is."""
+
+    def __str__(self) -> str:
+        """Fails."""
+        raise ValueError("no text")
+
+
+async def _fail_mutely(letter: Request | Announcement) -> Any:
+    """Fail on "bad" with an error that has no text; answer anything else with itself."""
+    if letter.content == "bad":
+        raise _MuteError
+    return letter.content
+
+
+async def _generate(letter: Request | Announcement) -> AsyncGenerator[Any]:
+    """No handler: an async generator, which answers nothing."""
+    yield letter.content
+
+
+async def _end_the_process(letter: Request | Announcement) -> Any:
+    """End the process it runs in, with the request as its exit code."""
+    os._exit(letter.content)
 
 
 class _Unreadable:
@@ -135,6 +186,14 @@ def _lead(rt: Runtime, script: Callable[[_Lead], Awaitable[None]]) -> None:
     rt.spawn(run, target=Target.LOCAL).wait(3 * LIMIT)
 
 
+@contextlib.contextmanager
+def _warnings(lg: Logger) -> Generator[Chan[dict[str, Any]]]:
+    """What ``lg`` is given with each warning meanwhile, in this process."""
+    logged: Chan[dict[str, Any]] = Chan(None)
+    with patch.object(lg, "warning", lambda _message, extra: logged.post(extra)):
+        yield logged
+
+
 class TestRequests:
     """A helper takes requests at once, and answers them one by one."""
 
@@ -189,6 +248,15 @@ class TestRequests:
 
         _lead(rt, script)
 
+    def test_an_error_without_a_text_fails_its_request_alone(self, rt, target):
+        async def script(lead: _Lead) -> None:
+            client = (await lead.helper(target, _fail_mutely)).client
+            with pytest.raises(FailedError, match="_MuteError"):
+                await client.ask("bad")
+            assert await client.ask("good") == "good"
+
+        _lead(rt, script)
+
     def test_an_answer_that_cannot_cross_fails_the_request(self, rt):
         async def script(lead: _Lead) -> None:
             client = (await lead.helper(Target.ISOLATED, _calculate)).client
@@ -234,8 +302,32 @@ class TestLeaving:
 
         _lead(rt, script)
 
+    def test_a_thread_whose_asker_left_is_waited_for(self, test_logger):
+        async def script(lead: _Lead) -> None:
+            # Stopped after the helper's thread, so given up after it, if that is
+            later = lead.scope.spawn(_work_through_a_stop, Request(lead.job("later")))
+            await lead.events.arecv(LIMIT)
+            helper = await lead.helper(Target.LOCAL, _work_through_a_stop)
+            leaving, waiting = [await lead.asked(helper.client, name) for name in "ab"]
+            assert await lead.events.arecv(LIMIT) == ("started", "a")
+            (work,) = set(lead.scope.tasks) - {later, helper.task}
+
+            leaving.cancel()
+            assert await lead.events.arecv(LIMIT) == ("stopped", "a")
+            assert await later.cancel().ajoin(LIMIT)
+            assert later.lost
+
+            assert not work.lost
+            assert await lead.events.arecv(LIMIT) == ("stopped", "later")
+            assert len(lead.events) == 0
+            lead.go.close()
+            assert await waiting == "B"
+
+        with Runtime(test_logger, RuntimeConfig(stop_timeout=0.05)) as rt:
+            _lead(rt, script)
+
     @pytest.mark.parametrize("end", ["cancel", "kill"])
-    def test_every_asker_is_told_that_the_helper_ended(self, rt, target, end):
+    def test_every_asker_is_told_that_the_helper_ended(self, rt, target, end, test_logger):
         async def script(lead: _Lead) -> None:
             helper = await lead.helper(target)
             asks = [await lead.asked(helper.client, name) for name in "ab"]
@@ -246,11 +338,13 @@ class TestLeaving:
             for ask in asks:
                 with pytest.raises(GoneError):
                     await asyncio.wait_for(ask, LIMIT)
-            await helper.task.ajoin(LIMIT)
+            assert await helper.task.ajoin(LIMIT)
             with pytest.raises(GoneError):
                 await helper.client.ask(lead.job("c"))
 
-        _lead(rt, script)
+        with _warnings(test_logger) as logged:
+            _lead(rt, script)
+        assert len(logged) == 0  # the runtime warns of a task it had to end by force
 
     def test_helpers_stop_with_their_lead(self, rt, target):
         helpers = []
@@ -286,6 +380,14 @@ class TestAnnouncements:
 
         _lead(rt, script)
 
+    def test_a_failure_on_it_is_logged(self, rt, test_logger):
+        async def script(lead: _Lead) -> None:
+            await (await lead.helper(Target.LOCAL, _calculate)).client.tell(0)
+            assert isinstance((await logged.arecv(LIMIT))["exception"], ZeroDivisionError)
+
+        with _warnings(test_logger) as logged:
+            _lead(rt, script)
+
 
 class TestSpawn:
     """What a helper costs, and one that does not start."""
@@ -309,5 +411,44 @@ class TestSpawn:
         async def script(lead: _Lead) -> None:
             with pytest.raises(RuntimeError, match="helper helper did not start"):
                 await lead.helper(Target.ISOLATED, _Unreadable())
+
+        _lead(rt, script)
+
+    def test_a_cancelled_spawn_leaves_no_helper(self, rt, target):
+        async def script(lead: _Lead) -> None:
+            starting = asyncio.create_task(lead.helper(target))
+            await asyncio.sleep(0)  # its first step starts the task
+            (task,) = lead.scope.tasks
+
+            starting.cancel()
+            await asyncio.wait([starting])
+
+            assert starting.cancelled()
+            assert await task.ajoin(LIMIT)
+            assert not lead.scope.tasks
+
+        _lead(rt, script)
+
+    def test_the_log_tells_why_one_failed_and_nothing_of_one_that_stopped(self, rt, test_logger):
+        async def script(lead: _Lead) -> None:
+            (await lead.helper(Target.LOCAL)).task.cancel()
+            failing = await lead.helper(Target.ISOLATED, _end_the_process)
+            with pytest.raises(GoneError):
+                await failing.client.ask(3)
+
+            entry = await logged.arecv(LIMIT)
+
+            assert entry["task_id"] == failing.task.id
+            assert "exited with code 3" in str(entry["exception"])
+
+        with _warnings(test_logger) as logged:
+            _lead(rt, script)
+        assert len(logged) == 0
+
+    def test_an_async_generator_is_refused_as_a_handler(self, rt):
+        async def script(lead: _Lead) -> None:
+            with pytest.raises(TypeError, match="async generator"):
+                await lead.helper(Target.LOCAL, _generate)
+            assert not lead.scope.tasks
 
         _lead(rt, script)

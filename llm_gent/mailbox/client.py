@@ -18,7 +18,8 @@ from .letter import Announcement, Asked, Config, FailedError, FullError, GoneErr
 class Client:
     """Writes to the mailbox it came from, in any process it is handed to.
 
-    Every method is a coroutine; a thread runs one with ``this_task().spawn(client.ask, ...)``.
+    Every method is a coroutine. A thread runs one in a scope, so that its own stop ends the wait:
+    ``with Scope(this_task()) as scope: scope.spawn(client.ask, content).wait()``.
     An asker that is cancelled, or whose process ends, has left: its request is dropped.
     """
 
@@ -30,6 +31,8 @@ class Client:
 
     async def ask(self, content: Any) -> Any:
         """Have a request answered; while the mailbox is full, back off and try again.
+
+        Those who back off get in in no order: a later one may be first.
 
         Waits for the answer without a limit: ``asyncio.timeout()`` around it sets one. Called in a
         task of the runtime. Raises what :meth:`try_ask` does, but for ``FullError``.
@@ -75,7 +78,7 @@ class Client:
         Raises:
             FullError: The mailbox is full.
             GoneError: The mailbox is closed, or its process has ended.
-            TimeoutError: It was neither accepted nor refused in time.
+            TimeoutError: It was neither accepted nor refused in time, and may still arrive.
         """
         try:
             await self._put(Announcement(content))
@@ -95,9 +98,11 @@ class Client:
 
 
 async def announce(clients: Iterable[Client], content: Any) -> list[Client]:
-    """Leave ``content`` in the mailbox of each of ``clients``; those that did not get it.
+    """Leave ``content`` in the mailbox of each of ``clients``; those that did not confirm it.
 
-    A mailbox that is full, closed or does not accept it in time misses it: nobody waits for one.
+    One that is full or closed misses it: nobody waits for one. One too slow to answer may still get
+    it. Any other error, as for content that cannot be sent to another process, is raised once all
+    were tried: some may have it then.
     """
     to = list(clients)
     told = await asyncio.gather(*(client.tell(content) for client in to), return_exceptions=True)

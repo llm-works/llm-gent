@@ -29,7 +29,8 @@ class Config:
     """A mailbox's limits, which its clients carry with them.
 
     Attributes:
-        capacity: Letters that may wait while one is worked on; one more finds it full.
+        capacity: Letters that may wait while one is worked on; one more finds it full. A request
+            whose asker has left counts until its turn, when it is dropped.
         accept_timeout: Seconds a letter may take to be accepted, or refused.
         backoff_base: Seconds that bound the first wait of an asker who finds it full.
         backoff_max: Seconds that bound each later wait, which doubles until then.
@@ -39,6 +40,15 @@ class Config:
     accept_timeout: float = 5.0
     backoff_base: float = 0.1
     backoff_max: float = 10.0
+
+    def __post_init__(self) -> None:
+        """Refuse a limit that no mailbox can keep."""
+        if self.capacity < 0:
+            raise ValueError(f"capacity must be 0 or more, not {self.capacity}")
+        for name in ("accept_timeout", "backoff_base", "backoff_max"):
+            value = getattr(self, name)
+            if not value > 0:  # nor is NaN
+                raise ValueError(f"{name} must be positive, not {value}")
 
 
 @dataclass(frozen=True)
@@ -56,7 +66,11 @@ class Announcement:
 
 
 Handler = Callable[[Request | Announcement], Any]
-"""Works on one letter: a coroutine function, or a plain one, which gets a thread meanwhile."""
+"""Works on one letter: a coroutine function, or a plain one, which gets a thread meanwhile.
+
+Work whose asker has left is cancelled. A plain function sees that in ``this_task().stop`` and
+should return then: the next letter waits until it does.
+"""
 
 
 @dataclass(frozen=True)

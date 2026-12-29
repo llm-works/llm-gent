@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import math
 from dataclasses import dataclass
 from typing import Any
 
@@ -13,11 +15,14 @@ from appinfra.log import Logger
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
+    ChanRecv,
     Latest,
     Scope,
     Target,
     Task,
     TaskDone,
+    TaskKind,
+    aselect,
     this_task,
 )
 
@@ -29,8 +34,9 @@ class Mailbox:
     """Letters for one owner: requests, each answered, and announcements.
 
     They wait here, in the process that made it, and are worked on one by one, in order. A request
-    whose asker has left is dropped, also while it is worked on. It takes content only: whether its
-    owner lives, and what it is doing, is asked of its task.
+    whose asker has left is dropped, also while it is worked on; if the asker was in another
+    process, the work may start before that is known. It takes content only: whether its owner
+    lives, and what it is doing, is asked of its task.
 
     Example:
         mailbox = Mailbox(lg, Config())
@@ -85,7 +91,9 @@ class Mailbox:
         try:
             ended = await over.awaited(lambda end: end is not None)
         except ChanClosedError:
-            await work.cancel().ajoin()
+            # A thread cannot be ended: given up, it would work on beside the next letter's
+            limit = math.inf if work.kind is TaskKind.THREAD else None
+            await work.cancel(limit).ajoin()
             return
         await self._answer(asked, ended)
 
@@ -118,7 +126,10 @@ class Mailbox:
 
 @dataclass(frozen=True)
 class Helper:
-    """A task with a mailbox: ``client`` writes to it, ``task`` says how it is and ends it."""
+    """A task with a mailbox: ``client`` writes to it, ``task`` says how it is and ends it.
+
+    The task is detached: its failure is logged, and ``task.ended()`` tells it, not an ``await``.
+    """
 
     task: Task
     client: Client
@@ -134,16 +145,23 @@ async def spawn(
     Raises:
         RuntimeError: It did not start.
     """
-    # Its client, or its end if that comes first
-    events: Chan[Any] = Chan(None)
-    task = scope.spawn(_help, handler, config, events, name=name, target=target, done=events)
-    first = await events.arecv()
-    if isinstance(first, TaskDone):
-        raise RuntimeError(f"helper {name} did not start") from first.error
+    if inspect.isasyncgenfunction(handler):  # else the first letter would end the helper
+        raise TypeError("an async generator function cannot be a handler: it answers nothing")
+    ready: Chan[Client] = Chan(None)
+    task = scope.spawn(_help, handler, config, ready, name=name, target=target)
+    try:
+        with task.ended() as end:
+            _, first = await aselect(ChanRecv(ready), ChanRecv(end))
+    except BaseException:  # cancelled: its caller gets no helper to end it with
+        task.cancel()
+        raise
+    if first is end:
+        raise RuntimeError(f"helper {name} did not start") from (await end).error
+    task.detach()  # so that its failure is logged: its askers only learn that it is gone
     return Helper(task, first)
 
 
-async def _help(handler: Handler, config: Config, ready: Chan[Any]) -> None:
+async def _help(handler: Handler, config: Config, ready: Chan[Client]) -> None:
     """A helper: makes its mailbox where it runs, so that its process's end closes it."""
     mailbox = Mailbox(this_task().lg, config)
     ready.post(mailbox.client())
@@ -152,4 +170,8 @@ async def _help(handler: Handler, config: Config, ready: Chan[Any]) -> None:
 
 def _describe(error: BaseException) -> str:
     """``error`` as its asker, perhaps in another process, reads it."""
-    return f"{type(error).__name__}: {error}"
+    kind = type(error).__name__
+    try:
+        return f"{kind}: {error}"
+    except Exception:  # its __str__ fails
+        return kind

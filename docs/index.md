@@ -144,10 +144,16 @@ async def lead(topics: list[str]) -> list[str]:
   so helpers can write to each other too.
 - A letter is accepted at once, also while the helper works, and waits its turn. With
   `Config.capacity` letters waiting the mailbox is full: `ask()` backs off and tries again,
-  `try_ask()` and `tell()` raise `FullError`, and an announcement passes that helper by.
+  `try_ask()` and `tell()` raise `FullError`, and an announcement passes that helper by. Askers that
+  back off get in in no order.
 - `ask()` waits without a limit; `asyncio.timeout()` around it sets one. It raises `GoneError` if
-  the helper stops or its process ends. If the asker leaves instead, its request is dropped and the
-  work on it is cancelled.
+  the helper stops or its process ends. If the asker leaves instead, the work on its request is
+  cancelled. One that still waits is dropped when its turn comes, and counts as waiting until then.
+  If the asker was in another process, the work on it may start before that is known, and is then
+  cancelled.
+- A handler can be a plain function too, which works on a thread. It should watch
+  `this_task().stop` and return once that is set: after its asker has left, the helper waits for it
+  before it takes the next letter.
 - Two helpers that ask each other at the same time wait for each other.
 - A mailbox is for content. How a helper is doing is its task's to say: `helper.task.state`.
 
