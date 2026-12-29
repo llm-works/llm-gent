@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from appinfra.runtime import (
     Chan,
-    Latest,
     Runtime,
     Scope,
     StoppedError,
@@ -55,10 +54,9 @@ class _LoopAgent:
     """What a runner needs of an agent, but for a run() of its own."""
 
     name = "own-loop"
-    cycle_count = 0
 
-    def __init__(self) -> None:
-        self.cycles = Latest(0)
+    def on_cycle(self, listener: Any) -> None:
+        """It completes no cycle."""
 
     def stop(self) -> None:
         """Nothing to stop."""

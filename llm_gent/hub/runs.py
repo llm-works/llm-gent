@@ -1,51 +1,60 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""The hub's side of the runs of its own agents."""
+"""The hub's side of the runs of its own agents.
+
+Nothing runs on the hub for one of them: the registry has its task, and follows its activity.
+"""
 
 from __future__ import annotations
 
-import asyncio
+from collections.abc import Callable
+from typing import Any, TypeVar
 
-from appinfra.runtime import Chan, Runtime, Scope, Target, TaskDone, this_task
-from appinfra.service import AsyncService, Services, ServiceTask
+from appinfra.runtime import Chan, Runtime, Scope, Target, Task, TaskDone
+from appinfra.service import AsyncService
 
 from ..runtime.link import Run, RunStarted
-from .registry import AgentEntry, Registry
+from .registry import Registry
 
 
-async def follow(
-    task: ServiceTask, entry: AgentEntry, registry: Registry, services: Services
-) -> None:
-    """Follow the agent of ``entry`` from run to run, ``task`` the first, until none comes.
+T = TypeVar("T", bound=Task)
 
-    ``entry.error`` then says how the last one ended, unless a stop ended it.
+
+class RunSpawner:
+    """Spawns the hub's services on a runtime, and gives the registry the task of each agent's run.
+
+    A ``Services`` returns the task of a service's first run only; its restarts come by here too.
     """
-    while True:
-        with task.ended() as end:
-            done = await end
-        # On a thread: it blocks for as long as a restart is due
-        restarted = await asyncio.to_thread(services.current, entry.id, after=task)
-        if restarted is None:
-            break
-        if registry.get(entry.id) is not entry:
-            return  # the agent was stopped, and this is another one of its name
-        task = restarted
-    if not done.cancelled:
-        entry.error = _how(done)
 
+    def __init__(self, runtime: Runtime, registry: Registry) -> None:
+        """Spawns on ``runtime``, for ``registry``."""
+        self._runtime = runtime
+        self._registry = registry
 
-def _how(done: TaskDone) -> str:
-    """How a run that nobody stopped has ended."""
-    if done.error is None:
-        return "the agent's run() has returned"
-    return f"{type(done.error).__name__}: {done.error}"
+    def spawn(
+        self,
+        fn: Callable[..., Any],
+        *args: Any,
+        name: str | None = None,
+        done: Chan[TaskDone] | None = None,
+        target: Target | None = None,
+        derive_lg: str | None = None,
+        scope: Scope[T] | None = None,
+    ) -> T:
+        """As ``Runtime.spawn()``; a service's task has the name of the service, an agent's."""
+        task = self._runtime.spawn(
+            fn, *args, name=name, done=done, target=target, derive_lg=derive_lg, scope=scope
+        )
+        if name is not None:
+            self._registry.run_spawned(name, task)
+        return task
 
 
 class RunsService(AsyncService):
-    """Keeps in the registry which run of each of the hub's agents can be asked, and its stats.
+    """Keeps in the registry which run of each of the hub's agents can be asked.
 
-    A run tells it on ``chan`` once it can be asked.
+    A run tells it on ``chan`` once it can be.
     """
 
     name = "hub-agents"
@@ -58,23 +67,13 @@ class RunsService(AsyncService):
         self.chan: Chan[RunStarted] = Chan(None)
 
     async def run(self) -> None:
-        """Accept each run as it starts, and follow it to its end."""
-        async with Scope(this_task()) as scope:
-            async for msg in self.chan:
-                run = Run(msg.name, msg.client, self._runtime)
-                if not self._registry.run_started(msg.name, run):
-                    msg.accepted.fail(RuntimeError(f"agent {msg.name} is not one of the hub's"))
-                    continue
-                scope.spawn(self._follow, msg, run, name=f"run-{msg.name}", target=Target.LOCAL)
+        """Accept each run as it starts."""
+        async for msg in self.chan:
+            run = Run(msg.name, msg.client, self._runtime)
+            if self._registry.run_started(msg.name, run, msg.activity):
                 msg.accepted.answer(None)
-
-    async def _follow(self, started: RunStarted, run: Run) -> None:
-        """Keep the run's stats until it ends."""
-        try:
-            async for stats in started.stats:
-                self._registry.run_reported(started.name, run, stats)
-        finally:
-            self._registry.run_ended(started.name, run)
+            else:
+                msg.accepted.fail(RuntimeError(f"agent {msg.name} is not one of the hub's"))
 
     async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
         """Refuse any run from now on."""

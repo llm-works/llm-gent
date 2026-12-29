@@ -22,12 +22,13 @@ import contextlib
 import threading
 from abc import ABC
 from collections.abc import Callable
+from datetime import UTC, datetime
 from functools import partial
-from operator import ne
 from typing import TYPE_CHECKING, Any
 
 from appinfra.runtime import (
     Chan,
+    ChanClosedError,
     ChanReply,
     Scope,
     StoppedError,
@@ -64,7 +65,7 @@ from ..mailbox import Config as MailboxConfig
 from ..mailbox import Request as MailboxRequest
 from .answer import Answer
 from .handler import Handler
-from .link import RunStarted
+from .link import Activity, RunStarted
 
 
 if TYPE_CHECKING:
@@ -248,7 +249,8 @@ class ManagedAgentRunner(BaseAgentRunner):
         super().__init__(lg, agent.name, AgentHandler(agent), mailbox_config)
         self._agent = agent
         self._runs = runs
-        self._stats: Chan[AgentStats] = Chan(None)  # the hub takes its close for the run's end
+        self._activity: Chan[Activity] = Chan(None)  # the hub takes its close for the run's end
+        agent.on_cycle(self._report)
         self._service = service
         self._turn = threading.Lock()  # a request and a scheduled cycle take turns
         self._schedule_interval = schedule_interval
@@ -274,7 +276,7 @@ class ManagedAgentRunner(BaseAgentRunner):
             raise StoppedError(f"agent {self._agent_id} was stopped as it started")
 
         def started(accepted: ChanReply[None]) -> RunStarted:
-            return RunStarted(self._agent_id, self.client(), self._stats, accepted)
+            return RunStarted(self._agent_id, self.client(), self._activity, accepted)
 
         self._runs.call(started, stop=self._stop)
 
@@ -288,7 +290,6 @@ class ManagedAgentRunner(BaseAgentRunner):
         Exceptions propagate to the caller so restart policies can trigger.
         """
         async with Scope(this_task()) as scope:
-            scope.spawn(self._report, name=f"report-{self._agent_id}", target=Target.LOCAL)
             await self._run_loop(scope)
 
     def finish(self) -> None:
@@ -298,20 +299,14 @@ class ManagedAgentRunner(BaseAgentRunner):
     def disconnect(self) -> None:
         """Fail the requests that came too late, and stop the agent: the service's finalize."""
         self._mailbox.close()
-        self._send_stats()
-        self._stats.close()
+        self._activity.close()
         self._on_stopped()
 
-    async def _report(self) -> None:
-        """Send the hub the agent's stats each time it has completed a cycle."""
-        cycles = 0
-        while True:
-            cycles = await self._agent.cycles.awaited(partial(ne, cycles))
-            self._send_stats()
-
-    def _send_stats(self) -> None:
-        """Send the hub the agent's stats."""
-        self._stats.post(AgentStats(ticks=self._agent.cycle_count))
+    def _report(self, cycles: int) -> None:
+        """Tell the hub that the agent has completed a cycle, its ``cycles``-th; waits for nothing."""
+        activity = Activity(AgentStats(ticks=cycles), last_run=datetime.now(UTC))
+        with contextlib.suppress(ChanClosedError):  # a thread left running counts on after the end
+            self._activity.post(activity)
 
     def _on_stopped(self) -> None:
         """Stop the agent on runner shutdown."""

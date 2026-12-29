@@ -5,16 +5,10 @@
 
 import asyncio
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from appinfra.runtime import (
-    ChanClosedError,
-    Latest,
-    StoppedError,
-    StopSignal,
-    Target,
-)
+from appinfra.runtime import ChanClosedError, StoppedError, StopSignal, Target
 from appinfra.service import Service
 
 from llm_gent.agents.default import ChatAgent
@@ -611,7 +605,7 @@ class TestManagedLifecycle:
         make = managed_runner._runs.call.call_args.args[0]
         msg = make(accepted := MagicMock())
         assert (msg.name, msg.accepted) == ("test-agent", accepted)
-        assert msg.stats is managed_runner._stats
+        assert msg.activity is managed_runner._activity
         assert isinstance(msg.client, MailboxClient)
         assert managed_runner._runs.call.call_args.kwargs == {"stop": managed_runner._stop}
 
@@ -633,31 +627,29 @@ class TestManagedLifecycle:
                 Delivery(AskRequest(question="late"), new_reply())
             )
 
-    def test_disconnect_sends_the_last_stats_and_stops_the_agent(self, managed_runner, mock_agent):
-        """The Chan of its stats is closed: the hub takes that for the run's end."""
-        mock_agent.cycle_count = 3
-
+    def test_disconnect_stops_the_agent_and_tells_the_hub(self, managed_runner, mock_agent):
+        """The Chan of its activity is closed: the hub takes that for the run's end."""
         managed_runner.disconnect()
 
-        assert managed_runner._stats.recv(0) == AgentStats(ticks=3)
         with pytest.raises(ChanClosedError):
-            managed_runner._stats.recv(0)
+            managed_runner._activity.recv(0)
         mock_agent.stop.assert_called_once_with()
 
-    def test_each_cycle_is_reported(self, managed_runner, mock_agent):
-        mock_agent.cycles = Latest(0)
-        type(mock_agent).cycle_count = PropertyMock(side_effect=mock_agent.cycles.get)
+    def test_each_cycle_is_reported_as_it_is_completed(self, managed_runner, mock_agent):
+        (completed,) = mock_agent.on_cycle.call_args.args
 
-        async def reported() -> list[int]:
-            ticks = []
-            reporting = asyncio.create_task(managed_runner._report())
-            for cycles in (1, 2):
-                mock_agent.cycles.set(cycles)
-                ticks.append((await managed_runner._stats.arecv(5.0)).ticks)
-            reporting.cancel()
-            return ticks
+        completed(1)
+        completed(2)
 
-        assert asyncio.run(reported()) == [1, 2]
+        first, second = managed_runner._activity.recv(0), managed_runner._activity.recv(0)
+        assert (first.stats, second.stats) == (AgentStats(ticks=1), AgentStats(ticks=2))
+        assert first.last_run <= second.last_run
+
+    def test_a_cycle_completed_after_the_end_is_not_reported(self, managed_runner, mock_agent):
+        """A thread left running goes on counting: it must not fail there."""
+        managed_runner.disconnect()
+
+        mock_agent.on_cycle.call_args.args[0](1)
 
 
 class TestWorkOn:

@@ -556,6 +556,24 @@ def test_the_cycles_of_an_agent_show_in_the_registry(hub, execution, loop):
     assert hub.get_insights("a")[0]["ticks"] >= 3
 
 
+@pytest.mark.parametrize(("execution", "coroutines"), [("thread", 3), ("process", 0)])
+def test_an_idle_agent_is_one_coroutine_where_it_runs(hub, execution, coroutines):
+    async def count() -> int:
+        return len(asyncio.all_tasks())
+
+    def running() -> int:
+        return hub._runtime.spawn(count, target=Target.LOCAL).wait(10.0)
+
+    for service in ("hub-agents", "hub-heartbeat"):
+        hub._services.wait_ready(service, 10.0)
+    before = running()
+
+    for name in ("a", "b", "c"):
+        hub.start_agent(name, _echo_config(name, execution))
+
+    assert running() - before == coroutines
+
+
 @pytest.mark.parametrize("execution", ["thread", "process"])
 def test_threads_asking_at_once_each_get_their_own_answer(hub, execution):
     hub.start_agent("a", _echo_config("a", execution))

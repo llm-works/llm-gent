@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import FlatTimeout, Runtime, Target
+from appinfra.runtime import FlatTimeout, Runtime, Scope
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -49,7 +49,7 @@ from ..runtime.asker import Asker
 from ..runtime.service import AgentService, end_agent, spawn_agent, stop_agent, target_of
 from .heartbeat import HeartbeatService
 from .registry import AgentEntry, AgentType, Registry
-from .runs import RunsService, follow
+from .runs import RunSpawner, RunsService
 
 
 if TYPE_CHECKING:
@@ -144,7 +144,8 @@ class Hub(Asker):
         self._bus.on_request(self._handle_bus_request)
         self._bus.subscribe(HEARTBEAT, self._handle_heartbeat_response)
         self._runtime.start()
-        self._services = Services.start(self._runtime)
+        spawner = RunSpawner(self._runtime, self._registry)
+        self._services = Services.start(spawner, scope=Scope(self._runtime))
         self._services.spawn(self._bus).wait_ready()
         self._services.spawn(self._runs)
         heartbeat = HeartbeatService(self._lg, self._bus, self._config.health_check_interval)
@@ -287,15 +288,12 @@ class Hub(Asker):
 
         self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
-            task = self._spawn_service(name, config, llm_config, learn_config)
+            self._spawn_service(name, config, llm_config, learn_config)
         except Exception:
             if self._injected.get(name) is start:  # else a signal's stop() here gave it up
                 self._registry.unregister(name)
                 del self._injected[name]  # last: the name is another program's to take from here
             raise
-        # It ends by itself, once the agent is stopped or not restarted any more
-        followed = (task, entry, self._registry, self._started_services())
-        self._runtime.spawn(follow, *followed, name=f"follow-{name}", target=Target.LOCAL)
         return entry
 
     def _turn(self, name: str) -> threading.RLock:
@@ -403,7 +401,7 @@ class Hub(Asker):
         entry = self._registry.get(name)
         self._registry.unregister(name)
         if entry is not None:  # not before: a restart's run could still come
-            entry.run = None  # here, as a thread left running does not end it
+            entry.activity.close()  # here, as a thread left running does not close it
         holder = self._bus.holder(name)
         if self._tell_left(name):  # it has not left by itself: killed, or a thread left running
             self._bus.forget(holder)

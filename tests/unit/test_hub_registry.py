@@ -3,17 +3,23 @@
 
 """Tests for the hub unified agent registry."""
 
+import contextlib
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
 from appinfra import DotDict
+from appinfra.runtime import Chan, ChanClosedError, Promise, StoppedError, TaskDone
 
 from llm_gent.bus.protocol import AgentStats
 from llm_gent.hub.registry import AgentEntry, AgentHealth, AgentType, Registry
+from llm_gent.runtime.link import Activity
 
 
 pytestmark = pytest.mark.unit
+
+LAST_RUN = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +150,35 @@ class TestRegistryClaim:
         assert reg.get("bot").capabilities == ["v2"]
 
 
+class _Task:
+    """The task of a run: at work, or ended as ``done`` says."""
+
+    def __init__(self, done: TaskDone | None = None) -> None:
+        self._done = done
+
+    @contextlib.contextmanager
+    def ended(self) -> Iterator[Promise[TaskDone]]:
+        """As a Task's."""
+        end: Promise[TaskDone] = Promise()
+        if self._done is not None:
+            end.settle(self._done)
+        yield end
+
+
+def _ended(error: BaseException | None = None, *, cancelled: bool = False) -> _Task:
+    """The task of a run that has ended."""
+    return _Task(TaskDone(1, "a", None, error, cancelled=cancelled))
+
+
+def _start_run(reg: Registry, ticks: int | None = None) -> Chan[Activity]:
+    """A run of agent "a" that can be asked, after ``ticks`` cycles if given; its activity."""
+    activity: Chan[Activity] = Chan(None)
+    assert reg.run_started("a", MagicMock(), activity)
+    if ticks is not None:
+        activity.post(Activity(AgentStats(ticks=ticks), LAST_RUN))
+    return activity
+
+
 class TestRegistryRuns:
     """The runs of an injected agent: its health and stats are those of the one that is up."""
 
@@ -155,18 +190,27 @@ class TestRegistryRuns:
         return reg
 
     def test_healthy_while_a_run_is_up(self, reg):
-        entry, run = reg.get("a"), MagicMock()
-        assert entry.health is AgentHealth.UNHEALTHY
+        entry, run, activity = reg.get("a"), MagicMock(), Chan(None)
+        assert (entry.health, entry.run) == (AgentHealth.UNHEALTHY, None)
 
-        assert reg.run_started("a", run) is True
+        assert reg.run_started("a", run, activity) is True
         assert (entry.health, entry.run) == (AgentHealth.HEALTHY, run)
 
-        reg.run_ended("a", run)
+        activity.close()
         assert (entry.health, entry.run) == (AgentHealth.UNHEALTHY, None)
+
+    def test_a_run_whose_process_has_ended_meanwhile_is_not_up(self, reg):
+        """The next run may still tell the hub: what ended is this one, not the hub's service."""
+        activity = MagicMock()
+        activity._feed.side_effect = ChanClosedError("link closed")
+
+        assert reg.run_started("a", MagicMock(), activity) is True
+
+        assert reg.get("a").health is AgentHealth.UNHEALTHY
 
     def test_time_passing_changes_nothing(self, reg):
         """An agent without cycles has nothing to tell, for as long as it runs."""
-        reg.run_started("a", MagicMock())
+        _start_run(reg)
         reg.get("a").last_heartbeat = datetime.now(UTC) - timedelta(days=1)
 
         assert reg.get("a").health is AgentHealth.HEALTHY
@@ -181,48 +225,84 @@ class TestRegistryRuns:
     def test_a_run_of_an_agent_that_is_not_injected_is_refused(self, reg):
         reg.register("ext", AgentType.EXTERNAL)
 
-        assert reg.run_started("ext", MagicMock()) is False
-        assert reg.run_started("ghost", MagicMock()) is False
+        assert reg.run_started("ext", MagicMock(), Chan(None)) is False
+        assert reg.run_started("ghost", MagicMock(), Chan(None)) is False
 
-    def test_its_stats_are_kept(self, reg):
-        run = MagicMock()
-        reg.run_started("a", run)
+    def test_its_stats_outlast_it(self, reg):
+        activity = _start_run(reg, ticks=2)
 
-        reg.run_reported("a", run, AgentStats(ticks=2))
+        activity.close()
 
-        assert reg.get("a").stats.ticks == 2
-        assert reg.get("a").last_run is not None
+        assert (reg.get("a").stats.ticks, reg.get("a").last_run) == (2, LAST_RUN)
 
     def test_a_heartbeat_does_not_change_its_stats(self, reg):
         """It is another program's, whose agent had the name before and still answers the hub."""
-        run = MagicMock()
-        reg.run_started("a", run)
-        reg.run_reported("a", run, AgentStats(ticks=7))
+        _start_run(reg, ticks=7)
 
         assert reg.heartbeat("a", AgentStats(ticks=0)) is False
 
         assert reg.get("a").stats.ticks == 7
 
     def test_the_next_run_counts_anew(self, reg):
-        first = MagicMock()
-        reg.run_started("a", first)
-        reg.run_reported("a", first, AgentStats(ticks=2))
-        last_run = reg.get("a").last_run
+        _start_run(reg, ticks=2).close()
 
-        reg.run_started("a", MagicMock())
+        _start_run(reg)
 
-        assert (reg.get("a").stats.ticks, reg.get("a").last_run) == (0, last_run)
+        assert (reg.get("a").stats.ticks, reg.get("a").last_run) == (0, LAST_RUN)
 
     def test_the_last_words_of_a_run_that_was_replaced_are_ignored(self, reg):
         """A thread that ran past its stop limit ends after the next run has started."""
-        old, new = MagicMock(), MagicMock()
-        reg.run_started("a", old)
-        reg.run_started("a", new)
+        old = _start_run(reg)
+        _start_run(reg)
 
-        reg.run_reported("a", old, AgentStats(ticks=9))
-        reg.run_ended("a", old)
+        old.post(Activity(AgentStats(ticks=9), LAST_RUN))
+        old.close()
 
-        assert (reg.get("a").run, reg.get("a").stats.ticks) == (new, 0)
+        assert (reg.get("a").health, reg.get("a").stats.ticks) == (AgentHealth.HEALTHY, 0)
+
+
+class TestHowARunEnded:
+    """An injected agent's entry says how its latest run ended, unless a stop ended it."""
+
+    @pytest.fixture
+    def reg(self):
+        """A registry with an injected agent "a"."""
+        reg = Registry()
+        reg.register("a", AgentType.INJECTED)
+        return reg
+
+    @pytest.mark.parametrize(
+        ("task", "error"),
+        [
+            (_Task(), None),
+            (_ended(ValueError("no model")), "ValueError: no model"),
+            (_ended(), "the agent's run() has returned"),
+            (_ended(StoppedError("stopped"), cancelled=True), None),
+            (_ended(cancelled=True), None),
+        ],
+        ids=["runs", "failed", "returned", "stopped", "returned-on-its-stop"],
+    )
+    def test_the_error_is_its_task_s(self, reg, task, error):
+        assert reg.get("a").error is None
+
+        reg.run_spawned("a", task)
+
+        assert reg.get("a").error == error
+
+    def test_only_the_latest_run_counts(self, reg):
+        reg.run_spawned("a", _ended(RuntimeError("first")))
+        reg.run_spawned("a", restarted := _Task())
+
+        assert (reg.get("a").task, reg.get("a").error) == (restarted, None)
+
+    def test_a_task_of_no_injected_agent_is_ignored(self, reg):
+        """The hub's own services come by here too."""
+        reg.register("ext", AgentType.EXTERNAL)
+
+        for name in ("ext", "bus"):
+            reg.run_spawned(name, _ended(RuntimeError("not an agent's")))
+
+        assert reg.get("ext").task is None
 
 
 class TestRegistryHeartbeat:

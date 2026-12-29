@@ -6,7 +6,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime
 
 from appinfra.runtime import Chan, ChanClosedError, ChanReply, Runtime, Target
 
@@ -16,17 +17,25 @@ from ..bus.protocol import AgentStats, Request, Response
 from ..mailbox import Client
 
 
+@dataclass(frozen=True)
+class Activity:
+    """What an agent has done so far: its stats, and when it completed its last cycle."""
+
+    stats: AgentStats = field(default_factory=AgentStats)
+    last_run: datetime | None = None
+
+
 @dataclass
 class RunStarted:
     """What a run of agent ``name`` tells the hub once it can be asked, through ``client``.
 
-    ``stats`` brings its stats as they change; it closes as the run ends, or its process dies.
+    ``activity`` brings its activity as it changes; it closes as the run ends, or its process dies.
     The hub answers ``accepted``.
     """
 
     name: str
     client: Client
-    stats: Chan[AgentStats]
+    activity: Chan[Activity]
     accepted: ChanReply[None]
 
 

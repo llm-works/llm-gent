@@ -100,10 +100,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its start fails.
 - Breaking: `Hub.broadcast()` reaches the agents of other programs only, not the hub's own.
 - An injected agent is healthy while it can be asked, not by heartbeats (`Hub.get_insights()` has
-  None as its `last_heartbeat`); one that is not restarted any more stays listed, unhealthy, until
-  it is stopped, and its `error` says how it ended.
+  None as its `last_heartbeat`); one whose run has ended stays listed, unhealthy, until it is
+  restarted or stopped, and its `error` says how it ended.
 - Breaking: an agent with its own `run_once()` calls `_count_cycle()` for each cycle it completes,
-  in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on.
+  in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on, and
+  `Agent.on_cycle()` has a function called with it at each.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
 - A stopped agent has the new hub setting `stop_timeout` (default 30 s) to end; then its process is
