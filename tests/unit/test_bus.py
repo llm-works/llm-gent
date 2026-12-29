@@ -7,7 +7,7 @@ import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
-from appinfra.runtime import Chan
+from appinfra.runtime import Chan, StopSignal
 
 from llm_gent.bus.client import HUB, Client
 from llm_gent.bus.protocol import (
@@ -263,7 +263,7 @@ class TestClientRegisters:
         bus, request = MagicMock(), RegisterRequest(agent_id="y")
 
         with pytest.raises(ValueError, match="client of x cannot register y"):
-            Client("x", bus, Chan(None)).join(request, MagicMock(), Chan(None), 0.01)
+            Client("x", bus, Chan(None)).join(request, MagicMock(), Chan(None), 0.01, StopSignal())
 
         assert bus.mock_calls == []
 

@@ -7,15 +7,18 @@ This package provides the operational infrastructure for running agents:
 - AgentRunner: External agent gateway to the swarm
 - ManagedAgentRunner: Internal runner for hub-managed agents
 - Handler: Protocol for request dispatch callbacks
+- AgentHandler: An Agent as the Handler of an AgentRunner
 """
 
-from .handler import Answer, Handler
+from .answer import Answer
+from .handler import Handler
 from .messages import AgentMessage, AgentResponse, MessageType
-from .runner import AgentRunner, ManagedAgentRunner
+from .runner import AgentHandler, AgentRunner, ManagedAgentRunner
 
 
 __all__ = [
     "Answer",
+    "AgentHandler",
     "AgentRunner",
     "Handler",
     "ManagedAgentRunner",

@@ -29,6 +29,7 @@ Traits provide specific capabilities to agents:
 | `RatingTrait` | Automated LLM-based content evaluation |
 | `TrainingTrait` | Adapter manifest lookup: which memory schema an adapter's data is in |
 | `ToolsTrait` | Tool/function calling support |
+| `BusTrait` | Asking other agents by name, and being asked by them |
 
 ### Lifecycle
 
@@ -77,6 +78,43 @@ For cycle-driven agents (`agent.run_once()`), use `RunnableAgent` — set
 
 See the [README quick start](../README.md#quick-start) or
 `llm_gent/examples/quickstart.py` for a runnable end-to-end example.
+
+### Agents that ask each other
+
+An agent of a hub is on the bus if it has a `BusTrait`: it asks other agents by name, and they can
+ask it. It makes no difference whether they run on the same hub, in another program or on another
+machine. A prompt agent gets the trait from a `bus: {}` section in its config, any other agent from
+`traits: {required: [bus]}` or, in code, `agent.use(BusTrait)`. An agent asks from code of its own;
+its model has no tool for it:
+
+```python
+class Editor(ChatAgent):
+    def ask(self, question, session=None, *, on_step=None):
+        facts = self.require(BusTrait).ask("researcher", question).response
+        return super().ask(f"{question}\n\nKnown facts:\n{facts}", session, on_step=on_step)
+```
+
+`ask` and `ask_stream` are those of the `Hub`. Asking an agent that is busy or not on the bus raises
+`RuntimeError` at once; the `Hub` raises `KeyError` for one it does not know. An agent that is
+stopped while it waits for an answer gets a `StoppedError`. Without the trait, only its hub can ask
+an agent.
+
+An agent answers one request at a time. The next one waits, and its `timeout` runs meanwhile, so
+two agents that ask each other at the same time both wait until it is over.
+
+A program outside the hub has a bus of its own, which its platform is given. There the `AgentRunner`
+puts an agent on the bus, so others can ask it, with a `BusTrait` or without; the trait is what lets
+it ask them:
+
+```python
+services.spawn(bus := ZMQWorkerBus.discover(lg, "http://hub:8080")).wait_ready()
+with PlatformFactory(lg).with_bus(bus.link()).from_config({"llm": llm_config}) as platform:
+    agent = PromptAgentFactory(platform).from_config(config)  # with "chat" and "bus" sections
+    agent.start()
+    runner = AgentRunner(lg, AgentHandler(agent), agent.name, bus)
+    services.spawn(runner).join()  # until the hub stops, or runner.request_shutdown()
+    agent.stop()
+```
 
 ## Flow composition
 

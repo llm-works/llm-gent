@@ -7,6 +7,8 @@ from enum import StrEnum
 
 from .base import BaseTrait, ScopedTrait, Trait, TraitBinding
 from .builtin import (
+    BusBinding,
+    BusTrait,
     CostTrait,
     Directive,
     DirectiveTrait,
@@ -37,6 +39,7 @@ class TraitName(StrEnum):
     Agents can declare required/optional traits using these enum values.
     """
 
+    BUS = "bus"
     COST = "cost"
     DIRECTIVE = "directive"
     MEMORY = "memory"
@@ -50,6 +53,7 @@ class TraitName(StrEnum):
 
 # All trait types available in the platform
 ALL_TRAITS: list[TraitName] = [
+    TraitName.BUS,
     TraitName.COST,
     TraitName.DIRECTIVE,
     TraitName.MEMORY,
@@ -74,6 +78,9 @@ __all__ = [
     # Factory & Registry
     "Factory",
     "Registry",
+    # Bus
+    "BusBinding",
+    "BusTrait",
     # Cost
     "CostTrait",  # cq: keep re-exports .builtin's list
     # Directive/Method

@@ -23,8 +23,11 @@ from appinfra.service import (
     ServiceTask,
 )
 
+from ..bus.client import Link
+from ..core.errors import ConfigError
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
+from ..core.traits.builtin.bus import BusTrait
 from .link import RunStarted
 from .runner import ManagedAgentRunner
 
@@ -83,10 +86,11 @@ class AgentService(Service):
     """Wraps agent creation and execution as an appinfra Service.
 
     ``runs`` is where a run tells the hub that it can be asked, over an Inbox with the limits
-    of ``inbox_config``.
+    of ``inbox_config``. An agent with a ``BusTrait`` joins the bus that ``bus`` leads to.
 
     Lifecycle:
-    - setup(): Create platform, factory, agent, start agent, tell the hub (ready once it knows)
+    - setup(): Create platform, factory, agent, start agent, tell the hub, then join the bus if the
+      agent has a BusTrait (ready after both)
     - run(): Serve the agent through its runner until the service's ``stopping`` signal is set
     - finalize(): Close the Inbox, stop the agent, close the platform
     """
@@ -99,6 +103,7 @@ class AgentService(Service):
         llm_config: Any,
         runs: Chan[RunStarted],
         inbox_config: InboxConfig,
+        bus: Link,
         learn_config: Any | None = None,
         variables: dict[str, str] | None = None,
         factory_module: str = "llm_gent.agents.default",
@@ -109,6 +114,7 @@ class AgentService(Service):
         self._llm_config = llm_config
         self._runs = runs
         self._inbox_config = inbox_config
+        self._bus = bus
         self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
@@ -125,12 +131,12 @@ class AgentService(Service):
         # The run's logger: in a process of its own, the one whose records reach the parent
         self._lg = this_task().lg
         schedule_interval = self._extract_schedule()  # a bad one fails before anything is built
-        self._platform = PlatformFactory(self._lg).from_config(
+        platforms = PlatformFactory(self._lg).with_bus(self._bus)
+        self._platform = platforms.from_config(
             {"llm": self._llm_config or {}, "memory": self._learn_config}
         )
         try:
-            factory = self._load_factory(self._platform)
-            self._agent = factory.create(self._config, variables=self._variables)
+            self._agent = self._create_agent(self._platform)
             self._agent.start()
             self._runner = ManagedAgentRunner(
                 lg=self._lg,
@@ -140,11 +146,28 @@ class AgentService(Service):
                 service=self,
                 schedule_interval=schedule_interval,
             )
-            self._runner.connect()  # ready once the hub knows: it can be asked
+            self._runner.connect()  # the hub can ask it from here on
+            self._join_bus(self._runner)
         except Exception:
             self._release()
             raise
         self._lg.info("agent service setup complete", extra={"agent": self._agent_name})
+
+    def _create_agent(self, platform: Platform) -> Any:
+        """The agent its factory makes of the config; ConfigError if that gives it another name."""
+        agent = self._load_factory(platform).create(self._config, variables=self._variables)
+        if agent.name != self._agent_name:  # another agent's, perhaps: it would be asked as that
+            raise ConfigError(
+                f"agent {self._agent_name} has identity.name {agent.name!r} in its config; "
+                "the two must be the same"
+            )
+        return agent
+
+    def _join_bus(self, runner: ManagedAgentRunner) -> None:
+        """Have others ask the agent too, if it has a BusTrait; it leaves the bus as it stops."""
+        bus = self._agent.get(BusTrait)
+        if bus is not None:
+            bus.join(runner.client(), self.stopping)
 
     def _release(self) -> None:
         """Disconnect the runner, stop the agent (a no-op unless it started, or once

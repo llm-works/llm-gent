@@ -51,6 +51,8 @@ from .core.tools import (
 from .core.tools.factory import Factory as ToolFactory
 from .core.traits import (
     BaseTrait,
+    BusBinding,
+    BusTrait,
     Directive,
     DirectiveTrait,
     HTTPConfig,
@@ -127,6 +129,8 @@ __all__ = [
     "ToolResult",
     # Traits
     "BaseTrait",
+    "BusBinding",
+    "BusTrait",
     "Directive",
     "DirectiveTrait",
     "ManifestNotFoundError",

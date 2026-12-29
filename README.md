@@ -84,6 +84,7 @@ Traits provide specific capabilities to agents:
 | `RatingTrait` | Automated LLM-based content evaluation |
 | `TrainingTrait` | Adapter manifest lookup: which memory schema an adapter's data is in |
 | `ToolsTrait` | Tool/function calling support |
+| `BusTrait` | Asking other agents by name, and being asked by them |
 
 ### Tools
 

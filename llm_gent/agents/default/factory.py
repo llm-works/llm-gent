@@ -144,7 +144,8 @@ class Factory(BaseFactory):
     def _determine_required_traits(self, config: DotDict) -> list[TraitName]:
         """The factory's ``required_traits`` plus the traits the config's sections declare.
 
-        ``directive`` and ``method`` sections attach their traits. Memory tools
+        ``directive`` and ``method`` sections attach their traits, a ``bus`` section,
+        also an empty one, the BusTrait. Memory tools
         (``remember`` / ``recall``) attach a MemoryTrait when the platform has
         memory; without it those tools are skipped, as the tool factory reports.
         A config's ``traits.required`` replaces both.
@@ -152,6 +153,8 @@ class Factory(BaseFactory):
         if "required" in config.get("traits", {}):
             return super()._determine_required_traits(config)
         traits = [name for section, name in _SECTION_TRAITS if config.get(section)]
+        if config.get("bus") is not None:
+            traits.append(TraitName.BUS)
         tools = config.get("tools") or {}
         if self._platform.traits.has(MemoryTrait) and any(t in tools for t in _MEMORY_TOOLS):
             traits.append(TraitName.MEMORY)

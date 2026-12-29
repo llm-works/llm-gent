@@ -3,8 +3,9 @@
 
 """Agent runners for swarm participation.
 
-Three classes:
+Four classes:
     BaseAgentRunner (ABC): Answers requests with a Handler. Not exported.
+    AgentHandler: An Agent as the Handler of its runner, of either kind.
     ManagedAgentRunner: Internal runner for hub-managed agents. Wraps an Agent
         instance the hub asks over its Inbox, adds scheduling (Ticker) and
         agent.run() delegation.
@@ -24,6 +25,7 @@ from appinfra.runtime import (
     Chan,
     ChanReply,
     Inbox,
+    InboxClient,
     InboxConfig,
     Scope,
     StoppedError,
@@ -53,7 +55,8 @@ from ..bus.protocol import (
 )
 from ..bus.transport import HEARTBEAT, ZMQWorkerBus
 from ..core.agent.chat import AskStep, Chat, OnAskStep
-from .handler import Answer, Handler
+from .answer import Answer
+from .handler import Handler
 from .link import RunStarted
 
 
@@ -184,14 +187,15 @@ class BaseAgentRunner(ABC):
 
 
 # =============================================================================
-# ManagedAgentRunner (internal, hub-managed agents)
+# AgentHandler (an agent as a Handler)
 # =============================================================================
 
 
-class _AgentHandler:
-    """Adapts a RunnableAgent instance to the Handler protocol."""
+class AgentHandler:
+    """An agent as the Handler of its runner; whoever makes it starts and stops the agent."""
 
     def __init__(self, agent: RunnableAgent) -> None:
+        """The handler that has ``agent`` answer."""
         self._agent = agent
 
     def on_ask(
@@ -213,6 +217,11 @@ class _AgentHandler:
         pass  # shutdown is handled by the runner's stop event
 
 
+# =============================================================================
+# ManagedAgentRunner (internal, hub-managed agents)
+# =============================================================================
+
+
 class ManagedAgentRunner(BaseAgentRunner):
     """Runner for hub-managed (injected) agents.
 
@@ -232,7 +241,7 @@ class ManagedAgentRunner(BaseAgentRunner):
         service: Service,
         schedule_interval: float | None = None,
     ) -> None:
-        super().__init__(lg=lg, agent_id=agent.name, handler=_AgentHandler(agent))
+        super().__init__(lg=lg, agent_id=agent.name, handler=AgentHandler(agent))
         self._agent = agent
         self._runs = runs
         self._inbox = Inbox(inbox_config)
@@ -264,6 +273,10 @@ class ManagedAgentRunner(BaseAgentRunner):
             return RunStarted(self._agent_id, self._inbox.client(), self._stats, accepted)
 
         self._runs.call(started, stop=self._stop)
+
+    def client(self) -> InboxClient:
+        """A client of the agent's Inbox, for someone else than the hub to ask it."""
+        return self._inbox.client()
 
     def serve(self) -> None:
         """Serve and run the agent until stopped: the service's run.
@@ -448,7 +461,7 @@ class AgentRunner(BaseAgentRunner, Service):
         )
         try:
             self._membership = self._bus.join(
-                request, self._inbox.client(), self._notices, timeout=5.0
+                request, self._inbox.client(), self._notices, timeout=5.0, stop=self._stop
             )
         except Exception as e:
             self._lg.warning(
@@ -477,6 +490,7 @@ class AgentRunner(BaseAgentRunner, Service):
 
         Raises:
             TimeoutError: No response came within ``timeout`` seconds.
+            StoppedError: The caller's task, the runner's in a handler, was stopped meanwhile.
             ChanClosedError: The bus has stopped.
         """
         return self._bus.submit(to_agent, message, timeout)

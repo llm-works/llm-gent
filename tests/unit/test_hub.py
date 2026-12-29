@@ -32,7 +32,7 @@ from llm_gent.core.agent import AskStep
 from llm_gent.hub import Hub, HubConfig
 from llm_gent.hub.heartbeat import HeartbeatService
 from llm_gent.hub.registry import AgentHealth, AgentType
-from llm_gent.runtime.handler import Answer
+from llm_gent.runtime import Answer
 
 
 pytestmark = pytest.mark.unit
@@ -103,13 +103,12 @@ class TestHubRequestHandling:
 
         assert len(_notices(hub)) == 1
 
-    @pytest.mark.parametrize("peer", [b"id1", None], ids=["other program", "this program"])
-    def test_nobody_gets_an_injected_agents_name(self, hub, peer):
+    def test_no_other_program_gets_an_injected_agents_name(self, hub):
         """Nor while its start or its stop is under way, and it has no entry."""
         hub._injected["agent-1"] = object()
         req = RegisterRequest(agent_id="agent-1", capabilities=["other"])
 
-        resp = hub._handle_bus_request(req, peer)
+        resp = hub._handle_bus_request(req, b"id1")
 
         assert (resp.success, resp.error) == (False, "agent name agent-1 is taken")
         assert hub.registry.get("agent-1") is None
@@ -150,6 +149,58 @@ class TestHubRequestHandling:
         req.id = "test-id"
         resp = hub._handle_bus_request(req, "id1")
         assert resp.success is False
+
+
+class TestOwnAgentsOnTheBus:
+    """An injected agent joins and leaves the bus from this program: it has no peer."""
+
+    @pytest.fixture
+    def joined(self, hub):
+        """An injected agent that has joined."""
+        hub.registry.register("a", AgentType.INJECTED)
+        hub._injected["a"] = object()
+        assert hub._handle_bus_request(RegisterRequest(agent_id="a"), None).success
+        return hub
+
+    def test_other_programs_are_told_once_it_joins(self, joined):
+        assert _notices(joined) == [AgentJoined(agent_id="a", agent_type="injected")]
+
+    def test_its_next_run_joining_before_the_last_has_left_is_no_news(self, joined):
+        assert joined._handle_bus_request(RegisterRequest(agent_id="a"), None).success
+
+        assert len(_notices(joined)) == 1
+
+    def test_its_entry_stays_as_it_leaves(self, joined):
+        """A restart may follow: the hub alone takes its agents off the registry."""
+        joined._handle_bus_request(UnregisterRequest(agent_id="a"), None)
+
+        assert joined.registry.get("a") is not None
+        assert _notices(joined)[1:] == [AgentLeft(agent_id="a", reason="shutdown")]
+
+    @pytest.mark.parametrize("known", [False, True], ids=["unknown", "another program's"])
+    def test_an_agent_that_is_not_injected_is_refused(self, hub, known):
+        if known:
+            hub.registry.register("x", AgentType.EXTERNAL)
+
+        response = hub._handle_bus_request(RegisterRequest(agent_id="x"), None)
+
+        assert (response.success, response.error) == (False, "agent x is not one of the hub's")
+        assert _notices(hub) == []
+
+    def test_one_that_has_not_left_by_its_stop_is_taken_off(self, joined):
+        """Its thread runs on past the limit: others would still ask it."""
+        joined.stop_agent("a")
+
+        joined._bus.forget.assert_called_once_with(joined._bus.holder.return_value)
+        assert _notices(joined)[1:] == [AgentLeft(agent_id="a", reason="shutdown")]
+
+    def test_one_that_has_left_is_not_told_of_twice(self, joined):
+        joined._handle_bus_request(UnregisterRequest(agent_id="a"), None)
+
+        joined.stop_agent("a")
+
+        joined._bus.forget.assert_not_called()
+        assert len(_notices(joined)) == 2
 
 
 class TestHubHeartbeat:
