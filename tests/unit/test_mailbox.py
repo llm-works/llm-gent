@@ -117,7 +117,7 @@ async def test_an_answer_may_take_longer_than_a_request_to_be_accepted():
         await asyncio.wait_for(limit.over.wait(), 10.0)
 
         await asked.answer.asend(Outcome("late", None))
-        assert await asking == "late"
+        assert await asyncio.wait_for(asking, 10.0) == "late"
 
 
 class TestAnnounce:

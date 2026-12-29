@@ -59,8 +59,8 @@ serve API) they travel as a `kwargs` dict.
 
 `ask(question, session, on_step=...)` reports the ask's steps while it runs (an `AskStep` per
 model call answering the question). `Hub.ask_stream` yields them, then the answer; the serve API
-streams them as server-sent events from `POST /agents/{name}/ask/stream`. The agent waits while 100
-steps are unread.
+streams them as server-sent events from `POST /agents/{name}/ask/stream`. Asked by its own hub, an
+agent waits while 100 steps are unread; over the bus, more are buffered.
 
 Every ask runs in a session: one conversation, under an id the agent issues.
 Asking without `session` opens a new one; the answer's `session` continues it.

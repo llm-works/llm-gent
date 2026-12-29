@@ -19,8 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llm_gent.core.Run`, a handle on one execution (await it, `halt()` it, check `done`).
 - Streamed asks: `ask(..., on_step=)` reports each model call answering the question as an
   `AskStep`; `Hub.ask_stream` yields the steps, then the answer, and
-  `POST /agents/{name}/ask/stream` sends them as server-sent events. The agent waits while 100
-  steps are unread.
+  `POST /agents/{name}/ask/stream` sends them as server-sent events. Asked by its own hub, an
+  agent waits while 100 steps are unread; over the bus, more are buffered.
 - `BusTrait`: a prompt agent with a `bus: {}` section, or any after `agent.use(BusTrait)`, asks
   other agents by name (`agent.require(BusTrait).ask(...)`, `ask_stream`) and can be asked by them,
   also in other programs. A platform has the trait from `PlatformFactory.with_bus(bus.link())`, a
@@ -164,7 +164,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An agent is busy while 100 requests wait for it, the hub's and those over the bus together. The
   hub tries again until the ask's `timeout` is over; a request over the bus fails at once and says
   so. `HubConfig.mailbox` and, for an `AgentRunner`, its `mailbox_config` set the limit.
-- An agent does not start on a request whose caller has given up, also one in another program.
+- An agent does not start on a request whose caller has given up, also one in another program. If it
+  is at work on it, `this_task().stop` is set.
 - Breaking: `AgentRunner.relay()` returns the other agent's own response; `RelayRequest` and
   `RelayResponse` are removed.
 - Breaking: join and leave notices go out on the topic `membership`, for other programs, no longer
