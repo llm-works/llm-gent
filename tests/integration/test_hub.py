@@ -3,6 +3,7 @@
 
 """Integration tests for the Hub with real ZMQ bus."""
 
+import asyncio
 import contextlib
 import os
 import queue
@@ -32,6 +33,7 @@ from llm_gent.bus.protocol import (
     AgentLeft,
     AgentStats,
     AskRequest,
+    AskResponse,
     HeartbeatResponse,
     ShutdownNotice,
 )
@@ -44,7 +46,7 @@ from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
 from llm_gent.runtime import AgentHandler, AgentRunner, Answer
 from llm_gent.runtime.link import RunStarted
 from llm_gent.runtime.server import AgentServerConfig
-from llm_gent.runtime.service import spawn_agent
+from llm_gent.runtime.service import spawn_agent, stop_agent
 from tests.integration._agents import BusAgent
 from tests.integration._ports import (
     coordinator_config,
@@ -261,6 +263,15 @@ class _Returns(_Echo):
         """Nothing to do."""
 
 
+class _RunsOn(_Echo):
+    """An agent whose own loop goes on past its stop, until it is released."""
+
+    released = threading.Event()
+
+    def run(self) -> None:
+        self.released.wait(30.0)
+
+
 class _FailsOnItsStop(Agent):
     """An agent whose own loop raises once it is told to stop."""
 
@@ -289,6 +300,7 @@ class Factory(DefaultFactory):
             "scheduled_cycles": _Cycles,
             "own_cycles": _OwnCycles,
             "returns": _Returns,
+            "runs_on": _RunsOn,
             "bus": _Passes,
             "echo": _Echo,
         }
@@ -318,6 +330,19 @@ class TestAsks:
 
         with pytest.raises(KeyError, match="Agent not found: a"):
             hub.ask("a", "hello")
+
+
+def test_an_agent_whose_config_names_another_is_not_started(hub):
+    """It would be asked in the other's place."""
+    entry = hub.start_agent("b", _echo_config("b", "thread"))
+    run = entry.run
+
+    with pytest.raises(NotReadyError):
+        hub.start_agent("a", _echo_config("b", "thread"))
+
+    assert hub.registry.get("a") is None
+    assert entry.run is run
+    assert hub.ask("b", "hello", timeout=20.0).response == "b: hello"
 
 
 def test_an_agent_whose_process_was_killed_is_asked_again_once_restarted(hub):
@@ -465,7 +490,7 @@ class TestAgentsWithABusTrait:
     def start(self, hub, program, program_services, test_logger):
         """Starts agent ``name`` ``where``: as the hub's, on a thread or in a process, or there."""
         factory = PlatformFactory(test_logger).with_bus(program.link())
-        with factory.from_config({}) as platform:
+        with factory.from_config({}) as platform, contextlib.ExitStack() as stops:
 
             def started(name: str, where: str) -> None:
                 config = _echo_config(name, where)
@@ -474,8 +499,10 @@ class TestAgentsWithABusTrait:
                     hub.start_agent(name, config)
                     return
                 agent = Factory(platform).create(config)
+                stops.callback(agent.stop)
                 agent.start()
                 runner = AgentRunner(test_logger, AgentHandler(agent), name, program)
+                stops.callback(stop_agent, program_services, name, 5.0)  # before the agent's stop
                 program_services.spawn(runner).wait_ready()
 
             yield started
@@ -508,6 +535,38 @@ class TestAgentsWithABusTrait:
 
         with pytest.raises(RuntimeError, match=f"agent {asked} is not on the bus"):
             hub.ask("a", f"{asked}: hi", timeout=20.0)
+
+    def test_one_is_stopped_while_it_waits_for_an_answer(self, threads, hub, program, start):
+        """Its process exits 0: it ends by itself, and is not killed at the limit."""
+        hub._config.stop_timeout = 3.0  # less than it waits for the answer
+        silent = BusAgent(program, "b").join()
+        start("a", "process")
+        task = hub._services.current("a", timeout=5.0)
+        asked = threads.submit(hub.ask, "a", "b: hi", timeout=20.0)
+        silent.inbox.recv(5.0)
+
+        hub.stop_agent("a")
+
+        assert task.process.detail().exitcode == 0
+        with pytest.raises(RuntimeError):
+            asked.result(timeout=5.0)
+
+    def test_one_that_runs_on_past_its_stop_is_off_the_bus(self, hub, program):
+        hub._config.stop_timeout = 0.05
+        _RunsOn.released.clear()
+        config = _echo_config("a", "thread") | {"runs_on": True, "bus": {}}
+        hub.start_agent("a", DotDict(config))
+        client = program.client("b")
+
+        def asked() -> str | None:
+            return client.submit("a", AskRequest(question="hi"), 5.0).error
+
+        try:
+            assert asked() is None  # it is in its loop: a stop before skips that
+            hub.stop_agent("a")
+            send_until(lambda: None, holds(lambda: asked() == "agent a is not on the bus"))
+        finally:
+            _RunsOn.released.set()
 
     def test_other_programs_are_told_who_joins_and_leaves(self, hub, notices, start):
         start("a", "process")
@@ -542,7 +601,7 @@ def threads():
 
 @pytest.mark.parametrize("execution", ["thread", "process"])
 def test_a_stop_ends_a_start_that_waits(threads, hub, execution):
-    config = _agent_config(execution) | {"module": __name__, "never_starts": True}
+    config = _echo_config("a", execution) | {"never_starts": True}
     start = threads.submit(hub.start_agent, "a", DotDict(config))
     send_until(lambda: None, holds(lambda: hub.registry.get("a") is not None))
 
@@ -554,6 +613,26 @@ def test_a_stop_ends_a_start_that_waits(threads, hub, execution):
     assert hub._injected == {}
 
 
+def test_a_hub_stop_ends_a_join_that_waits(threads, hub, monkeypatch):
+    """The agent's process exits 0: it ends by itself, and is not killed at the limit."""
+
+    async def never(name: str, peer: bytes | None) -> bool:
+        return await asyncio.Event().wait()
+
+    monkeypatch.setattr(hub.bus, "_taken", never)  # what the bus finds out before it answers
+    hub._config.stop_timeout = 3.0
+    config = _echo_config("a", "process") | {"bus": {}}
+    start = threads.submit(hub.start_agent, "a", DotDict(config))
+    send_until(lambda: None, holds(lambda: hub.bus._joining["a"] == 1), timeout=20.0)
+    task = hub._services.current("a", timeout=5.0)
+
+    hub.stop()
+
+    assert task.process.detail().exitcode == 0
+    with pytest.raises(NotReadyError):
+        start.result(10.0)
+
+
 class TestOverlappingStartsAndStops:
     """Two threads start and stop "a": after that it is the hub's agent, or not there at all.
 
@@ -562,6 +641,11 @@ class TestOverlappingStartsAndStops:
 
     REPEATS = 20
 
+    @pytest.fixture(params=[{}, {"bus": {}}], ids=["off the bus", "on the bus"])
+    def config(self, request):
+        """The config of "a", with a BusTrait or without one."""
+        return _echo_config("a", "thread") | request.param
+
     def _check(self, hub: Hub) -> None:
         """If "a" is there, it answers, and its stop ends its service."""
         if hub.registry.get("a") is not None:
@@ -569,20 +653,48 @@ class TestOverlappingStartsAndStops:
             hub.stop_agent("a")
         assert hub._services.current("a", timeout=5.0) is None
 
-    def test_a_restart_while_the_first_start_waits(self, threads, hub):
+    def test_a_restart_while_the_first_start_waits(self, threads, hub, config):
         for _ in range(self.REPEATS):
-            first = threads.submit(hub.start_agent, "a", _echo_config("a", "thread"))
+            first = threads.submit(hub.start_agent, "a", DotDict(config))
             while hub.registry.get("a") is None and not first.done():
                 pass  # it has yet to begin
 
             hub.stop_agent("a")
-            hub.start_agent("a", _echo_config("a", "thread"))
+            hub.start_agent("a", DotDict(config))
 
             first.exception(10.0)  # it has ended, whether it was ready before the stop or not
             assert hub.registry.get("a") is not None
             self._check(hub)
+        send_until(lambda: None, holds(lambda: not hub._on_bus))
 
-    def test_two_stops_then_a_restart(self, threads, hub, monkeypatch):
+    @staticmethod
+    def _next_a(program: ZMQWorkerBus) -> BusAgent:
+        """Agent "a" of the other program, once it is let on the bus."""
+        joined: list[BusAgent] = []
+
+        def join() -> None:
+            with contextlib.suppress(RuntimeError):  # refused, until the hub's has stopped
+                joined.append(BusAgent(program, "a").join())
+
+        send_until(join, lambda _: bool(joined))
+        return joined[0]
+
+    def test_another_program_takes_its_name_as_it_stops(self, threads, hub, program):
+        """What is left of the stopped agent does not touch the one that has the name next."""
+        for _ in range(self.REPEATS):
+            hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"bus": {}}))
+            joining = threads.submit(self._next_a, program)
+            hub.stop_agent("a")
+            other = joining.result(10.0)
+
+            asked = threads.submit(hub.ask, "a", "hi", timeout=10.0)
+            key, request = other.inbox.recv(10.0)
+            other.inbox.reply(key, AskResponse(id=request.id, response="its own", session="s"))
+            assert asked.result(10.0).response == "its own"
+            assert hub.registry.get("a").agent_type is AgentType.EXTERNAL
+            other.leave()
+
+    def test_two_stops_then_a_restart(self, threads, hub, config, monkeypatch):
         """Both stops are called before the restart, so its agent stays."""
         both, turn = threading.Barrier(2), hub._turn
 
@@ -591,17 +703,18 @@ class TestOverlappingStartsAndStops:
             return turn(name)
 
         for _ in range(self.REPEATS):
-            hub.start_agent("a", _echo_config("a", "thread"))
+            hub.start_agent("a", DotDict(config))
 
             with monkeypatch.context() as patched:
                 patched.setattr(hub, "_turn", together)
                 second = threads.submit(hub.stop_agent, "a")
                 hub.stop_agent("a")
-            hub.start_agent("a", _echo_config("a", "thread"))
+            hub.start_agent("a", DotDict(config))
 
             second.result(10.0)
             assert hub.registry.get("a") is not None
             self._check(hub)
+        send_until(lambda: None, holds(lambda: not hub._on_bus))
 
 
 class TestInjectedAgentService:

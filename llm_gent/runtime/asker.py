@@ -11,7 +11,7 @@ from typing import Any
 
 from ..bus.protocol import AskProgress, AskRequest, Request, Response
 from ..core.agent.chat import AskStep
-from .handler import Answer, answer
+from .answer import Answer, answer
 
 
 class Asker(ABC):
@@ -41,8 +41,10 @@ class Asker(ABC):
         :meth:`forward` does, and:
 
         Raises:
-            RuntimeError: The agent's response is a failure or no answer, it is not there, stops
-                before it answers, or is busy.
+            KeyError: Asked through the ``Hub``: it knows no agent of that name.
+            RuntimeError: The agent's response is a failure or no answer, it is not on the bus,
+                stops before it answers, or is busy (``HubConfig.inbox`` sets when, for an
+                ``AgentRunner`` its ``inbox_config``).
             TimeoutError: No response came within ``timeout`` seconds.
             ChanClosedError: The bus the agent is on has stopped.
         """

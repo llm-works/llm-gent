@@ -10,7 +10,7 @@ from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from typing import Any
 
-from appinfra.runtime import Chan, ChanClosedError, InboxClient, StopSignal
+from appinfra.runtime import Chan, ChanClosedError, InboxClient, StopSignal, this_task
 
 from .protocol import Message, RegisterRequest, Request, Response, UnregisterRequest
 
@@ -58,6 +58,14 @@ def no_answer(name: str, inbox: InboxClient, error: RuntimeError) -> str:
     """Why asking agent ``name`` through ``inbox`` raised ``error``: it is busy if that is full."""
     busy = inbox.pending_count >= inbox.config.max_pending
     return f"agent {name} {'is busy' if busy else 'did not answer'}: {error}"
+
+
+def _callers_stop() -> StopSignal | None:
+    """The stop of the task this is called in; None outside of one."""
+    try:
+        return this_task().stop
+    except RuntimeError:
+        return None
 
 
 class Membership:
@@ -119,6 +127,7 @@ class Client:
 
         Raises:
             TimeoutError: No response came within ``timeout`` seconds.
+            StoppedError: The caller's task was stopped meanwhile.
             ChanClosedError: The bus has stopped.
         """
         *_, response = self.stream(to, request, timeout)
@@ -128,7 +137,7 @@ class Client:
         """As :meth:`submit`, yielding each chunk of the reply; ``timeout`` bounds each wait."""
         if isinstance(request, RegisterRequest | UnregisterRequest):
             raise ValueError("an agent registers with join(), and unregisters as it leaves")
-        return self._reply(Call(self.name, to, request), timeout, None)
+        return self._reply(Call(self.name, to, request), timeout, _callers_stop())
 
     def _reply(self, call: Call, timeout: float, stop: StopSignal | None) -> Generator[Response]:
         """Send ``call`` to the bus, and yield its reply; the bus knows once this is closed."""

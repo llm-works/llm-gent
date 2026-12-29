@@ -38,7 +38,7 @@ from llm_gent.bus.protocol import (
 )
 from llm_gent.bus.transport import HEARTBEAT
 from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
-from llm_gent.runtime.handler import Answer, Handler
+from llm_gent.runtime import Answer, Handler
 from llm_gent.runtime.runner import AgentHandler, AgentRunner, ManagedAgentRunner
 
 

@@ -24,6 +24,7 @@ from appinfra.service import (
 )
 
 from ..bus.client import Link
+from ..core.errors import ConfigError
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
 from ..core.traits.builtin.bus import BusTrait
@@ -88,8 +89,8 @@ class AgentService(Service):
     of ``inbox_config``. An agent with a ``BusTrait`` joins the bus that ``bus`` leads to.
 
     Lifecycle:
-    - setup(): Create platform, factory, agent, start agent, tell the hub (ready once it knows),
-      join the bus
+    - setup(): Create platform, factory, agent, start agent, tell the hub, then join the bus if the
+      agent has a BusTrait (ready after both)
     - run(): Serve the agent through its runner until the service's ``stopping`` signal is set
     - finalize(): Close the Inbox, stop the agent, close the platform
     """
@@ -135,8 +136,7 @@ class AgentService(Service):
             {"llm": self._llm_config or {}, "memory": self._learn_config}
         )
         try:
-            factory = self._load_factory(self._platform)
-            self._agent = factory.create(self._config, variables=self._variables)
+            self._agent = self._create_agent(self._platform)
             self._agent.start()
             self._runner = ManagedAgentRunner(
                 lg=self._lg,
@@ -152,6 +152,16 @@ class AgentService(Service):
             self._release()
             raise
         self._lg.info("agent service setup complete", extra={"agent": self._agent_name})
+
+    def _create_agent(self, platform: Platform) -> Any:
+        """The agent its factory makes of the config; ConfigError if that gives it another name."""
+        agent = self._load_factory(platform).create(self._config, variables=self._variables)
+        if agent.name != self._agent_name:  # another agent's, perhaps: it would be asked as that
+            raise ConfigError(
+                f"agent {self._agent_name} has identity.name {agent.name!r} in its config; "
+                "the two must be the same"
+            )
+        return agent
 
     def _join_bus(self, runner: ManagedAgentRunner) -> None:
         """Have others ask the agent too, if it has a BusTrait; it leaves the bus as it stops."""

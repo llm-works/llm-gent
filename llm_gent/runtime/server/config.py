@@ -137,9 +137,11 @@ class AgentConfigYAML(BaseModel):
     Without it the agent has no chat."""
 
     bus: dict[str, Any] | None = None
-    """The agent is on the bus: it can ask other agents by name, and they can ask it.
+    """A prompt agent is on the bus: other agents can ask it by name.
 
-    The section has no settings yet: ``bus: {}``. Without it only the hub can ask the agent."""
+    To ask them takes code of its own, with ``agent.require(BusTrait)``; its model has no tool
+    for it. The section has no settings yet: ``bus: {}``. Any other agent, and one with a
+    ``traits.required``, lists ``bus`` there. Without either only the hub can ask the agent."""
 
     events: dict[str, EventHandlerConfig] = {}
     """Event handlers keyed by event name (schedule, question)."""

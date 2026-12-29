@@ -81,10 +81,11 @@ See the [README quick start](../README.md#quick-start) or
 
 ### Agents that ask each other
 
-An agent with a `BusTrait` is on the bus: it asks other agents by name, and they can ask it. It
-makes no difference whether they run on the same hub, in another program or on another machine.
-A prompt agent gets the trait from a `bus: {}` section in its config, any other agent from
-`traits: {required: [bus]}` or, in code, `agent.use(BusTrait)`:
+An agent of a hub is on the bus if it has a `BusTrait`: it asks other agents by name, and they can
+ask it. It makes no difference whether they run on the same hub, in another program or on another
+machine. A prompt agent gets the trait from a `bus: {}` section in its config, any other agent from
+`traits: {required: [bus]}` or, in code, `agent.use(BusTrait)`. An agent asks from code of its own;
+its model has no tool for it:
 
 ```python
 class Editor(ChatAgent):
@@ -93,13 +94,17 @@ class Editor(ChatAgent):
         return super().ask(f"{question}\n\nKnown facts:\n{facts}", session, on_step=on_step)
 ```
 
-`ask` and `ask_stream` are those of the `Hub`. Asking an agent that is unknown, busy or not on the
-bus raises `RuntimeError` at once. Without the trait, only the hub an agent runs on can ask it.
+`ask` and `ask_stream` are those of the `Hub`. Asking an agent that is busy or not on the bus raises
+`RuntimeError` at once; the `Hub` raises `KeyError` for one it does not know. An agent that is
+stopped while it waits for an answer gets a `StoppedError`. Without the trait, only its hub can ask
+an agent.
 
 An agent answers one request at a time. The next one waits, and its `timeout` runs meanwhile, so
 two agents that ask each other at the same time both wait until it is over.
 
-A program outside the hub has a bus of its own, which its platform is given:
+A program outside the hub has a bus of its own, which its platform is given. There the `AgentRunner`
+puts an agent on the bus, so others can ask it, with a `BusTrait` or without; the trait is what lets
+it ask them:
 
 ```python
 services.spawn(bus := ZMQWorkerBus.discover(lg, "http://hub:8080")).wait_ready()

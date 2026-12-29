@@ -10,7 +10,8 @@ This package provides the operational infrastructure for running agents:
 - AgentHandler: An Agent as the Handler of an AgentRunner
 """
 
-from .handler import Answer, Handler
+from .answer import Answer
+from .handler import Handler
 from .messages import AgentMessage, AgentResponse, MessageType
 from .runner import AgentHandler, AgentRunner, ManagedAgentRunner
 

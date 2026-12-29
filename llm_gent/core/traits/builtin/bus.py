@@ -28,8 +28,9 @@ _LEAVE_SECS = 2.0
 class BusTrait:
     """The bus of the platform's program, for its agents.
 
-    A :class:`ScopedTrait`: an agent holds its own :class:`BusBinding`. One without it is not on
-    the bus: it asks nobody, and only the hub it runs on can ask it.
+    A :class:`ScopedTrait`: an agent holds its own :class:`BusBinding`. An agent of a hub without
+    it is not on the bus: it asks nobody, and only its hub can ask it. In another program, the
+    agent's ``AgentRunner`` puts it on the bus either way, and the trait lets it ask others.
 
     Example:
         agent.use(BusTrait)
@@ -85,5 +86,9 @@ class BusBinding(Asker):
         self._lg.info("agent joined the bus", extra={"agent": name})
 
     def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:
-        """As :meth:`Asker.forward`; fails at once if agent ``name`` is not on the bus."""
+        """As :meth:`Asker.forward`; fails at once if agent ``name`` is not on the bus.
+
+        Raises:
+            StoppedError: The task this is called in, the agent's, was stopped meanwhile.
+        """
         return self._client.stream(name, request, timeout)

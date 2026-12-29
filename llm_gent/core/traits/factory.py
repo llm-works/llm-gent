@@ -14,8 +14,9 @@ reaches the platform's router (``platform.llm``, ``Platform.saia``).
 
 A trait the platform holds (``platform.traits``) is not built here: an agent
 holds a binding of a scoped one (``ScopedTrait.bind``: ``MemoryTrait``,
-``RatingTrait``) and reaches a shared one directly (``TrainingTrait``). This
-factory builds the traits an agent still builds and holds itself.
+``RatingTrait``, ``BusTrait``) and reaches a shared one directly
+(``TrainingTrait``). This factory builds the traits an agent still builds and
+holds itself.
 """
 
 from __future__ import annotations

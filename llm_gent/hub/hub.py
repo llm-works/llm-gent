@@ -66,6 +66,7 @@ class HubConfig:
     bus: CoordinatorBusConfig = field(default_factory=CoordinatorBusConfig)
     # Limits of each injected agent's Inbox: with max_pending requests unanswered, by default 100,
     # it is busy and one more fails; a streamed answer waits while max_unread bytes are unread.
+    # The hub's own requests and those over the bus, to one with a BusTrait, count separately.
     # response_timeout has no effect: every call of the hub has a timeout of its own
     inbox: InboxConfig = field(default_factory=InboxConfig)
     dead_timeout: float = 90.0

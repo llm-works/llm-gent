@@ -32,7 +32,7 @@ from llm_gent.core.agent import AskStep
 from llm_gent.hub import Hub, HubConfig
 from llm_gent.hub.heartbeat import HeartbeatService
 from llm_gent.hub.registry import AgentHealth, AgentType
-from llm_gent.runtime.handler import Answer
+from llm_gent.runtime import Answer
 
 
 pytestmark = pytest.mark.unit

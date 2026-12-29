@@ -3,8 +3,9 @@
 
 """Agent runners for swarm participation.
 
-Three classes:
+Four classes:
     BaseAgentRunner (ABC): Answers requests with a Handler. Not exported.
+    AgentHandler: An Agent as the Handler of its runner, of either kind.
     ManagedAgentRunner: Internal runner for hub-managed agents. Wraps an Agent
         instance the hub asks over its Inbox, adds scheduling (Ticker) and
         agent.run() delegation.
@@ -54,7 +55,8 @@ from ..bus.protocol import (
 )
 from ..bus.transport import HEARTBEAT, ZMQWorkerBus
 from ..core.agent.chat import AskStep, Chat, OnAskStep
-from .handler import Answer, Handler
+from .answer import Answer
+from .handler import Handler
 from .link import RunStarted
 
 
@@ -185,7 +187,7 @@ class BaseAgentRunner(ABC):
 
 
 # =============================================================================
-# ManagedAgentRunner (internal, hub-managed agents)
+# AgentHandler (an agent as a Handler)
 # =============================================================================
 
 
@@ -213,6 +215,11 @@ class AgentHandler:
 
     def on_shutdown(self) -> None:
         pass  # shutdown is handled by the runner's stop event
+
+
+# =============================================================================
+# ManagedAgentRunner (internal, hub-managed agents)
+# =============================================================================
 
 
 class ManagedAgentRunner(BaseAgentRunner):
@@ -483,6 +490,7 @@ class AgentRunner(BaseAgentRunner, Service):
 
         Raises:
             TimeoutError: No response came within ``timeout`` seconds.
+            StoppedError: The caller's task, the runner's in a handler, was stopped meanwhile.
             ChanClosedError: The bus has stopped.
         """
         return self._bus.submit(to_agent, message, timeout)

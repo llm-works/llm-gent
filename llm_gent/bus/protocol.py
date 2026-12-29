@@ -359,7 +359,11 @@ class AgentLeft(Message):
     message_type: ClassVar[str] = "agent_left"
 
     agent_id: str
-    reason: str = "voluntary"  # voluntary | dead | shutdown
+    # voluntary: an agent of another program has unregistered itself
+    # dead: such an agent's heartbeats have stopped
+    # shutdown: the hub has stopped the agent, or a run of the hub's own agent has ended; if that
+    #   one is restarted, an AgentJoined follows
+    reason: str = "voluntary"
 
 
 # -- Requests between programs --
