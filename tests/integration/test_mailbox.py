@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 from appinfra.log import Logger
+from appinfra.rate_limit import Backoff
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
@@ -403,6 +404,30 @@ class TestLeaving:
         with _warnings(test_logger) as logged:
             _lead(rt, script)
         assert len(logged) == 0  # the runtime warns of a task it had to end by force
+
+    @pytest.mark.parametrize("end", ["cancel", "kill"])
+    def test_an_asker_that_backs_off_is_told_at_once(self, rt, target, end):
+        refused = asyncio.Event()
+
+        def next_delay(_: Backoff) -> float:
+            refused.set()
+            return 3600.0
+
+        async def script(lead: _Lead) -> None:
+            helper = await lead.helper(target, config=Config(capacity=0))
+            at_work = await lead.asked(helper.client, "a")
+            await lead.events.arecv(LIMIT)
+            late = asyncio.create_task(helper.client.ask(lead.job("b")))
+            await asyncio.wait_for(refused.wait(), LIMIT)
+
+            getattr(helper.task, end)()
+
+            for ask in (at_work, late):
+                with pytest.raises(GoneError):
+                    await asyncio.wait_for(ask, LIMIT)
+
+        with patch.object(Backoff, "next_delay", next_delay):
+            _lead(rt, script)
 
     def test_every_asker_is_told_before_a_thread_at_work_returns(self, rt):
         async def script(lead: _Lead) -> None:

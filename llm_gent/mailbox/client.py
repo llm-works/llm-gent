@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Iterable
 from typing import Any
 
@@ -43,7 +44,15 @@ class Client:
             try:
                 return await self.try_ask(content)
             except FullError:
-                await asyncio.sleep(backoff.next_delay())
+                await self._back_off(backoff.next_delay())
+
+    async def _back_off(self, delay: float) -> None:
+        """Wait ``delay`` seconds; raises GoneError once the mailbox is closed."""
+        try:
+            with contextlib.suppress(TimeoutError):
+                await self._opened.arecv(delay)  # nothing is sent on it: it only closes
+        except ChanClosedError as e:
+            raise GoneError("the mailbox is closed") from e
 
     async def try_ask(self, content: Any) -> Any:
         """Have a request answered, unless the mailbox is full.
