@@ -21,7 +21,7 @@ class GoneError(RuntimeError):
 
 
 class FailedError(RuntimeError):
-    """The request was worked on, and failed."""
+    """No answer: the work failed or did not start, or its answer could not be sent."""
 
 
 @dataclass(frozen=True)

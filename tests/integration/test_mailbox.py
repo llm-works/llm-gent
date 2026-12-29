@@ -5,6 +5,7 @@
 
 import asyncio
 import contextlib
+import math
 import os
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
@@ -369,6 +370,23 @@ class TestLeaving:
         with _warnings(test_logger) as logged:
             _lead(rt, script)
         assert len(logged) == 0  # the runtime warns of a task it had to end by force
+
+    def test_every_asker_is_told_before_a_thread_at_work_returns(self, rt):
+        async def script(lead: _Lead) -> None:
+            helper = await lead.helper(Target.LOCAL, _work_through_a_stop)
+            asks = [await lead.asked(helper.client, name) for name in "ab"]
+            await lead.events.arecv(LIMIT)
+
+            helper.task.cancel(math.inf)
+
+            for ask in asks:
+                with pytest.raises(GoneError):
+                    await asyncio.wait_for(ask, LIMIT)
+            assert helper.task.state is TaskState.STOPPING
+            lead.go.close()
+            assert await helper.task.ajoin(LIMIT)
+
+        _lead(rt, script)
 
     def test_helpers_stop_with_their_lead(self, rt, target):
         helpers = []
