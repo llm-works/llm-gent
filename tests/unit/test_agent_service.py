@@ -5,12 +5,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 import types
-from unittest.mock import MagicMock, call, patch
+from collections.abc import Callable
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import StopSignal, Target
+from appinfra.runtime import FlatTimeout, StopSignal, Target
 from appinfra.service import DuplicateServiceError
 
 from llm_gent.core.traits import BusTrait
@@ -22,8 +26,16 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture(autouse=True)
 def task_lg():
-    """The logger of the task a run is in: setup() takes it, as from a running service's task."""
+    """The logger of the task a run is in: setup() takes it, as from a running service's task.
+
+    The task calls a function where it is, not on a thread.
+    """
+
+    async def call(fn: Callable[..., Any], *args: Any) -> Any:
+        return fn(*args)
+
     with patch("llm_gent.runtime.service.this_task") as this_task:
+        this_task.return_value.call = call
         yield this_task.return_value.lg
 
 
@@ -50,7 +62,7 @@ def llm_config():
 @pytest.fixture
 def link():
     """What the service is given for its hub to reach the agent."""
-    return {"runs": MagicMock(), "inbox_config": MagicMock(), "bus": MagicMock()}
+    return {"runs": MagicMock(), "mailbox_config": MagicMock(), "bus": MagicMock()}
 
 
 def _on_the_bus(platform_factory: MagicMock) -> MagicMock:
@@ -98,7 +110,7 @@ class TestInit:
         assert svc._agent_name == "my-agent"
         assert svc._config is cfg
         assert svc._llm_config is llm_config
-        assert (svc._runs, svc._inbox_config) == (link["runs"], link["inbox_config"])
+        assert (svc._runs, svc._mailbox_config) == (link["runs"], link["mailbox_config"])
         assert svc._learn_config == "lc"
         assert svc._variables == {"v": "1"}
         assert svc._factory_module == "my.module"
@@ -139,7 +151,7 @@ class TestSetup:
         mock_factory.create.return_value = mock_agent
         mock_load_factory.return_value = mock_factory
 
-        service.setup()
+        asyncio.run(service.setup())
 
         mock_platform_factory.assert_called_once_with(service._lg)
         assert mock_runner_cls.call_args.kwargs["lg"] is service._lg
@@ -161,7 +173,7 @@ class TestSetup:
         """In a process of its own, only the task's logger reaches the parent's handlers."""
         _named(mock_load_factory.return_value.create.return_value, service)
 
-        service.setup()
+        asyncio.run(service.setup())
 
         assert service.lg is task_lg
         mock_platform_factory.assert_called_once_with(task_lg)
@@ -175,11 +187,12 @@ class TestSetup:
         """It stops on the service's signal, and ends the service on a shutdown."""
         _named(mock_load_factory.return_value.create.return_value, service)
 
-        service.setup()
+        asyncio.run(service.setup())
 
         given = mock_runner_cls.call_args.kwargs
         assert given["service"] is service
-        assert (given["runs"], given["inbox_config"]) == (service._runs, service._inbox_config)
+        assert given["runs"] is service._runs
+        assert given["mailbox_config"] is service._mailbox_config
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
@@ -191,7 +204,7 @@ class TestSetup:
         mock_load_factory.return_value.create.side_effect = RuntimeError("bad config")
 
         with pytest.raises(RuntimeError, match="bad config"):
-            service.setup()
+            asyncio.run(service.setup())
 
         mock_platform.close.assert_called_once()
         mock_runner_cls.assert_not_called()
@@ -208,7 +221,7 @@ class TestSetup:
         mock_runner_cls.side_effect = RuntimeError("bad runner")
 
         with pytest.raises(RuntimeError, match="bad runner"):
-            service.setup()
+            asyncio.run(service.setup())
 
         assert [c[0] for c in order.mock_calls] == ["agent.start", "agent.stop", "platform.close"]
         assert service._runner is None
@@ -221,7 +234,7 @@ class TestSetup:
     ):
         _named(mock_load_factory.return_value.create.return_value, service)
 
-        service.setup()
+        asyncio.run(service.setup())
 
         mock_runner_cls.return_value.connect.assert_called_once_with()
 
@@ -239,7 +252,7 @@ class TestSetup:
         order.runner.connect.side_effect = TimeoutError("no hub")
 
         with pytest.raises(TimeoutError, match="no hub"):
-            service.setup()
+            asyncio.run(service.setup())
 
         calls = [c[0] for c in order.mock_calls]
         assert calls == [
@@ -261,7 +274,7 @@ class TestSetup:
         mock_load_factory.return_value.create.return_value = _named(order.agent, service)
         mock_runner_cls.return_value = order.runner
 
-        service.setup()
+        asyncio.run(service.setup())
 
         mock_platform_factory.return_value.with_bus.assert_called_once_with(service._bus)
         order.agent.get.assert_called_once_with(BusTrait)
@@ -278,7 +291,7 @@ class TestSetup:
         agent = _named(mock_load_factory.return_value.create.return_value, service)
         agent.get.return_value = None
 
-        service.setup()
+        asyncio.run(service.setup())
 
         mock_runner_cls.return_value.client.assert_not_called()
 
@@ -292,7 +305,7 @@ class TestSetup:
         agent.get.return_value.join.side_effect = RuntimeError("registration refused")
 
         with pytest.raises(RuntimeError, match="registration refused"):
-            service.setup()
+            asyncio.run(service.setup())
 
         mock_runner_cls.return_value.disconnect.assert_called_once_with()
         agent.stop.assert_called_once_with()
@@ -314,7 +327,7 @@ class TestSetup:
         svc.stopping = StopSignal()
         _named(mock_load_factory.return_value.create.return_value, svc)
 
-        svc.setup()
+        asyncio.run(svc.setup())
 
         call_kwargs = mock_runner_cls.call_args[1]
         assert call_kwargs["schedule_interval"] == 30.0
@@ -344,7 +357,7 @@ class TestSetup:
         svc.stopping = StopSignal()
 
         with pytest.raises(ValueError, match="schedule interval"):
-            svc.setup()
+            asyncio.run(svc.setup())
 
         mock_platform_factory.assert_not_called()  # refused before anything is built
         mock_load_factory.assert_not_called()
@@ -359,16 +372,43 @@ class TestSetup:
 class TestRun:
     def test_raises_when_no_runner(self, service):
         with pytest.raises(RuntimeError, match="setup.*must be called"):
-            service.run()
+            asyncio.run(service.run())
 
     def test_serves_through_the_runner_connected_in_setup(self, service):
-        runner = MagicMock()
+        runner = MagicMock(serve=AsyncMock())
         service._runner = runner
 
-        service.run()
+        asyncio.run(service.run())
 
-        runner.serve.assert_called_once_with()
+        runner.serve.assert_awaited_once_with()
         runner.connect.assert_not_called()
+
+
+# =============================================================================
+# retire()
+# =============================================================================
+
+
+class TestRetire:
+    """A service that retires has its runner finish: its stop alone interrupts no coroutine."""
+
+    @pytest.fixture(autouse=True)
+    def running(self, service):
+        """The service's run has begun."""
+        service._retire = MagicMock()  # appinfra sets it then
+
+    def test_the_runner_finishes_once_the_stop_is_set(self, service):
+        order = MagicMock()
+        service._retire, service._runner = order.retire, order.runner
+
+        service.retire()
+
+        assert order.mock_calls == [call.retire(), call.runner.finish()]
+
+    def test_in_setup_there_is_no_runner_yet(self, service):
+        service.retire()
+
+        service._retire.assert_called_once_with()
 
 
 # =============================================================================
@@ -381,13 +421,13 @@ class TestFinalize:
         platform = MagicMock()
         service._platform = platform
 
-        service.finalize()
+        asyncio.run(service.finalize())
 
         platform.close.assert_called_once_with()
         assert service._platform is None
 
     def test_without_a_platform_does_nothing(self, service):
-        service.finalize()
+        asyncio.run(service.finalize())
 
         assert service._platform is None
 
@@ -397,7 +437,7 @@ class TestFinalize:
         service._agent = order.agent
         service._platform = order.platform
 
-        service.finalize()
+        asyncio.run(service.finalize())
 
         assert [c[0] for c in order.mock_calls] == ["agent.stop", "platform.close"]
 
@@ -407,7 +447,7 @@ class TestFinalize:
         service._agent = order.agent
         service._platform = order.platform
 
-        service.finalize()
+        asyncio.run(service.finalize())
 
         calls = [c[0] for c in order.mock_calls]
         assert calls == ["runner.disconnect", "agent.stop", "platform.close"]
@@ -420,7 +460,7 @@ class TestFinalize:
         error = RuntimeError("zmq gone")
         order.runner.disconnect.side_effect = error
 
-        service.finalize()
+        asyncio.run(service.finalize())
 
         calls = [c[0] for c in order.mock_calls]
         assert calls == ["runner.disconnect", "agent.stop", "platform.close"]
@@ -436,7 +476,7 @@ class TestFinalize:
     ):
         agent = _named(mock_load_factory.return_value.create.return_value, service)
 
-        service.setup()
+        asyncio.run(service.setup())
 
         agent.start.assert_called_once_with()
         assert service._agent is agent
@@ -485,7 +525,7 @@ class TestSpawnAgent:
         with pytest.raises(RuntimeError, match="setup failed"):
             spawn_agent(services, service, target=Target.LOCAL, restart=None, stop_timeout=7.0)
 
-        services.remove.assert_called_once_with(task.name, timeout=7.0)
+        services.remove.assert_called_once_with(task.name, timeout=math.inf)
 
     def test_a_refused_name_leaves_the_service_holding_it(self, service):
         """The refused run never started: removing its name would end another service."""
@@ -501,14 +541,15 @@ class TestSpawnAgent:
 
 class TestStopAgent:
     def test_waits_for_the_service_to_end(self):
-        """remove() bounds the stop with the limit given: no kill here."""
+        """The cancel bounds the stop with the limit given, at every level: no kill here."""
         services = MagicMock()
         task = services.remove.return_value
         task.join.return_value = False
 
         stop_agent(services, "a", 7.0)
 
-        services.remove.assert_called_once_with("a", timeout=7.0)
+        services.remove.assert_called_once_with("a", timeout=math.inf)
+        task.cancel.assert_called_once_with(FlatTimeout(7.0))
         task.join.assert_called_once_with()
         task.kill.assert_not_called()
 
@@ -518,7 +559,7 @@ class TestStopAgent:
 
         stop_agent(services, "a", 7.0)
 
-        services.remove.assert_called_once_with("a", timeout=7.0)
+        services.remove.assert_called_once_with("a", timeout=math.inf)
 
 
 # =============================================================================

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""The bus of a program: it passes each request on to the Inbox of the agent it is for.
+"""The bus of a program: it passes each request on to the mailbox of the agent it is for.
 
 ZMQ is only between programs, and only the bus uses its sockets:
     ROUTER/DEALER: requests and replies between the hub's program and another
@@ -15,7 +15,6 @@ import asyncio
 import contextlib
 import dataclasses
 import json
-import math
 import sys
 import urllib.parse
 import urllib.request
@@ -31,7 +30,6 @@ import zmq
 import zmq.asyncio
 from appinfra.log import Logger
 from appinfra.runtime import (
-    BacklogError,
     Chan,
     ChanClosedError,
     Inbox,
@@ -42,7 +40,8 @@ from appinfra.runtime import (
 )
 from appinfra.service import AsyncService
 
-from .client import HUB, Call, Client, Join, Link, Publication, no_answer
+from .client import HUB, Call, Client, Join, Link, Publication
+from .delivery import deliver, is_final, new_reply
 from .protocol import (
     MESSAGE_REGISTRY,
     Envelope,
@@ -65,7 +64,7 @@ MEMBERSHIP = "membership"
 
 #: Milliseconds a closing socket has to send what it still holds.
 _LINGER_MS = 100
-#: The bus passes a request on at once: how many may wait is up to the Inbox of the agent asked.
+#: The bus passes a request on at once: how many may wait is up to the mailbox of the agent asked.
 _BUS_INBOX = InboxConfig(max_pending=sys.maxsize)
 #: Why a request fails that the bus leaves unanswered.
 _STOPPED = "the bus has stopped"
@@ -290,7 +289,7 @@ class _Bus(AsyncService):
         """Have the agent a call is for answer it."""
         async with contextlib.aclosing(self._chunks(asked)) as chunks:
             async for chunk in chunks:
-                await asked.reply(chunk, _is_final(chunk))
+                await asked.reply(chunk, is_final(chunk))
 
     def _chunks(self, asked: _Asked) -> AsyncGenerator[Response]:
         """The reply to a call, from the agent it is for or the program that knows it."""
@@ -312,7 +311,7 @@ class _Bus(AsyncService):
                 yield call.failure(f"agent {call.to} is not on the bus")
             while not final:
                 chunk = await replies.arecv(stop=asked.gone)
-                chunk.id, final = call.request.id, _is_final(chunk)
+                chunk.id, final = call.request.id, is_final(chunk)
                 yield chunk
         finally:
             del self._replies[asked_with]
@@ -500,11 +499,6 @@ class _Bus(AsyncService):
         self._dispatch(topic.decode(), Envelope.from_bytes(data).unwrap(MESSAGE_REGISTRY))
 
 
-def _is_final(response: Response) -> bool:
-    """False for a chunk with more of its reply to come."""
-    return getattr(response, "is_final", True)
-
-
 def _envelope(call: Call, message: Message, asked_with: str) -> Envelope:
     """A message of a call to another program, which knows the call by the id ``asked_with``."""
     envelope = message.to_envelope()
@@ -515,18 +509,18 @@ def _envelope(call: Call, message: Message, asked_with: str) -> Envelope:
 
 async def _from_agent(agent: Join, asked: _Asked) -> AsyncGenerator[Response]:
     """The reply of an agent of this program, a failure if it cannot be asked."""
-    call = asked.call
-    reply = agent.inbox.astream(call.request, math.inf, stop=asked.gone)
+    call, reply, final = asked.call, new_reply(), False
+    # try_ask: whoever asked over the bus is told that the agent is busy, and may try again
+    asking = asyncio.create_task(deliver(call.to, agent.mailbox.try_ask, call.request, reply))
     try:
-        async with contextlib.aclosing(cast(AsyncGenerator[Response], reply)) as chunks:
-            async for chunk in chunks:
-                yield chunk
-    except ChanClosedError:
-        yield call.failure(f"agent {call.to} is not on the bus")
-    except RuntimeError as e:
-        yield call.failure(no_answer(call.to, agent.inbox, e))
-    except BacklogError as e:  # read too slowly
-        yield call.failure(str(e))
+        while not final:
+            chunk = await reply.arecv(stop=asked.gone)
+            final = is_final(chunk)
+            yield chunk
+    finally:
+        reply.close()  # its reader has left: the agent does not wait to send more
+        asking.cancel()
+        await asyncio.wait([asking])
 
 
 # =============================================================================

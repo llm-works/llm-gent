@@ -3,22 +3,24 @@
 
 """Agent service: an agent as a service of an appinfra ``Services``.
 
-It runs on a thread (``Target.LOCAL``) or in a process of its own
-(``Target.ISOLATED``), where setup() builds the agent.
+It is a coroutine, in this process (``Target.LOCAL``) or in one of its own
+(``Target.ISOLATED``), where setup() builds the agent. What may block, such as
+an ask or a cycle, runs on a thread meanwhile.
 """
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import Chan, InboxConfig, Target, this_task
+from appinfra.runtime import Chan, FlatTimeout, Target, this_task
 from appinfra.service import (
+    AsyncService,
     DuplicateServiceError,
     RestartPolicy,
-    Service,
     Services,
     ServiceTask,
 )
@@ -28,6 +30,7 @@ from ..core.errors import ConfigError
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
 from ..core.traits.builtin.bus import BusTrait
+from ..mailbox import Config as MailboxConfig
 from .link import RunStarted
 from .runner import ManagedAgentRunner
 
@@ -37,7 +40,7 @@ if TYPE_CHECKING:
 
 
 def target_of(config: DotDict) -> Target:
-    """Where an agent's ``execution`` setting runs it: ``thread`` here, else its own process."""
+    """Where an agent's ``execution`` setting runs it: ``thread`` in this process, else its own."""
     return Target.LOCAL if config.get("execution", "process") == "thread" else Target.ISOLATED
 
 
@@ -76,23 +79,32 @@ def stop_agent(services: Services, name: str, timeout: float) -> None:
 
     Past ``timeout`` seconds its process is killed; a thread is left running.
     """
-    # Given here, not left to the runtime's stop_timeout: the runtime may be shared
-    task = services.remove(name, timeout=timeout)
+    task = end_agent(services, name, timeout)
     if task is not None:
         task.join()
 
 
-class AgentService(Service):
-    """Wraps agent creation and execution as an appinfra Service.
+def end_agent(services: Services, name: str, timeout: float) -> ServiceTask | None:
+    """Tell agent service ``name`` to end for good, as :func:`stop_agent` does; its run, to join."""
+    # Without a limit here: remove() takes seconds only, which give the agent's work a share of them
+    task = services.remove(name, timeout=math.inf)
+    if task is not None:
+        # Given here, not left to the runtime's stop_timeout: the runtime may be shared
+        task.cancel(FlatTimeout(timeout))
+    return task
 
-    ``runs`` is where a run tells the hub that it can be asked, over an Inbox with the limits
-    of ``inbox_config``. An agent with a ``BusTrait`` joins the bus that ``bus`` leads to.
+
+class AgentService(AsyncService):
+    """Wraps agent creation and execution as an appinfra AsyncService.
+
+    ``runs`` is where a run tells the hub that it can be asked, through a mailbox with the limits
+    of ``mailbox_config``. An agent with a ``BusTrait`` joins the bus that ``bus`` leads to.
 
     Lifecycle:
     - setup(): Create platform, factory, agent, start agent, tell the hub, then join the bus if the
       agent has a BusTrait (ready after both)
-    - run(): Serve the agent through its runner until the service's ``stopping`` signal is set
-    - finalize(): Close the Inbox, stop the agent, close the platform
+    - run(): Serve the agent through its runner until the service is cancelled or retired
+    - finalize(): Close the mailbox, stop the agent, close the platform
     """
 
     def __init__(
@@ -102,7 +114,7 @@ class AgentService(Service):
         config: DotDict,
         llm_config: Any,
         runs: Chan[RunStarted],
-        inbox_config: InboxConfig,
+        mailbox_config: MailboxConfig,
         bus: Link,
         learn_config: Any | None = None,
         variables: dict[str, str] | None = None,
@@ -113,7 +125,7 @@ class AgentService(Service):
         self._config = config
         self._llm_config = llm_config
         self._runs = runs
-        self._inbox_config = inbox_config
+        self._mailbox_config = mailbox_config
         self._bus = bus
         self._learn_config = learn_config
         self._variables = variables or {}
@@ -126,8 +138,28 @@ class AgentService(Service):
     def name(self) -> str:
         return self._agent_name
 
-    def setup(self) -> None:
+    async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
         """Create platform, load factory, create and start agent, tell the hub it can be asked."""
+        await this_task().call(self._set_up)
+
+    async def run(self) -> None:
+        """Serve the agent through its runner until cancelled or retired."""
+        if self._runner is None:
+            raise RuntimeError("setup() must be called before run()")
+        await self._runner.serve()
+
+    async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
+        """Disconnect the runner, stop the agent, then close the platform."""
+        await this_task().call(self._release)
+
+    def retire(self) -> None:
+        """As Service.retire(); the request under way is answered first."""
+        super().retire()
+        if self._runner is not None:  # else its setup() ends the run, on its stop
+            self._runner.finish()
+
+    def _set_up(self) -> None:
+        """setup(), on a thread: building an agent blocks."""
         # The run's logger: in a process of its own, the one whose records reach the parent
         self._lg = this_task().lg
         schedule_interval = self._extract_schedule()  # a bad one fails before anything is built
@@ -142,7 +174,7 @@ class AgentService(Service):
                 lg=self._lg,
                 agent=self._agent,
                 runs=self._runs,
-                inbox_config=self._inbox_config,
+                mailbox_config=self._mailbox_config,
                 service=self,
                 schedule_interval=schedule_interval,
             )
@@ -181,7 +213,7 @@ class AgentService(Service):
         self._close_platform()
 
     def _disconnect_runner(self) -> None:
-        """End the agent's Inbox, if a runner was made; a failure is logged."""
+        """End the agent's mailbox, if a runner was made; a failure is logged."""
         if self._runner is None:
             return
         try:
@@ -190,16 +222,6 @@ class AgentService(Service):
             self._lg.warning(
                 "runner disconnect failed", extra={"agent": self._agent_name, "exception": e}
             )
-
-    def run(self) -> None:
-        """Serve the agent through its runner until ``stopping`` is set."""
-        if self._runner is None:
-            raise RuntimeError("setup() must be called before run()")
-        self._runner.serve()
-
-    def finalize(self) -> None:
-        """Disconnect the runner, stop the agent, then close the platform."""
-        self._release()
 
     def _close_platform(self) -> None:
         """Close the platform's shared clients."""
@@ -232,7 +254,7 @@ class AgentService(Service):
                     value = float(interval)
                 except (ValueError, TypeError):
                     return None
-                # The runner waits up to an interval for a request: a longer wait is refused
+                # The runner sleeps up to an interval, which has to be a time it can wait
                 if not 0 <= value <= threading.TIMEOUT_MAX:  # NaN too
                     raise ValueError(
                         f"schedule interval must be between 0 and {threading.TIMEOUT_MAX} "

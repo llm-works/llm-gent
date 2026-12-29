@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import asyncio
 
-from appinfra.runtime import Chan, Scope, Target, TaskDone, this_task
+from appinfra.runtime import Chan, Runtime, Scope, Target, TaskDone, this_task
 from appinfra.service import AsyncService, Services, ServiceTask
 
 from ..runtime.link import Run, RunStarted
@@ -51,15 +51,17 @@ class RunsService(AsyncService):
     name = "hub-agents"
     default_target = Target.LOCAL  # where the registry is
 
-    def __init__(self, registry: Registry) -> None:
+    def __init__(self, registry: Registry, runtime: Runtime) -> None:
+        """Keeps them in ``registry``; the runs are asked on ``runtime``."""
         self._registry = registry
+        self._runtime = runtime
         self.chan: Chan[RunStarted] = Chan(None)
 
     async def run(self) -> None:
         """Accept each run as it starts, and follow it to its end."""
         async with Scope(this_task()) as scope:
             async for msg in self.chan:
-                run = Run(msg.name, msg.client)
+                run = Run(msg.name, msg.client, self._runtime)
                 if not self._registry.run_started(msg.name, run):
                     msg.accepted.fail(RuntimeError(f"agent {msg.name} is not one of the hub's"))
                     continue
@@ -67,13 +69,12 @@ class RunsService(AsyncService):
                 msg.accepted.answer(None)
 
     async def _follow(self, started: RunStarted, run: Run) -> None:
-        """Keep the run's stats until it ends, then fail what still waits for its answer."""
+        """Keep the run's stats until it ends."""
         try:
             async for stats in started.stats:
                 self._registry.run_reported(started.name, run, stats)
         finally:
             self._registry.run_ended(started.name, run)
-            run.end()
 
     async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
         """Refuse any run from now on."""

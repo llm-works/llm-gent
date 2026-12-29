@@ -4,12 +4,15 @@
 """Tests for writing to a mailbox that nobody works through."""
 
 import asyncio
+import contextlib
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from appinfra.runtime import Chan
 
 from llm_gent.mailbox import Client, Config, FullError, GoneError, announce
+from llm_gent.mailbox.letter import Outcome
 
 
 pytestmark = pytest.mark.unit
@@ -91,6 +94,30 @@ class TestClient:
             await _silent().tell("hello")
         with pytest.raises(TimeoutError, match="not accepted"):
             await _try_ask(_silent())
+
+
+class _Limit(contextlib.AbstractAsyncContextManager[None]):
+    """In place of an ``asyncio.timeout()``: it never expires, and says when it is over."""
+
+    def __init__(self) -> None:
+        self.over = asyncio.Event()
+
+    async def __aexit__(self, *_: object) -> None:
+        """Its block is left."""
+        self.over.set()
+
+
+async def test_an_answer_may_take_longer_than_a_request_to_be_accepted():
+    """The limit is over once the request is in the mailbox."""
+    letters, limit = Chan(1), _Limit()
+    with patch.object(asyncio, "timeout", return_value=limit):
+        asking = asyncio.create_task(Client(letters, Chan(None), Config()).try_ask("hello"))
+        asked = await letters.arecv(10.0)
+
+        await asyncio.wait_for(limit.over.wait(), 10.0)
+
+        await asked.answer.asend(Outcome("late", None))
+        assert await asyncio.wait_for(asking, 10.0) == "late"
 
 
 class TestAnnounce:

@@ -10,10 +10,11 @@ from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
 from appinfra.log import Logger
-from appinfra.runtime import Chan, InboxClient, StopSignal
+from appinfra.runtime import Chan, StopSignal
 
 from ....bus.client import Client, Link, Membership
 from ....bus.protocol import RegisterRequest, Request, Response
+from ....mailbox import Client as MailboxClient
 from ....runtime.asker import Asker
 
 
@@ -64,7 +65,7 @@ class BusBinding(Asker):
         self._membership: Membership | None = None
 
     def on_start(self) -> None:
-        """Nothing to start: what serves the agent's Inbox has it join."""
+        """Nothing to start: what serves the agent's mailbox has it join."""
 
     def on_stop(self) -> None:
         """Leave the bus, if the agent has joined."""
@@ -72,8 +73,8 @@ class BusBinding(Asker):
         if membership is not None:
             membership.leave(_LEAVE_SECS)
 
-    def join(self, inbox: InboxClient, stop: StopSignal) -> None:
-        """Have others ask the agent, through ``inbox``, until it stops.
+    def join(self, mailbox: MailboxClient, stop: StopSignal) -> None:
+        """Have others ask the agent, through ``mailbox``, until it stops.
 
         Raises:
             RuntimeError: The hub refused it, or the bus stopped meanwhile.
@@ -82,7 +83,7 @@ class BusBinding(Asker):
         """
         name = self._client.name
         request = RegisterRequest(agent_id=name)
-        self._membership = self._client.join(request, inbox, Chan(None), math.inf, stop)
+        self._membership = self._client.join(request, mailbox, Chan(None), math.inf, stop)
         self._lg.info("agent joined the bus", extra={"agent": name})
 
     def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:

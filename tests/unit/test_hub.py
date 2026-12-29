@@ -4,12 +4,13 @@
 """Tests for the swarm hub coordinator."""
 
 import errno
+import math
 from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import pytest
 import zmq
-from appinfra.runtime import Runtime, Target
+from appinfra.runtime import FlatTimeout, Runtime, Target
 from appinfra.service import RestartPolicy
 
 from llm_gent.bus.protocol import (
@@ -374,10 +375,8 @@ class TestHubShutdown:
         hub.stop()
 
         calls = [c[0] for c in order.mock_calls]
-        told = [
-            order.mock_calls.index(call.services.remove(name, timeout=7.0))
-            for name in ("agent-1", "agent-2")
-        ]
+        flat = call.services.remove().cancel(FlatTimeout(7.0))  # the agent's work gets all, too
+        told = [i for i, made in enumerate(order.mock_calls) if made == flat][:2]  # then cleanup
         joined = [
             i for i, name in enumerate(calls) if name == "services.remove().join" and i > min(told)
         ]
@@ -396,7 +395,7 @@ class TestHubShutdown:
             hub.stop()
 
         order.services.cancel.assert_called_once_with(7.0)  # the bus is one of the services
-        own = order.mock_calls.index(call.services.remove("agent-1", timeout=7.0))
+        own = order.mock_calls.index(call.services.remove("agent-1", timeout=math.inf))
         others = order.mock_calls.index(call.wait_empty(5.0))
         assert own < others < order.mock_calls.index(call.services.cancel(7.0))
         assert order.mock_calls[-1][0] == "runtime.cancel().join"
@@ -416,7 +415,7 @@ class TestHubShutdown:
 
         hub.stop()
 
-        removed = services.mock_calls.index(call.remove("agent-1", timeout=7.0))
+        removed = services.mock_calls.index(call.remove("agent-1", timeout=math.inf))
         assert removed < services.mock_calls.index(call.cancel(7.0))
         assert hub.registry.get("agent-1") is None
 
@@ -450,14 +449,6 @@ class TestHubAskOfItsOwnAgent:
             hub.ask("agent-1", "question")
         with pytest.raises(RuntimeError, match="agent agent-1 is not running"):
             hub.feedback("agent-1", "good job")
-
-    def test_what_waits_for_an_answer_fails_as_its_stop_gives_up_on_it(self, hub, run):
-        """A thread that runs past its stop is left running, and its run does not end."""
-        hub._injected["agent-1"] = object()
-
-        hub.stop_agent("agent-1")
-
-        run.end.assert_called_once_with()
 
 
 class TestHubAskFeedback:
@@ -725,7 +716,7 @@ class TestHubStartAgent:
         hub.stop_agent("test-agent")
 
         assert hub._injected == {}
-        hub._services.remove.assert_called_once_with("test-agent", timeout=7.0)
+        hub._services.remove.assert_called_once_with("test-agent", timeout=math.inf)
 
     def test_a_name_already_injected_is_refused_and_its_agent_kept(self, hub):
         """A second start must not overwrite or clean up the running agent's state."""
@@ -897,7 +888,7 @@ class TestHubSpawnService:
         assert first is not second
         given = mock_svc.call_args.kwargs
         assert given["agent_name"] == "agent-1"
-        assert (given["runs"], given["inbox_config"]) == (hub._runs.chan, hub._config.inbox)
+        assert (given["runs"], given["mailbox_config"]) == (hub._runs.chan, hub._config.mailbox)
 
     def test_each_run_after_the_first_counts_as_a_restart(self, hub):
         from appinfra import DotDict
@@ -922,7 +913,7 @@ class TestHubSpawnService:
         with pytest.raises(RuntimeError, match="setup"):
             hub._spawn_service("agent-1", DotDict({}), None, None)
 
-        hub._services.remove.assert_called_once_with(task.name, timeout=7.0)
+        hub._services.remove.assert_called_once_with(task.name, timeout=math.inf)
 
     def test_before_start_there_is_nothing_to_spawn_on(self, hub):
         from appinfra import DotDict
@@ -942,7 +933,8 @@ class TestHubStopAgent:
 
         hub.stop_agent("agent-1")
 
-        hub._services.remove.assert_called_once_with("agent-1", timeout=7.0)
+        hub._services.remove.assert_called_once_with("agent-1", timeout=math.inf)
+        hub._services.remove.return_value.cancel.assert_called_once_with(FlatTimeout(7.0))
         hub._services.remove.return_value.join.assert_called_once()
         assert "agent-1" not in hub._injected
         assert hub.registry.get("agent-1") is None
@@ -956,7 +948,6 @@ class TestHubStopAgent:
         hub.stop_agent("agent-1")
 
         assert (entry.health, entry.is_alive()) == (AgentHealth.UNHEALTHY, False)
-        run.end.assert_called_once_with()
 
     def test_stop_agent_without_runner(self, hub):
         """stop_agent works even if no runner exists for the agent."""

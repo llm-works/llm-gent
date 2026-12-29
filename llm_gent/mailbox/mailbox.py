@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import math
 from dataclasses import dataclass
@@ -51,6 +52,7 @@ class Mailbox:
         self._letters: Chan[Asked | Announcement] = Chan(config.capacity)
         # Nothing is sent on it: it closes with the mailbox, or its process, and ends every ask
         self._opened: Chan[None] = Chan(None)
+        self._finishing = False
 
     def client(self) -> Client:
         """A client that writes to it."""
@@ -60,6 +62,19 @@ class Mailbox:
         """Take no more letters, and fail the requests not answered yet with a ``GoneError``."""
         self._opened.close()
         self._letters.close()
+
+    def finish(self) -> None:
+        """Take no more letters, and have :meth:`serve` end once it is done with the one it is at.
+
+        The requests that wait fail with a ``GoneError`` at once. For any thread, a handler's too.
+        """
+        self._finishing = True  # first: the loop looks at it once it has taken a letter
+        self._letters.close()
+        with contextlib.suppress(ChanClosedError):  # none is left
+            while True:
+                letter = self._letters.recv(timeout=0)
+                if isinstance(letter, Asked):
+                    letter.answer.close()
 
     async def serve(self, handler: Handler) -> None:
         """Have ``handler`` work on each letter, until the mailbox is closed; closes it at the end.
@@ -71,6 +86,8 @@ class Mailbox:
                 try:
                     _check(handler)
                     async for letter in self._letters:
+                        if self._finishing:
+                            break
                         if isinstance(letter, Asked):
                             await self._work(scope, handler, letter)
                         else:

@@ -5,25 +5,33 @@
 
 import asyncio
 import contextlib
+import math
 import os
 import queue
 import signal
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from appinfra import DotDict
 from appinfra.app.fastapi.runtime.server import Server
+from appinfra.rate_limit import Backoff
 from appinfra.runtime import (
     Chan,
-    Inbox,
-    InboxConfig,
+    FlatTimeout,
+    ReducedTimeout,
     Runtime,
+    StoppedError,
     Target,
+    TaskKind,
     TaskState,
+    TimeoutContext,
+    TimeoutPolicy,
     this_task,
 )
+from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import NotReadyError, Service, Services
 
 from llm_gent.agents.default import Agent, ChatAgent
@@ -36,6 +44,8 @@ from llm_gent.bus.protocol import (
     AskResponse,
     HeartbeatResponse,
     ShutdownNotice,
+    ShutdownRequest,
+    ShutdownResponse,
 )
 from llm_gent.bus.transport import HEARTBEAT, ZMQWorkerBus
 from llm_gent.cli.tools.serve import ServeTool
@@ -43,11 +53,12 @@ from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
 from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.core.traits import BusTrait
 from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
+from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.runtime import AgentHandler, AgentRunner, Answer
 from llm_gent.runtime.link import RunStarted
 from llm_gent.runtime.server import AgentServerConfig
 from llm_gent.runtime.service import spawn_agent, stop_agent
-from tests.integration._agents import BusAgent
+from tests.integration._agents import BusAgent, HandMailbox
 from tests.integration._ports import (
     coordinator_config,
     serve_on_a_free_port,
@@ -201,15 +212,24 @@ def _echo_config(name: str, execution: str) -> DotDict:
 
 
 class _Echo(ChatAgent):
-    """Answers with its name and the question, reporting one step first; to "hang", never."""
+    """Answers with its name and the question, reporting one step first.
+
+    To "hang" it never answers, and to "hold" once released.
+    """
+
+    release = threading.Event()
+    questions: ClassVar[list[str]] = []
 
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
     ) -> ExecutionResult:
+        self.questions.append(question)
         if on_step is not None:
             on_step(AskStep("thinking", {"about": question}))
         if question == "hang":
             threading.Event().wait(60.0)  # its process is killed before
+        elif question == "hold":
+            self.release.wait(30.0)
         return ExecutionResult(success=True, content=f"{self.name}: {question}", session="s")
 
 
@@ -245,6 +265,15 @@ class _Cycles(_Echo):
     def run_once(self) -> ExecutionResult:
         self._count_cycle()
         return ExecutionResult(success=True, content="", session="s")
+
+
+class _HeldCycles(_Cycles):
+    """Is in each cycle until it is released."""
+
+    def run_once(self) -> ExecutionResult:
+        result = super().run_once()  # tells the hub that it is in here
+        self.release.wait(30.0)
+        return result
 
 
 class _OwnCycles(_Cycles):
@@ -298,6 +327,7 @@ class Factory(DefaultFactory):
         kinds = {
             "never_starts": _NeverStarts,
             "scheduled_cycles": _Cycles,
+            "held_cycles": _HeldCycles,
             "own_cycles": _OwnCycles,
             "returns": _Returns,
             "runs_on": _RunsOn,
@@ -330,6 +360,163 @@ class TestAsks:
 
         with pytest.raises(KeyError, match="Agent not found: a"):
             hub.ask("a", "hello")
+
+    def test_one_told_to_shut_down_says_so_and_is_not_restarted(self, hub, execution):
+        entry = hub.start_agent("a", _echo_config("a", execution))
+
+        [response] = hub.forward("a", ShutdownRequest(), 20.0)
+
+        assert (type(response), response.success) == (ShutdownResponse, True)
+        send_until(lambda: None, holds(lambda: entry.error is not None))
+        assert entry.error == "the agent's run() has returned"
+        assert entry.restart_count == 0
+
+
+class TestABusyAgent:
+    """An agent at work takes more requests, as many as its mailbox has room for."""
+
+    @pytest.fixture
+    def held(self, threads, hub):
+        """Agent "a", on a thread, at work on a request until it is released; its mailbox is full.
+
+        The rest of the reply to that request.
+        """
+        return self._hold(hub, MailboxConfig(capacity=0))
+
+    @pytest.fixture(autouse=True)
+    def released_at_the_end(self, hub):
+        """The hub's stop waits for the agent."""
+        _Echo.release.clear()
+        yield
+        _Echo.release.set()
+
+    @staticmethod
+    def _hold(hub: Hub, config: MailboxConfig) -> Iterator[AskStep | Answer]:
+        hub._config.mailbox = config
+        hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"bus": {}}))
+        chunks = hub.ask_stream("a", "hold", timeout=20.0)
+        assert next(chunks) == AskStep("thinking", {"about": "hold"})
+        return chunks
+
+    def test_requests_wait_and_are_answered_in_order(self, hub, monkeypatch):
+        monkeypatch.setattr(_Echo, "questions", questions := [])
+        held = self._hold(hub, MailboxConfig())
+        letters = hub.registry.get("a").run._client._letters
+        with ThreadPoolExecutor(3) as pool:
+            asked = []
+            for name in "bcd":
+                asked.append(pool.submit(hub.ask, "a", name, timeout=20.0))
+                send_until(lambda: None, holds(lambda: len(letters) == len(asked)))
+
+            _Echo.release.set()
+
+            answers = [ask.result(20.0).response for ask in asked]
+        assert list(held) == [Answer("a: hold", "s")]
+        assert answers == ["a: b", "a: c", "a: d"]
+        assert questions == ["hold", "b", "c", "d"]
+
+    def test_the_hub_asks_a_full_one_again_until_it_has_room(self, threads, hub, held, monkeypatch):
+        refused = threading.Event()
+
+        def next_delay(_: Backoff) -> float:
+            refused.set()
+            return 0.01
+
+        monkeypatch.setattr(Backoff, "next_delay", next_delay)
+        asked = threads.submit(hub.ask, "a", "hi", timeout=20.0)
+        assert refused.wait(10.0)
+        assert not asked.done()
+
+        _Echo.release.set()
+
+        assert asked.result(20.0).response == "a: hi"
+
+    def test_the_hubs_requests_and_those_over_the_bus_share_its_room(self, hub, program, held):
+        response = program.client("b").submit("a", AskRequest(question="hi"), 20.0)
+
+        assert (response.error or "").startswith("agent a is busy: ")
+
+    def test_who_asked_is_told_as_soon_as_it_is_stopped(self, threads, hub, held):
+        """Not once it is done with the request, which may take long."""
+        stop = threads.submit(hub.stop_agent, "a")
+
+        with pytest.raises(RuntimeError, match="agent a has stopped"):
+            next(held)
+
+        assert not stop.done()
+        _Echo.release.set()
+        stop.result(20.0)
+
+
+@pytest.mark.parametrize("whole_hub", [False, True], ids=["its-agent", "the-hub"])
+class TestTheTimeOfAStop:
+    """What an agent works on as it is stopped has all of ``stop_timeout`` to end."""
+
+    @pytest.fixture
+    def given(self, monkeypatch):
+        """The seconds each stop of agent "a" gives the task it works in."""
+        seconds = queue.Queue[float]()
+
+        def recorded(give: Any) -> Any:
+            def record(policy: TimeoutPolicy, ctx: TimeoutContext) -> float:
+                stopped, total = ctx, give(policy, ctx)
+                while stopped.owners:
+                    stopped = stopped.owners[0]
+                works = ctx.kind is TaskKind.THREAD or ctx.name == "cycles-a"
+                if stopped.name == "a" and works and total < math.inf:
+                    seconds.put(total)
+                return total
+
+            return record
+
+        for kind in (FlatTimeout, ReducedTimeout):
+            monkeypatch.setattr(kind, "give", recorded(kind.give))
+        return seconds
+
+    @pytest.mark.parametrize("work", ["ask", "cycle"])
+    def test_work_under_way_has_all_of_it(self, threads, hub, given, work, whole_hub):
+        _Echo.release.clear()
+        config = _echo_config("a", "thread")
+        if work == "cycle":
+            config |= {"held_cycles": True, "schedule": {"interval": 0}}
+        entry = hub.start_agent("a", DotDict(config))
+        try:
+            if work == "ask":
+                next(hub.ask_stream("a", "hold", timeout=20.0))
+            else:
+                send_until(lambda: None, holds(lambda: entry.stats.ticks == 1))
+
+            stop = threads.submit(hub.stop) if whole_hub else threads.submit(hub.stop_agent, "a")
+
+            limit = hub._config.stop_timeout + RuntimeConfig().kill_timeout
+            assert given.get(timeout=20.0) == limit
+        finally:
+            _Echo.release.set()
+        stop.result(20.0)
+
+
+@pytest.mark.parametrize("execution", ["thread", "process"])
+def test_who_asks_and_is_stopped_does_not_wait_for_the_answer(hub, test_logger, execution):
+    hub._config.stop_timeout = 0.05  # one in a process of its own is not released
+    _Echo.release.clear()
+    hub.start_agent("a", _echo_config("a", execution))
+    working = threading.Event()
+
+    def ask() -> None:
+        for _ in hub.ask_stream("a", "hold", timeout=60.0):
+            working.set()
+
+    with Runtime(test_logger) as rt:
+        task = rt.spawn(ask, target=Target.LOCAL)
+        try:
+            assert working.wait(20.0)
+
+            task.cancel()
+
+            with pytest.raises(StoppedError):
+                task.wait(10.0)
+        finally:
+            _Echo.release.set()
 
 
 def test_an_agent_whose_config_names_another_is_not_started(hub):
@@ -381,7 +568,7 @@ def test_threads_asking_at_once_each_get_their_own_answer(hub, execution):
 
 
 def test_a_run_of_an_agent_the_hub_does_not_have_is_refused(hub):
-    client = Inbox(InboxConfig()).client()
+    client = HandMailbox().client()
 
     with pytest.raises(RuntimeError, match="agent ghost is not one of the hub's"):
         hub._runs.chan.call(lambda reply: RunStarted("ghost", client, Chan(None), reply), 10.0)
@@ -543,7 +730,7 @@ class TestAgentsWithABusTrait:
         start("a", "process")
         task = hub._services.current("a", timeout=5.0)
         asked = threads.submit(hub.ask, "a", "b: hi", timeout=20.0)
-        silent.inbox.recv(5.0)
+        silent.mailbox.recv(5.0)
 
         hub.stop_agent("a")
 
@@ -688,8 +875,10 @@ class TestOverlappingStartsAndStops:
             other = joining.result(10.0)
 
             asked = threads.submit(hub.ask, "a", "hi", timeout=10.0)
-            key, request = other.inbox.recv(10.0)
-            other.inbox.reply(key, AskResponse(id=request.id, response="its own", session="s"))
+            letter, request = other.mailbox.recv(10.0)
+            other.mailbox.answer(
+                letter, AskResponse(id=request.id, response="its own", session="s")
+            )
             assert asked.result(10.0).response == "its own"
             assert hub.registry.get("a").agent_type is AgentType.EXTERNAL
             other.leave()
