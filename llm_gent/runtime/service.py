@@ -146,7 +146,7 @@ class AgentService(Service):
                 service=self,
                 schedule_interval=schedule_interval,
             )
-            self._runner.connect()  # ready once the hub knows: it can be asked
+            self._runner.connect()  # the hub can ask it from here on
             self._join_bus(self._runner)
         except Exception:
             self._release()

@@ -431,6 +431,7 @@ class Hub(Asker):
 
         Raises:
             KeyError: No agent of that name is registered.
+            StoppedError: The caller's task was stopped meanwhile; for an external agent only.
         """
         entry = self._require_agent(name)
         if entry.agent_type is not AgentType.INJECTED:
@@ -447,6 +448,7 @@ class Hub(Asker):
             KeyError: No agent of that name is registered.
             RuntimeError: As :meth:`ask` raises it.
             TimeoutError: No response came within ``timeout`` seconds.
+            StoppedError: As :meth:`forward` raises it.
             ChanClosedError: The bus an external agent is on has stopped.
         """
         *_, resp = self.forward(name, FeedbackRequest(message=message), timeout)
