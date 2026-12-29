@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import math
 from dataclasses import dataclass
@@ -65,10 +66,15 @@ class Mailbox:
     def finish(self) -> None:
         """Take no more letters, and have :meth:`serve` end once it is done with the one it is at.
 
-        The requests that wait then fail with a ``GoneError``. For any thread, a handler's too.
+        The requests that wait fail with a ``GoneError`` at once. For any thread, a handler's too.
         """
         self._finishing = True  # first: the loop looks at it once it has taken a letter
         self._letters.close()
+        with contextlib.suppress(ChanClosedError):  # none is left
+            while True:
+                letter = self._letters.recv(timeout=0)
+                if isinstance(letter, Asked):
+                    letter.answer.close()
 
     async def serve(self, handler: Handler) -> None:
         """Have ``handler`` work on each letter, until the mailbox is closed; closes it at the end.

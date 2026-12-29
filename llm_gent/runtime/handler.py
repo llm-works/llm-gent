@@ -23,6 +23,10 @@ class Handler(Protocol):
     Implement this to define how an agent responds to incoming messages
     from the hub. The runner calls these methods when it receives the
     corresponding request type.
+
+    The calls come one at a time, each on a thread of its own: keep nothing that
+    is bound to one. ``this_task().stop`` is set there once the agent is stopped
+    or the asker has left.
     """
 
     def on_ask(

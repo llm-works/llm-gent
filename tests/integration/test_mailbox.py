@@ -142,6 +142,18 @@ async def _end_the_process(letter: Request | Announcement) -> Any:
     os._exit(letter.content)
 
 
+async def _serve_until_told(clients: Chan[Client], told: Chan[None]) -> None:
+    """Do the jobs in a mailbox of its own, which finishes once ``told`` closes."""
+    mailbox = Mailbox(this_task().lg, Config())
+    clients.post(mailbox.client())
+    async with Scope(this_task()) as scope:
+        serving = scope.spawn(mailbox.serve, _work, target=Target.LOCAL)
+        async for _ in told:
+            pass
+        mailbox.finish()
+        await serving
+
+
 class _Unreadable:
     """A handler that a helper's process cannot unpickle."""
 
@@ -327,6 +339,27 @@ class TestLeaving:
 
         _lead(rt, script)
 
+    def test_such_a_request_keeps_its_place_until_its_turn(self, rt, target):
+        async def script(lead: _Lead) -> None:
+            client = (await lead.helper(target, config=_QUICK)).client
+            at_work = await lead.asked(client, "a")
+            assert await lead.events.arecv(LIMIT) == ("started", "a")
+            leaving = await lead.asked(client, "b")
+            with pytest.raises(FullError):
+                await client.tell("news")  # after "b", which has the one place by then
+
+            leaving.cancel()
+            await asyncio.wait([leaving])
+
+            with pytest.raises(FullError):
+                await client.try_ask(lead.job("c"))
+            lead.go.close()
+            assert await at_work == "A"
+            assert await client.ask(lead.job("c")) == "C"
+            assert await lead.events.arecv(LIMIT) == ("started", "c")
+
+        _lead(rt, script)
+
     def test_a_thread_whose_asker_left_is_waited_for(self, test_logger):
         async def script(lead: _Lead) -> None:
             # Stopped after the helper's thread, so given up after it, if that is
@@ -420,6 +453,26 @@ class TestFinish:
 
             assert first == "first"
             assert isinstance(rest, GoneError)
+
+        _lead(rt, script)
+
+    def test_those_who_wait_are_told_while_it_is_still_at_work(self, rt, target):
+        async def script(lead: _Lead) -> None:
+            clients, told = Chan[Client](None), Chan[None](None)
+            lead.scope.spawn(_serve_until_told, clients, told, target=target)
+            client = await clients.arecv(LIMIT)
+            at_work = await lead.asked(client, "a")
+            assert await lead.events.arecv(LIMIT) == ("started", "a")
+            waits = await lead.asked(client, "b")
+            await client.tell("news")  # accepted after "b", which is in there by then
+
+            told.close()
+
+            with pytest.raises(GoneError):
+                await asyncio.wait_for(waits, LIMIT)
+            assert not at_work.done()
+            lead.go.close()
+            assert await at_work == "A"
 
         _lead(rt, script)
 

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Iterator
 from typing import Any
 
@@ -48,8 +49,9 @@ class HandMailbox:
         asked.content.reply.send(chunk, LIMIT)
 
     def answer(self, asked: Asked, response: Response) -> None:
-        """Send the response."""
-        asked.answer.send(Outcome(response, None), LIMIT)
+        """Send the response; as with a real mailbox, one who has left misses it."""
+        with contextlib.suppress(ChanClosedError):
+            asked.answer.send(Outcome(response, None), LIMIT)
 
     def has_left(self, asked: Asked) -> bool:
         """Whether who asked has left, or does within the limit."""

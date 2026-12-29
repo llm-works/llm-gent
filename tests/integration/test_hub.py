@@ -5,11 +5,11 @@
 
 import asyncio
 import contextlib
+import math
 import os
 import queue
 import signal
 import threading
-import time
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ClassVar
@@ -20,12 +20,18 @@ from appinfra.app.fastapi.runtime.server import Server
 from appinfra.rate_limit import Backoff
 from appinfra.runtime import (
     Chan,
+    FlatTimeout,
+    ReducedTimeout,
     Runtime,
     StoppedError,
     Target,
+    TaskKind,
     TaskState,
+    TimeoutContext,
+    TimeoutPolicy,
     this_task,
 )
+from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import NotReadyError, Service, Services
 
 from llm_gent.agents.default import Agent, ChatAgent
@@ -205,14 +211,10 @@ def _echo_config(name: str, execution: str) -> DotDict:
     )
 
 
-_ACCEPT_SECS = 0.5
-"""How long a request to a mailbox may take to be accepted, where a test needs that short."""
-
-
 class _Echo(ChatAgent):
     """Answers with its name and the question, reporting one step first.
 
-    To "hang" it never answers, to "slow" after ``_ACCEPT_SECS``, and to "hold" once released.
+    To "hang" it never answers, and to "hold" once released.
     """
 
     release = threading.Event()
@@ -226,8 +228,6 @@ class _Echo(ChatAgent):
             on_step(AskStep("thinking", {"about": question}))
         if question == "hang":
             threading.Event().wait(60.0)  # its process is killed before
-        elif question == "slow":
-            time.sleep(1.2 * _ACCEPT_SECS)
         elif question == "hold":
             self.release.wait(30.0)
         return ExecutionResult(success=True, content=f"{self.name}: {question}", session="s")
@@ -265,6 +265,15 @@ class _Cycles(_Echo):
     def run_once(self) -> ExecutionResult:
         self._count_cycle()
         return ExecutionResult(success=True, content="", session="s")
+
+
+class _HeldCycles(_Cycles):
+    """Is in each cycle until it is released."""
+
+    def run_once(self) -> ExecutionResult:
+        result = super().run_once()  # tells the hub that it is in here
+        self.release.wait(30.0)
+        return result
 
 
 class _OwnCycles(_Cycles):
@@ -318,6 +327,7 @@ class Factory(DefaultFactory):
         kinds = {
             "never_starts": _NeverStarts,
             "scheduled_cycles": _Cycles,
+            "held_cycles": _HeldCycles,
             "own_cycles": _OwnCycles,
             "returns": _Returns,
             "runs_on": _RunsOn,
@@ -350,12 +360,6 @@ class TestAsks:
 
         with pytest.raises(KeyError, match="Agent not found: a"):
             hub.ask("a", "hello")
-
-    def test_an_answer_may_take_longer_than_a_request_to_be_accepted(self, hub, execution):
-        hub._config.mailbox = MailboxConfig(accept_timeout=_ACCEPT_SECS)
-        hub.start_agent("a", _echo_config("a", execution))
-
-        assert hub.ask("a", "slow", timeout=20.0) == Answer("a: slow", "s")
 
     def test_one_told_to_shut_down_says_so_and_is_not_restarted(self, hub, execution):
         entry = hub.start_agent("a", _echo_config("a", execution))
@@ -444,24 +448,75 @@ class TestABusyAgent:
         stop.result(20.0)
 
 
+@pytest.mark.parametrize("whole_hub", [False, True], ids=["its-agent", "the-hub"])
+class TestTheTimeOfAStop:
+    """What an agent works on as it is stopped has all of ``stop_timeout`` to end."""
+
+    @pytest.fixture
+    def given(self, monkeypatch):
+        """The seconds each stop of agent "a" gives the task it works in."""
+        seconds = queue.Queue[float]()
+
+        def recorded(give: Any) -> Any:
+            def record(policy: TimeoutPolicy, ctx: TimeoutContext) -> float:
+                stopped, total = ctx, give(policy, ctx)
+                while stopped.owners:
+                    stopped = stopped.owners[0]
+                works = ctx.kind is TaskKind.THREAD or ctx.name == "cycles-a"
+                if stopped.name == "a" and works and total < math.inf:
+                    seconds.put(total)
+                return total
+
+            return record
+
+        for kind in (FlatTimeout, ReducedTimeout):
+            monkeypatch.setattr(kind, "give", recorded(kind.give))
+        return seconds
+
+    @pytest.mark.parametrize("work", ["ask", "cycle"])
+    def test_work_under_way_has_all_of_it(self, threads, hub, given, work, whole_hub):
+        _Echo.release.clear()
+        config = _echo_config("a", "thread")
+        if work == "cycle":
+            config |= {"held_cycles": True, "schedule": {"interval": 0}}
+        entry = hub.start_agent("a", DotDict(config))
+        try:
+            if work == "ask":
+                next(hub.ask_stream("a", "hold", timeout=20.0))
+            else:
+                send_until(lambda: None, holds(lambda: entry.stats.ticks == 1))
+
+            stop = threads.submit(hub.stop) if whole_hub else threads.submit(hub.stop_agent, "a")
+
+            limit = hub._config.stop_timeout + RuntimeConfig().kill_timeout
+            assert given.get(timeout=20.0) == limit
+        finally:
+            _Echo.release.set()
+        stop.result(20.0)
+
+
 @pytest.mark.parametrize("execution", ["thread", "process"])
 def test_who_asks_and_is_stopped_does_not_wait_for_the_answer(hub, test_logger, execution):
-    hub._config.stop_timeout = 0.05  # the agent never ends by itself
+    hub._config.stop_timeout = 0.05  # one in a process of its own is not released
+    _Echo.release.clear()
     hub.start_agent("a", _echo_config("a", execution))
     working = threading.Event()
 
     def ask() -> None:
-        for _ in hub.ask_stream("a", "hang", timeout=60.0):
+        for _ in hub.ask_stream("a", "hold", timeout=60.0):
             working.set()
 
     with Runtime(test_logger) as rt:
         task = rt.spawn(ask, target=Target.LOCAL)
-        assert working.wait(20.0)
+        try:
+            assert working.wait(20.0)
 
-        task.cancel()
+            task.cancel()
 
-        with pytest.raises(StoppedError):
-            task.wait(10.0)
+            with pytest.raises(StoppedError):
+                task.wait(10.0)
+        finally:
+            _Echo.release.set()
 
 
 def test_an_agent_whose_config_names_another_is_not_started(hub):

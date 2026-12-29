@@ -64,7 +64,8 @@ class Asker(ABC):
     ) -> Iterator[AskStep | Answer]:
         """Ask as :meth:`ask` does, yielding the agent's steps as it reports them, then the answer.
 
-        ``timeout`` bounds the wait for each step, not the whole ask.
+        ``timeout`` bounds the wait for each step, not the whole ask. The agent waits while 100
+        steps are unread.
         """
         req = AskRequest(question=question, session=session, kwargs=kwargs or {}, stream=True)
         for chunk in self.forward(name, req, timeout):

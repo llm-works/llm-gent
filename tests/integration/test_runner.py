@@ -3,6 +3,7 @@
 
 """The runners on a real runtime: an agent's own loop, and AgentRunner as a service."""
 
+import asyncio
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +15,7 @@ from appinfra.runtime import (
     Latest,
     Runtime,
     Scope,
+    StoppedError,
     StopSignal,
     Target,
     TaskState,
@@ -148,8 +150,57 @@ class _FailingAgent(_LoopAgent):
         raise ValueError("agent failed")
 
 
+class _HeldAgent(_LoopAgent):
+    """An agent whose own run() raises on its stop, with a request it works on until released."""
+
+    def __init__(self, stopping: StopSignal, failure: Exception) -> None:
+        super().__init__()
+        self.working, self.release = StopSignal(), StopSignal()
+        self._stopping, self._failure = stopping, failure
+
+    def run(self) -> None:
+        self._stopping.wait()
+        raise self._failure
+
+    def record_feedback(self, message: str) -> None:
+        self.working.set()
+        self.release.wait(10.0)
+
+
 class TestManagedAgentLoop:
     """A task of the service serves requests while the agent's own run() runs."""
+
+    @pytest.mark.parametrize("failure", [StoppedError("told to stop"), ValueError("agent failed")])
+    def test_a_retired_agent_answers_the_request_under_way_though_its_run_raises(
+        self, runtime, failure
+    ):
+        """A wait on the stop raises StoppedError: that is how a run() may well end."""
+        service = StubService()
+        agent = _HeldAgent(service.stopping, failure)
+
+        async def serve_and_ask() -> None:
+            runner = _runner(agent, service)
+            finish = runner._mailbox.finish
+
+            def finish_and_release() -> None:
+                finish()
+                agent.release.set()  # not before run() has raised, and the runner has seen it
+
+            runner._mailbox.finish = finish_and_release  # type: ignore[method-assign]
+            delivery = Delivery(FeedbackRequest(message="hi"), new_reply())
+            async with Scope(this_task()) as scope:
+                serving = scope.spawn(runner.serve, target=Target.LOCAL)
+                asking = scope.spawn(runner.client().ask, delivery, target=Target.LOCAL)
+                assert await agent.working.stopped(10.0)
+                service.retire()
+                try:
+                    assert (await asking).success
+                finally:
+                    agent.release.set()
+                with pytest.raises(type(failure), match=str(failure)):
+                    await serving
+
+        runtime.spawn(serve_and_ask, target=Target.LOCAL).wait(30.0)
 
     def test_a_stop_ends_request_serving_while_run_still_runs(self, runtime):
         """The stop reaches the request task's wait at once, not after agent.run() returns."""
@@ -198,6 +249,26 @@ class TestManagedAgentLoop:
 
         with pytest.raises(ValueError, match="not served"):
             runtime.spawn(serve, target=Target.LOCAL).wait(30.0)
+
+    def test_a_failure_to_serve_is_logged_while_agent_run_goes_on(self, runtime):
+        """The run fails with it only once agent.run() returns, which may take long."""
+        error, logged, in_time = ValueError("not served"), threading.Event(), []
+        agent, lg = _LoopAgent(), MagicMock()
+        agent.run = lambda: in_time.append(logged.wait(10.0))  # type: ignore[attr-defined]
+        lg.warning.side_effect = lambda *_, **__: logged.set()
+
+        async def serve() -> None:
+            runner = _runner(agent, StubService())
+            runner._lg = lg
+            runner._mailbox.serve = AsyncMock(side_effect=error)
+            await runner.serve()
+
+        with pytest.raises(ValueError, match="not served"):
+            runtime.spawn(serve, target=Target.LOCAL).wait(30.0)
+        assert in_time == [True]
+        lg.warning.assert_called_once_with(
+            "request serving ended", extra={"agent": "own-loop", "exception": error}
+        )
 
 
 class _TakesTurns(_LoopAgent):
@@ -256,6 +327,28 @@ def test_a_cycle_that_is_due_waits_for_one_request_not_for_all(runtime, test_log
     first, last = agent.log.index("first"), max(agent.log.index(r) for r in requests)
     assert "cycle" in agent.log[first:last]
     assert not agent.overlapped
+
+
+class _ExitingAgent(_LoopAgent):
+    """An agent whose cycle raises what is no Exception."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self._error = error
+
+    def run_once(self) -> None:
+        raise self._error
+
+
+@pytest.mark.parametrize("error", [SystemExit(1), asyncio.CancelledError()], ids=repr)
+def test_the_run_fails_with_its_cycles(runtime, error):
+    """It would go on without any, looking healthy, and no restart policy would act."""
+    runner = _managed(_ExitingAgent(error), schedule_interval=0)
+
+    task = runtime.spawn(runner.serve, target=Target.LOCAL)
+
+    assert task.join(5.0)
+    assert task.state is TaskState.FAILED
 
 
 def test_a_chat_agents_steps_wait_for_a_slow_reader(runtime):

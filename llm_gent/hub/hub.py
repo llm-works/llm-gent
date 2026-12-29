@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import Runtime, Target
+from appinfra.runtime import FlatTimeout, Runtime, Target
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -46,7 +46,7 @@ from ..bus.protocol import (
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
 from ..mailbox import Config as MailboxConfig
 from ..runtime.asker import Asker
-from ..runtime.service import AgentService, spawn_agent, stop_agent, target_of
+from ..runtime.service import AgentService, end_agent, spawn_agent, stop_agent, target_of
 from .heartbeat import HeartbeatService
 from .registry import AgentEntry, AgentType, Registry
 from .runs import RunsService, follow
@@ -197,7 +197,7 @@ class Hub(Asker):
         # One by one: a cancel of the Services gives each service only a share of its timeout
         for name in list(self._injected):
             try:
-                runs.append(self._services.remove(name, timeout=timeout))
+                runs.append(end_agent(self._services, name, timeout))
             except Exception as e:
                 self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
         for run in runs:
@@ -374,7 +374,7 @@ class Hub(Asker):
             if self._injected.get(name) is not start:
                 return  # the agent is gone (stopped, or its start failed), or was started since
             if run is not None:  # looked up before the check: no later start's
-                run.cancel(self._config.stop_timeout)
+                run.cancel(FlatTimeout(self._config.stop_timeout))  # as end_agent() does
         try:
             if self._injected.get(name) is start:
                 self._stop_in_turn(name, start)

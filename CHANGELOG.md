@@ -19,7 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llm_gent.core.Run`, a handle on one execution (await it, `halt()` it, check `done`).
 - Streamed asks: `ask(..., on_step=)` reports each model call answering the question as an
   `AskStep`; `Hub.ask_stream` yields the steps, then the answer, and
-  `POST /agents/{name}/ask/stream` sends them as server-sent events.
+  `POST /agents/{name}/ask/stream` sends them as server-sent events. The agent waits while 100
+  steps are unread.
 - `BusTrait`: a prompt agent with a `bus: {}` section, or any after `agent.use(BusTrait)`, asks
   other agents by name (`agent.require(BusTrait).ask(...)`, `ask_stream`) and can be asked by them,
   also in other programs. A platform has the trait from `PlatformFactory.with_bus(bus.link())`, a
@@ -109,8 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   killed, a thread left running. An agent's start has no time limit.
 - `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
   heartbeat runs as a service on its `Services`.
-- An agent runs as a coroutine, with a thread only while it works on a request or a cycle. Its own
-  `run()` has one until it returns, which it must once `this_task().stop` is set.
+- Breaking: an agent runs as a coroutine, with a thread only while it works on a request or a
+  cycle: one at a time, each perhaps on another thread, so nothing an agent or a `Handler` keeps
+  may be bound to one. Its own `run()` has one until it returns, which it must once
+  `this_task().stop` is set.
 - Whoever waits for an agent's answer is told at once that the agent was stopped, also if the agent
   is at work on that request.
 - An agent's `schedule.interval` must be between 0 and `threading.TIMEOUT_MAX` seconds: a

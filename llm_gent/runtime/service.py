@@ -10,12 +10,13 @@ an ask or a cycle, runs on a thread meanwhile.
 
 from __future__ import annotations
 
+import math
 import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import Chan, Target, this_task
+from appinfra.runtime import Chan, FlatTimeout, Target, this_task
 from appinfra.service import (
     AsyncService,
     DuplicateServiceError,
@@ -78,10 +79,19 @@ def stop_agent(services: Services, name: str, timeout: float) -> None:
 
     Past ``timeout`` seconds its process is killed; a thread is left running.
     """
-    # Given here, not left to the runtime's stop_timeout: the runtime may be shared
-    task = services.remove(name, timeout=timeout)
+    task = end_agent(services, name, timeout)
     if task is not None:
         task.join()
+
+
+def end_agent(services: Services, name: str, timeout: float) -> ServiceTask | None:
+    """Tell agent service ``name`` to end for good, as :func:`stop_agent` does; its run, to join."""
+    # Without a limit here: remove() takes seconds only, which give the agent's work a share of them
+    task = services.remove(name, timeout=math.inf)
+    if task is not None:
+        # Given here, not left to the runtime's stop_timeout: the runtime may be shared
+        task.cancel(FlatTimeout(timeout))
+    return task
 
 
 class AgentService(AsyncService):
@@ -93,7 +103,7 @@ class AgentService(AsyncService):
     Lifecycle:
     - setup(): Create platform, factory, agent, start agent, tell the hub, then join the bus if the
       agent has a BusTrait (ready after both)
-    - run(): Serve the agent through its runner until the service's ``stopping`` signal is set
+    - run(): Serve the agent through its runner until the service is cancelled or retired
     - finalize(): Close the mailbox, stop the agent, close the platform
     """
 
@@ -133,7 +143,7 @@ class AgentService(AsyncService):
         await this_task().call(self._set_up)
 
     async def run(self) -> None:
-        """Serve the agent through its runner until ``stopping`` is set."""
+        """Serve the agent through its runner until cancelled or retired."""
         if self._runner is None:
             raise RuntimeError("setup() must be called before run()")
         await self._runner.serve()

@@ -4,11 +4,12 @@
 """Tests for how a request reaches an agent's mailbox, and its reply the one who asked."""
 
 import asyncio
+import contextlib
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from appinfra.runtime import ChanClosedError
+from appinfra.runtime import Chan, ChanClosedError
 
 from llm_gent.bus.delivery import Delivery, deliver, new_reply
 from llm_gent.bus.protocol import AskProgress, AskRequest, AskResponse, Response
@@ -19,6 +20,15 @@ from llm_gent.runtime.link import Run
 pytestmark = pytest.mark.unit
 
 REQUEST = AskRequest(question="what?")
+
+
+async def _read(reply: Chan[Response]) -> list[Response]:
+    """The chunks of a reply that has ended; TimeoutError, at once, if it has not."""
+    chunks = []
+    with contextlib.suppress(ChanClosedError):
+        while True:
+            chunks.append(await reply.arecv(0))
+    return chunks
 
 
 class TestDeliver:
@@ -35,7 +45,7 @@ class TestDeliver:
 
         await deliver("a", ask, REQUEST, reply)
 
-        assert [chunk async for chunk in reply] == [step, last]
+        assert await _read(reply) == [step, last]
 
     @pytest.mark.parametrize(
         ("raised", "error"),
@@ -51,7 +61,7 @@ class TestDeliver:
 
         await deliver("a", AsyncMock(side_effect=raised), REQUEST, reply)
 
-        [last] = [chunk async for chunk in reply]
+        [last] = await _read(reply)
         assert (last.id, last.success, last.error) == (REQUEST.id, False, error)
 
     async def test_a_reader_that_has_left_misses_the_response(self):
@@ -67,8 +77,7 @@ class TestDeliver:
         with pytest.raises(asyncio.CancelledError):
             await deliver("a", AsyncMock(side_effect=asyncio.CancelledError), REQUEST, reply)
 
-        with pytest.raises(ChanClosedError):
-            await reply.arecv()
+        assert await _read(reply) == []
 
 
 class TestRun:

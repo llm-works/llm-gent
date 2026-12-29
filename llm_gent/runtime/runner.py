@@ -85,7 +85,7 @@ _Send = Callable[[Response], object]
 class BaseAgentRunner(ABC):
     """ABC for swarm participants: answers what comes to an agent's mailbox with its Handler.
 
-    Subclasses serve it until ``_stop``, the service's ``stopping``, is set.
+    Subclasses serve it until their service is cancelled or retired.
     """
 
     _service: Service  # whose run this is; set by the subclass
@@ -105,7 +105,7 @@ class BaseAgentRunner(ABC):
 
     @property
     def _stop(self) -> StopSignal:
-        """The signal that ends the run: the service's ``stopping``."""
+        """The service's ``stopping``: set once the run is to end, which it does not end by itself."""
         return self._service.stopping
 
     @property
@@ -231,8 +231,9 @@ class ManagedAgentRunner(BaseAgentRunner):
     Wraps an Agent instance, adapting it to the Handler protocol, and serves
     the mailbox it is asked through, which it gives the hub on ``runs``. Adds
     scheduled execution via appinfra's Ticker and supports agent-controlled
-    loops via agent.run(). ``service`` is the one the runner runs in, whose
-    ``stopping`` ends its run.
+    loops via agent.run(). ``service`` is the one the runner runs in: its
+    ``retire()`` must call :meth:`finish`, which is what ends a run that is not
+    cancelled.
     """
 
     def __init__(
@@ -251,6 +252,7 @@ class ManagedAgentRunner(BaseAgentRunner):
         self._service = service
         self._turn = threading.Lock()  # a request and a scheduled cycle take turns
         self._schedule_interval = schedule_interval
+        self._cycles_failed = False
 
         if schedule_interval is not None and schedule_interval > 0:
             self._ticker: Ticker | None = Ticker(
@@ -336,30 +338,48 @@ class ManagedAgentRunner(BaseAgentRunner):
         """Framework-controlled loop: serve requests, a cycle taking its turn when one is due."""
         mode = self._get_execution_mode()
         self._lg.trace("entering framework run loop", extra={"agent": self._agent_id, "mode": mode})
-        if mode != "message-only":
-            scope.spawn(self._run_cycles, name=f"cycles-{self._agent_id}", target=Target.LOCAL)
+        if mode == "message-only":
+            await self._mailbox.serve(self._work_on)
+            return
+        name = f"cycles-{self._agent_id}"
+        cycles = scope.spawn(self._run_cycles, name=name, target=Target.LOCAL)
         await self._mailbox.serve(self._work_on)
+        if self._cycles_failed:
+            await cycles  # raises what they failed with
 
     async def _run_agent_loop(self, scope: Scope, run: Callable[[], Any]) -> None:
         """Run the agent's own ``run``, serving requests in a task of ``scope`` meanwhile.
 
         agent.run() gets a thread for as long as it runs. It must return once
         ``this_task().stop``, the service's ``stopping``, is set, and pass that
-        stop to its blocking waits. The run ends when agent.run() returns and the
-        request under way is answered, and fails if serving requests failed.
+        stop to its blocking waits. The run ends when agent.run() returns, or raises
+        on its stop, and the request under way is answered; it fails if serving failed.
         """
         name = f"req-{self._agent_id}"
-        serving = scope.spawn(self._mailbox.serve, self._work_on, name=name, target=Target.LOCAL)
+        serving = scope.spawn(self._serve_requests, name=name, target=Target.LOCAL)
         try:
             await this_task().call(run)
         except Exception:
             # The stop it failed on, if one came, would replace the failure as the scope is left
             with contextlib.suppress(asyncio.CancelledError):
                 async with scope:
-                    pass
+                    if not self._running:  # its way to end on its stop: as if it had returned
+                        self._mailbox.finish()
+                        await serving.ajoin()
             raise
         self._mailbox.finish()
         await serving
+
+    async def _serve_requests(self) -> None:
+        """Serve the mailbox; a failure is logged now, as agent.run() may go on for long."""
+        try:
+            await self._mailbox.serve(self._work_on)
+        except StoppedError:
+            raise  # the service is being stopped
+        except Exception as e:
+            extra = {"agent": self._agent_id, "exception": e}
+            self._lg.warning("request serving ended", extra=extra)
+            raise
 
     def _work_on(self, letter: MailboxRequest | Announcement) -> Response:
         """As the base's, in turn with the cycles; StoppedError if nobody waits by then."""
@@ -380,11 +400,16 @@ class ManagedAgentRunner(BaseAgentRunner):
         return "message-only"
 
     async def _run_cycles(self) -> None:
-        """Run each cycle once it is due, on a thread; an agent with a schedule runs this."""
-        while True:
-            await asyncio.sleep(self._next_cycle_in())
-            if self._should_run_cycle():
-                await this_task().call(self._run_cycle)
+        """Run each cycle once it is due, on a thread; what ends this ends serving, too."""
+        try:
+            while True:
+                await asyncio.sleep(self._next_cycle_in())
+                if self._should_run_cycle():
+                    await this_task().call(self._run_cycle)
+        except BaseException:  # a SystemExit of the agent's, say, or no thread is to be had
+            self._cycles_failed = True
+            self._mailbox.finish()
+            raise
 
     def _next_cycle_in(self) -> float:
         """Seconds until the next cycle of a schedule is due: 0 when continuous."""
@@ -463,7 +488,7 @@ class AgentRunner(BaseAgentRunner, AsyncService):
         await this_task().call(self._join)
 
     async def run(self) -> None:
-        """Serve requests until ``stopping`` is set, heeding the hub's broadcasts meanwhile."""
+        """Serve requests until cancelled or retired, heeding the hub's broadcasts meanwhile."""
         self._lg.trace("entering external agent run loop", extra={"agent": self._agent_id})
         async with Scope(this_task()) as scope:
             scope.spawn(self._heed, name=f"heed-{self._agent_id}", target=Target.LOCAL)
