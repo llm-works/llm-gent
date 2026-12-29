@@ -26,6 +26,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hub's always.
 - `llm_gent.runtime.AgentHandler`: with it, an `AgentRunner` serves an `Agent` in a program outside
   the hub.
+- `llm_gent.mailbox`: a task spawns helpers, on its event loop or in processes of their own, and
+  gives them work through their mailboxes, without a hub or a bus. Requests are queued and answered
+  one by one; `announce()` writes to many.
 
 ### Changed
 
