@@ -18,6 +18,7 @@ from appinfra.runtime import (
     ChanRecv,
     Latest,
     Scope,
+    StoppedError,
     Target,
     Task,
     TaskDone,
@@ -65,15 +66,20 @@ class Mailbox:
 
         The one task an idle owner needs: each letter is worked on in a task of its own.
         """
-        async with Scope(this_task()) as scope:
-            try:
-                async for letter in self._letters:
-                    if isinstance(letter, Asked):
-                        await self._work(scope, handler, letter)
-                    else:
-                        await self._heed(scope, handler, letter)
-            finally:
-                self.close()  # before the wait for the work under way: its asker is told at once
+        try:
+            async with Scope(this_task()) as scope:
+                try:
+                    _check(handler)
+                    async for letter in self._letters:
+                        if isinstance(letter, Asked):
+                            await self._work(scope, handler, letter)
+                        else:
+                            await self._heed(scope, handler, letter)
+                except asyncio.CancelledError:
+                    self.close()  # before the wait for the work under way: its asker is told now
+                    raise
+        finally:
+            self.close()  # last: an asker, once told, may cancel this task, which hides its failure
 
     async def _work(self, scope: Scope, handler: Handler, asked: Asked) -> None:
         """Have a request answered; stop the work once its asker has left."""
@@ -86,7 +92,13 @@ class Mailbox:
         if over.is_closed():
             return
         done: Chan[TaskDone] = Chan(None)
-        work = scope.spawn(handler, Request(asked.content), target=Target.LOCAL, done=done)
+        try:
+            work = scope.spawn(handler, Request(asked.content), target=Target.LOCAL, done=done)
+        except StoppedError:
+            raise  # the owner is being stopped
+        except Exception as e:  # e.g. no thread is to be had now: the next letter may get one
+            await self._answer(asked, Outcome(None, _describe(e)))
+            return
         over.follow(done)
         try:
             ended = await over.awaited(lambda end: end is not None)
@@ -95,22 +107,28 @@ class Mailbox:
             limit = math.inf if work.kind is TaskKind.THREAD else None
             await work.cancel(limit).ajoin()
             return
-        await self._answer(asked, ended)
+        error = None if ended.error is None else _describe(ended.error)
+        await self._answer(asked, Outcome(ended.result, error))
 
     async def _heed(self, scope: Scope, handler: Handler, letter: Announcement) -> None:
         """Have an announcement read; nobody waits, so a failure is logged."""
         done: Chan[TaskDone] = Chan(None)
-        scope.spawn(handler, letter, target=Target.LOCAL, done=done)
-        ended = await done.arecv()
-        if ended.error is not None:
-            self._lg.warning("announcement not handled", extra={"exception": ended.error})
+        try:
+            scope.spawn(handler, letter, target=Target.LOCAL, done=done)
+        except StoppedError:
+            raise  # the owner is being stopped
+        except Exception as e:
+            error: BaseException | None = e
+        else:
+            error = (await done.arecv()).error
+        if error is not None:
+            self._lg.warning("announcement not handled", extra={"exception": error})
 
-    async def _answer(self, asked: Asked, ended: TaskDone) -> None:
+    async def _answer(self, asked: Asked, outcome: Outcome) -> None:
         """Send the asker how the work ended; one that has left misses it."""
-        error = None if ended.error is None else _describe(ended.error)
         try:
             try:
-                await self._send(asked, Outcome(ended.result, error))
+                await self._send(asked, outcome)
             except (ChanClosedError, TimeoutError):
                 raise
             except Exception as e:  # it cannot go to the asker's process
@@ -145,8 +163,7 @@ async def spawn(
     Raises:
         RuntimeError: It did not start.
     """
-    if inspect.isasyncgenfunction(handler):  # else the first letter would end the helper
-        raise TypeError("an async generator function cannot be a handler: it answers nothing")
+    _check(handler)  # here too, so that the lead is told, and not whoever asks first
     ready: Chan[Client] = Chan(None)
     task = scope.spawn(_help, handler, config, ready, name=name, target=target)
     try:
@@ -166,6 +183,14 @@ async def _help(handler: Handler, config: Config, ready: Chan[Client]) -> None:
     mailbox = Mailbox(this_task().lg, config)
     ready.post(mailbox.client())
     await mailbox.serve(handler)
+
+
+def _check(handler: Handler) -> None:
+    """Refuse what could answer no request."""
+    if not callable(handler):
+        raise TypeError(f"a handler must be callable, not {handler!r}")
+    if any(map(inspect.isasyncgenfunction, (handler, type(handler).__call__))):
+        raise TypeError("an async generator cannot be a handler: it answers nothing")
 
 
 def _describe(error: BaseException) -> str:

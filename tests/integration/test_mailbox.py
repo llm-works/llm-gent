@@ -6,6 +6,7 @@
 import asyncio
 import contextlib
 import os
+import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
 from dataclasses import dataclass
 from typing import Any
@@ -33,6 +34,7 @@ from llm_gent.mailbox import (
     FullError,
     GoneError,
     Helper,
+    Mailbox,
     Request,
     announce,
     spawn,
@@ -119,6 +121,19 @@ async def _fail_mutely(letter: Request | Announcement) -> Any:
 async def _generate(letter: Request | Announcement) -> AsyncGenerator[Any]:
     """No handler: an async generator, which answers nothing."""
     yield letter.content
+
+
+class _Generator:
+    """No handler either: calling it makes an async generator."""
+
+    async def __call__(self, letter: Request | Announcement) -> AsyncGenerator[Any]:
+        """As :func:`_generate`."""
+        yield letter.content
+
+
+def _no_threads() -> Any:
+    """Has every start of a thread fail meanwhile, as at the system's limit."""
+    return patch.object(threading.Thread, "start", side_effect=RuntimeError("no more threads"))
 
 
 async def _end_the_process(letter: Request | Announcement) -> Any:
@@ -272,6 +287,15 @@ class TestRequests:
 
         _lead(rt, script)
 
+    def test_a_request_whose_work_cannot_start_fails_alone(self, rt):
+        async def script(lead: _Lead) -> None:
+            client = (await lead.helper(Target.LOCAL, _on_a_thread)).client
+            with _no_threads(), pytest.raises(FailedError, match="no more threads"):
+                await client.ask(None)
+            assert await client.ask(None)
+
+        _lead(rt, script)
+
     def test_helpers_ask_each_other(self, rt, target):
         async def script(lead: _Lead) -> None:
             first = await lead.helper(target, _ask_on)
@@ -388,6 +412,17 @@ class TestAnnouncements:
         with _warnings(test_logger) as logged:
             _lead(rt, script)
 
+    def test_one_whose_work_on_it_cannot_start_works_on(self, rt, test_logger):
+        async def script(lead: _Lead) -> None:
+            client = (await lead.helper(Target.LOCAL, _on_a_thread)).client
+            with _no_threads():
+                await client.tell("news")
+                assert str((await logged.arecv(LIMIT))["exception"]) == "no more threads"
+            assert await client.ask(None)
+
+        with _warnings(test_logger) as logged:
+            _lead(rt, script)
+
 
 class TestSpawn:
     """What a helper costs, and one that does not start."""
@@ -445,10 +480,32 @@ class TestSpawn:
             _lead(rt, script)
         assert len(logged) == 0
 
-    def test_an_async_generator_is_refused_as_a_handler(self, rt):
+    def test_one_that_fails_is_logged_though_its_lead_leaves_at_once(self, rt, test_logger):
+        helpers = []
+
         async def script(lead: _Lead) -> None:
-            with pytest.raises(TypeError, match="async generator"):
-                await lead.helper(Target.LOCAL, _generate)
+            helpers.append(await lead.helper(Target.LOCAL))
+            await helpers[0].client.ask(None)
+
+        broken = patch.object(Mailbox, "_work", side_effect=OSError("broken"))
+        with _warnings(test_logger) as logged, broken, pytest.raises(GoneError):
+            _lead(rt, script)
+
+        assert helpers[0].task.state is TaskState.FAILED
+        assert str(logged.recv(LIMIT)["exception"]) == "broken"
+        assert len(logged) == 0
+
+    @pytest.mark.parametrize("handler", [_generate, _Generator(), None])
+    def test_what_cannot_answer_is_refused_as_a_handler(self, rt, handler, test_logger):
+        async def script(lead: _Lead) -> None:
+            with pytest.raises(TypeError, match="handler"):
+                await lead.helper(Target.LOCAL, handler)
             assert not lead.scope.tasks
+
+            mailbox = Mailbox(test_logger, Config())
+            with pytest.raises(TypeError, match="handler"):
+                await asyncio.wait_for(mailbox.serve(handler), LIMIT)
+            with pytest.raises(GoneError):
+                await mailbox.client().try_ask("hello")
 
         _lead(rt, script)
