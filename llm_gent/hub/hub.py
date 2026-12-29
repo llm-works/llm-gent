@@ -7,8 +7,8 @@ The Hub is the single coordinator for a swarm. It owns:
 - Unified agent registry (membership, health, config, state)
 - appinfra Services on a runtime of its own (injected agents as services, with restart policies)
 - the bus of its process, one of those services: the hub asks agents of other programs over it,
-  its own (injected) ones over an Inbox each. One of those with a BusTrait is on the bus too, to
-  ask other agents and be asked by them
+  its own (injected) ones through a mailbox each. One of those with a BusTrait is on the bus too,
+  to ask other agents and be asked by them
 
 All agent operations go through the Hub: start, stop, ask, feedback.
 """
@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import InboxConfig, Runtime, Target
+from appinfra.runtime import Runtime, Target
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -44,6 +44,7 @@ from ..bus.protocol import (
     UnregisterResponse,
 )
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
+from ..mailbox import Config as MailboxConfig
 from ..runtime.asker import Asker
 from ..runtime.service import AgentService, spawn_agent, stop_agent, target_of
 from .heartbeat import HeartbeatService
@@ -64,11 +65,9 @@ class HubConfig:
     """Configuration for the swarm hub."""
 
     bus: CoordinatorBusConfig = field(default_factory=CoordinatorBusConfig)
-    # Limits of each injected agent's Inbox: with max_pending requests unanswered, by default 100,
-    # it is busy and one more fails; a streamed answer waits while max_unread bytes are unread.
-    # The hub's own requests and those over the bus, to one with a BusTrait, count separately.
-    # response_timeout has no effect: every call of the hub has a timeout of its own
-    inbox: InboxConfig = field(default_factory=InboxConfig)
+    # Limits of each injected agent's mailbox: with capacity requests waiting, by default 100, it
+    # is busy. The hub's own requests are then sent again later, one over the bus fails
+    mailbox: MailboxConfig = field(default_factory=MailboxConfig)
     dead_timeout: float = 90.0
     health_check_interval: float = 30.0
     max_restarts: int = 3
@@ -113,8 +112,8 @@ class Hub(Asker):
         self._bus = ZMQCoordinatorBus(lg, config.bus)
         self._client = self._bus.client(HUB)
         self._registry = Registry(dead_timeout=config.dead_timeout)
-        self._runs = RunsService(self._registry)
         self._runtime = Runtime(lg)  # started by start()
+        self._runs = RunsService(self._registry, self._runtime)
         self._services: Services | None = None  # started by start()
         # The injected agents by name, starting ones too: a token of the start each came from
         self._injected: dict[str, object] = {}
@@ -332,7 +331,7 @@ class Hub(Asker):
                 config=config,
                 llm_config=llm_config or self._llm_config,
                 runs=self._runs.chan,
-                inbox_config=self._config.inbox,
+                mailbox_config=self._config.mailbox,
                 bus=self._bus.link(),
                 learn_config=learn_config or self._learn_config,
                 variables=self._variables,
@@ -403,9 +402,8 @@ class Hub(Asker):
             return  # a signal's stop(), on this thread: the name may be another program's by now
         entry = self._registry.get(name)
         self._registry.unregister(name)
-        if entry is not None and entry.run is not None:  # a thread left running does not end it
-            run, entry.run = entry.run, None  # not before: a restart's run could still come
-            run.end()
+        if entry is not None:  # not before: a restart's run could still come
+            entry.run = None  # here, as a thread left running does not end it
         holder = self._bus.holder(name)
         if self._tell_left(name):  # it has not left by itself: killed, or a thread left running
             self._bus.forget(holder)
@@ -427,11 +425,13 @@ class Hub(Asker):
     # =========================================================================
 
     def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:
-        """As :meth:`Asker.forward`: over the agent's Inbox if it is the hub's own, else the bus.
+        """As :meth:`Asker.forward`: through the agent's mailbox if it is the hub's own, else the bus.
+
+        While an agent of the hub's own is busy, the request is sent again later, until ``timeout``.
 
         Raises:
             KeyError: No agent of that name is registered.
-            StoppedError: The caller's task was stopped meanwhile; for an external agent only.
+            StoppedError: The caller's task was stopped meanwhile.
         """
         entry = self._require_agent(name)
         if entry.agent_type is not AgentType.INJECTED:

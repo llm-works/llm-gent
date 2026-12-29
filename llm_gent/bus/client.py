@@ -12,6 +12,7 @@ from typing import Any
 
 from appinfra.runtime import Chan, ChanClosedError, InboxClient, StopSignal, this_task
 
+from ..mailbox import Client as MailboxClient
 from .protocol import Message, RegisterRequest, Request, Response, UnregisterRequest
 
 
@@ -36,12 +37,12 @@ class Call:
 class Join(Call):
     """An agent's registration: it is on the bus for as long as its client reads the reply.
 
-    It is asked through ``inbox``. The bus closes ``notices`` once the agent
+    It is asked through ``mailbox``. The bus closes ``notices`` once the agent
     is off it, or as it stops. Outside the hub's program, the hub's broadcasts
     come on it: a heartbeat or a shutdown notice then waits for no request.
     """
 
-    inbox: InboxClient
+    mailbox: MailboxClient
     notices: Chan[Message]
 
 
@@ -54,13 +55,7 @@ class Publication:
     message: Message
 
 
-def no_answer(name: str, inbox: InboxClient, error: RuntimeError) -> str:
-    """Why asking agent ``name`` through ``inbox`` raised ``error``: it is busy if that is full."""
-    busy = inbox.pending_count >= inbox.config.max_pending
-    return f"agent {name} {'is busy' if busy else 'did not answer'}: {error}"
-
-
-def _callers_stop() -> StopSignal | None:
+def callers_stop() -> StopSignal | None:
     """The stop of the task this is called in; None outside of one."""
     try:
         return this_task().stop
@@ -98,12 +93,12 @@ class Client:
     def join(
         self,
         request: RegisterRequest,
-        inbox: InboxClient,
+        mailbox: MailboxClient,
         notices: Chan[Message],
         timeout: float,
         stop: StopSignal,
     ) -> Membership:
-        """Put the agent on the bus, to be asked through ``inbox``; see :class:`Join`.
+        """Put the agent on the bus, to be asked through ``mailbox``; see :class:`Join`.
 
         Keep the result: the agent leaves once nothing refers to it.
 
@@ -115,7 +110,7 @@ class Client:
         """
         if request.agent_id != self.name:
             raise ValueError(f"client of {self.name} cannot register {request.agent_id}")
-        reply = self._reply(Join(self.name, HUB, request, inbox, notices), timeout, stop)
+        reply = self._reply(Join(self.name, HUB, request, mailbox, notices), timeout, stop)
         response = next(reply)
         if not response.success:
             reply.close()
@@ -137,7 +132,7 @@ class Client:
         """As :meth:`submit`, yielding each chunk of the reply; ``timeout`` bounds each wait."""
         if isinstance(request, RegisterRequest | UnregisterRequest):
             raise ValueError("an agent registers with join(), and unregisters as it leaves")
-        return self._reply(Call(self.name, to, request), timeout, _callers_stop())
+        return self._reply(Call(self.name, to, request), timeout, callers_stop())
 
     def _reply(self, call: Call, timeout: float, stop: StopSignal | None) -> Generator[Response]:
         """Send ``call`` to the bus, and yield its reply; the bus knows once this is closed."""

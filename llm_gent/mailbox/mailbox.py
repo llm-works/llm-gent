@@ -51,6 +51,7 @@ class Mailbox:
         self._letters: Chan[Asked | Announcement] = Chan(config.capacity)
         # Nothing is sent on it: it closes with the mailbox, or its process, and ends every ask
         self._opened: Chan[None] = Chan(None)
+        self._finishing = False
 
     def client(self) -> Client:
         """A client that writes to it."""
@@ -59,6 +60,14 @@ class Mailbox:
     def close(self) -> None:
         """Take no more letters, and fail the requests not answered yet with a ``GoneError``."""
         self._opened.close()
+        self._letters.close()
+
+    def finish(self) -> None:
+        """Take no more letters, and have :meth:`serve` end once it is done with the one it is at.
+
+        The requests that wait then fail with a ``GoneError``. For any thread, a handler's too.
+        """
+        self._finishing = True  # first: the loop looks at it once it has taken a letter
         self._letters.close()
 
     async def serve(self, handler: Handler) -> None:
@@ -71,6 +80,8 @@ class Mailbox:
                 try:
                     _check(handler)
                     async for letter in self._letters:
+                        if self._finishing:
+                            break
                         if isinstance(letter, Asked):
                             await self._work(scope, handler, letter)
                         else:

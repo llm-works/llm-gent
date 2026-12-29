@@ -8,8 +8,8 @@ import errno
 import queue
 import socket
 import threading
-from collections.abc import Callable, Generator, Hashable, Iterable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Generator, Iterable, Iterator
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from typing import Any, ClassVar
 from unittest.mock import AsyncMock, MagicMock
@@ -19,7 +19,6 @@ import zmq
 import zmq.asyncio
 from appinfra.runtime import (
     ChanClosedError,
-    Inbox,
     Runtime,
     StoppedError,
     StopSignal,
@@ -51,8 +50,9 @@ from llm_gent.bus.transport import (
     ZMQCoordinatorBus,
     ZMQWorkerBus,
 )
+from llm_gent.mailbox.letter import Asked
 from llm_gent.runtime import AgentRunner, Answer
-from tests.integration._agents import LIMIT, BusAgent
+from tests.integration._agents import LIMIT, BusAgent, HandMailbox
 from tests.integration._ports import (
     coordinator_config,
     start_on_free_ports,
@@ -88,10 +88,10 @@ class _Swarm:
     agents: list[BusAgent] = field(default_factory=list)
 
     def join(
-        self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str, max_pending: int = 100
+        self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str, capacity: int = 100
     ) -> BusAgent:
         """Register agent ``name`` on ``bus``, where it stays until the test ends or it leaves."""
-        agent = BusAgent(bus, name, max_pending).join()
+        agent = BusAgent(bus, name, capacity).join()
         self.agents.append(agent)
         return agent
 
@@ -122,30 +122,30 @@ def swarm(test_logger) -> Generator[_Swarm, None, None]:
 
 @pytest.fixture
 def serve() -> Generator[Callable[..., None], None, None]:
-    """Answers what comes to an agent's Inbox, on a thread each, until the test ends."""
-    served: list[tuple[Inbox, threading.Thread]] = []
+    """Answers what comes to an agent's mailbox, on a thread each, until the test ends."""
+    served: list[tuple[HandMailbox, threading.Thread]] = []
 
     def start(agent: BusAgent, reply: _Reply) -> None:
         def run() -> None:
-            for key, request in agent.inbox:
-                _answer(agent, key, reply(request))
+            for asked, request in agent.mailbox:
+                _answer(agent, asked, reply(request))
 
         thread = threading.Thread(target=run, daemon=True)
         thread.start()
-        served.append((agent.inbox, thread))
+        served.append((agent.mailbox, thread))
 
     yield start
-    for inbox, thread in served:
-        inbox.close()
+    for mailbox, thread in served:
+        mailbox.close()
         thread.join(LIMIT)
 
 
-def _answer(agent: BusAgent, key: Hashable, chunks: Iterable[Response]) -> None:
-    """Answer the request of ``key`` with ``chunks``."""
+def _answer(agent: BusAgent, asked: Asked, chunks: Iterable[Response]) -> None:
+    """Answer the request ``asked`` with ``chunks``."""
     *steps, last = chunks
     for step in steps:
-        agent.inbox.reply(key, step, final=False, timeout=LIMIT)
-    agent.inbox.reply(key, last)
+        agent.mailbox.step(asked, step)
+    agent.mailbox.answer(asked, last)
 
 
 def _echo(request: Request) -> Iterator[Response]:
@@ -259,14 +259,14 @@ class TestRequests:
 
         assert response.error == "agent a is not on the bus"
         with pytest.raises(TimeoutError):
-            agent.inbox.recv(0)
+            agent.mailbox.recv(0)
 
-    def test_an_agent_whose_inbox_is_closed_is_not_on_the_bus(self, swarm):
-        swarm.join(swarm.hub, "a").inbox.close()
+    def test_an_agent_that_has_closed_its_mailbox_has_stopped(self, swarm):
+        swarm.join(swarm.hub, "a").mailbox.close()
 
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
 
-        assert response.error == "agent a is not on the bus"
+        assert response.error == "agent a has stopped"
 
     def test_an_agent_whose_program_has_gone_is_not_on_the_bus(self, swarm):
         """Its program ended without unregistering it: asking it fails, and does not wait."""
@@ -300,38 +300,38 @@ class TestRequests:
     @pytest.mark.parametrize("asker", ["hub", "same program", "other program"])
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_an_agent_knows_when_its_caller_has_given_up(self, swarm, serve, home, asker):
-        """It has room for one request: that of the caller which has left is the next one's."""
+        """The next caller is answered."""
         bus = swarm.hub if home == "hub" else swarm.programs[0]
         askers = {"hub": swarm.hub, "same program": bus, "other program": swarm.programs[1]}
-        agent, client = swarm.join(bus, "a", max_pending=1), askers[asker].client("asker")
+        agent, client = swarm.join(bus, "a"), askers[asker].client("asker")
         chunks = client.stream("a", AskRequest(question="given up", stream=True), LIMIT)
         with ThreadPoolExecutor(1) as pool:
             step = pool.submit(next, chunks)
-            key, request = agent.inbox.recv(LIMIT)
-            agent.inbox.reply(key, AskProgress(id=request.id, name="one"), final=False)
+            asked, request = agent.mailbox.recv(LIMIT)
+            agent.mailbox.step(asked, AskProgress(id=request.id, name="one"))
             step.result(LIMIT)
 
         chunks.close()
 
-        assert agent.inbox.gone(key).wait(LIMIT)
+        assert agent.mailbox.has_left(asked)
         serve(agent, _echo)
         assert client.submit("a", AskRequest(question="hi"), LIMIT).response == "hi"
 
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_an_agent_with_no_room_for_a_request_is_busy(self, swarm, home):
-        """The request fails at once; the one the agent has goes on."""
-        agent = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a", max_pending=1)
-        client = swarm.hub.client(HUB)
-        with ThreadPoolExecutor(1) as pool:
-            asked = pool.submit(client.submit, "a", AskRequest(question="first"), LIMIT)
-            key, request = agent.inbox.recv(LIMIT)
+        """One of two requests fails at once; the other, which waits, is answered."""
+        agent = swarm.join(swarm.hub if home == "hub" else swarm.programs[0], "a", capacity=1)
+        client, ask = swarm.hub.client(HUB), AskRequest(question="hi")
+        with ThreadPoolExecutor(2) as pool:
+            both = [pool.submit(client.submit, "a", ask, LIMIT) for _ in range(2)]
 
-            refused = client.submit("a", AskRequest(question="second"), LIMIT)
+            (refused,), (waiting,) = wait(both, LIMIT, return_when=FIRST_COMPLETED)
 
-            agent.inbox.reply(key, AskResponse(id=request.id, response="hi"))
-            assert asked.result(LIMIT).response == "hi"
-        assert not refused.success
-        assert (refused.error or "").startswith("agent a is busy: ")
+            asked, request = agent.mailbox.recv(LIMIT)
+            agent.mailbox.answer(asked, AskResponse(id=request.id, response="hi"))
+            assert waiting.result(LIMIT).response == "hi"
+        assert not refused.result().success
+        assert (refused.result().error or "").startswith("agent a is busy: ")
 
     def test_one_request_sent_to_two_agents_gets_each_ones_answer(self, swarm):
         """The callers share the request, and so its id: each gets the answer to its own call."""
@@ -339,11 +339,11 @@ class TestRequests:
         client, ask = swarm.hub.client(HUB), AskRequest(question="hi")
         with ThreadPoolExecutor(2) as pool:
             asked = [pool.submit(client.submit, name, ask, LIMIT) for name in ("a", "b")]
-            got = [(agent, *agent.inbox.recv(LIMIT)) for agent in agents]
+            got = [(agent, *agent.mailbox.recv(LIMIT)) for agent in agents]
 
-            for agent, key, request in reversed(got):
+            for agent, letter, request in reversed(got):
                 text = f"from {agent.client.name}"
-                agent.inbox.reply(key, AskResponse(id=request.id, response=text))
+                agent.mailbox.answer(letter, AskResponse(id=request.id, response=text))
 
             answers = [a.result(LIMIT) for a in asked]
         assert [a.response for a in answers] == ["from a", "from b"]
@@ -382,7 +382,7 @@ class TestRequests:
         client = askers[asker].client("asker")
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            agent.inbox.recv(LIMIT)
+            agent.mailbox.recv(LIMIT)
 
             agent.leave()
 
@@ -468,7 +468,7 @@ class TestNames:
         client = swarm.hub.client(HUB)
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            killed.inbox.recv(LIMIT)
+            killed.mailbox.recv(LIMIT)
 
             serve(swarm.join(bus, "a"), _echo)
 
@@ -489,7 +489,7 @@ class TestNames:
 
         def join_in_vain() -> None:
             request = RegisterRequest(agent_id="a")
-            join = Join("a", HUB, request, old.inbox.client(), old.notices)
+            join = Join("a", HUB, request, old.mailbox.client(), old.notices)
             with pytest.raises(StoppedError):
                 next(old.client._bus.stream(join, LIMIT, stop=given_up))
 
@@ -594,7 +594,7 @@ class TestNames:
         swarm.services.remove(swarm.hub.name).join()
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            agent.inbox.recv(LIMIT)
+            agent.mailbox.recv(LIMIT)
 
             agent.leave(timeout=0.01)
 
@@ -611,7 +611,7 @@ class TestStop:
         client = swarm.programs[1].client("asker")
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            agent.inbox.recv(LIMIT)
+            agent.mailbox.recv(LIMIT)
 
             swarm.services.remove(swarm.hub.name).join()
 
@@ -622,7 +622,7 @@ class TestStop:
         client = swarm.hub.client(HUB)
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
-            agent.inbox.recv(LIMIT)  # it has arrived, and is never answered
+            agent.mailbox.recv(LIMIT)  # it has arrived, and is never answered
 
             swarm.services.remove(swarm.hub.name).join()
 
@@ -784,9 +784,9 @@ class TestPublish:
             client = swarm.hub.client(HUB)
             asked = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
 
-            key, request = agent.inbox.recv(LIMIT)
+            letter, request = agent.mailbox.recv(LIMIT)
 
-            _answer(agent, key, _echo(request))
+            _answer(agent, letter, _echo(request))
             assert asked.result(LIMIT).success
         assert [agent.notices.recv(LIMIT).round_id for _ in range(3)] == ["0", "1", "2"]
 
@@ -855,11 +855,11 @@ class TestStalledProgram:
 
         with ThreadPoolExecutor(1) as pool:
             asked = pool.submit(lambda: list(there.client("asker").stream("a", ask, LIMIT)))
-            key, _ = agent.inbox.recv(LIMIT)
+            letter, _ = agent.mailbox.recv(LIMIT)
             publish = here.publish if here is swarm.hub else agent.client.publish
             release = self._stall(there, publish)
 
-            _answer(agent, key, chunks())
+            _answer(agent, letter, chunks())
             send_until(lambda: None, holds(lambda: _idle(here)))  # it has sent them all
             release.set()
 

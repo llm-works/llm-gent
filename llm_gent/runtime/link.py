@@ -1,24 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""How the hub and a run of one of its agents reach each other: the run's Inbox, and Chans."""
+"""How the hub and a run of one of its agents reach each other: its mailbox, and Chans."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
 
-from appinfra.runtime import (
-    Chan,
-    ChanClosedError,
-    ChanReply,
-    InboxClient,
-    StoppedError,
-    StopSignal,
-)
+from appinfra.runtime import Chan, ChanClosedError, ChanReply, Runtime, Target
 
-from ..bus.client import no_answer
+from ..bus.client import callers_stop
+from ..bus.delivery import deliver, is_final, new_reply
 from ..bus.protocol import AgentStats, Request, Response
+from ..mailbox import Client
 
 
 @dataclass
@@ -30,36 +25,39 @@ class RunStarted:
     """
 
     name: str
-    client: InboxClient
+    client: Client
     stats: Chan[AgentStats]
     accepted: ChanReply[None]
 
 
 class Run:
-    """A run of agent ``name``, as the hub asks it."""
+    """A run of agent ``name``, as the hub, whose ``runtime`` it is, asks it."""
 
-    def __init__(self, name: str, client: InboxClient) -> None:
+    def __init__(self, name: str, client: Client, runtime: Runtime) -> None:
         self._name = name
         self._client = client
-        self._over = StopSignal()
-
-    def end(self) -> None:
-        """The run is over: what still waits for its answer fails."""
-        self._over.set()
+        self._runtime = runtime
 
     def stream(self, request: Request, timeout: float) -> Iterator[Response]:
-        """Send ``request``; its reply chunk by chunk.
+        """Send ``request``, again later while the agent is busy; its reply chunk by chunk.
 
-        The last is a failed response if the agent is busy, or the run ends first. The agent waits
-        while too much of the reply is unread.
+        The last is a failed response if the run ends first. The agent waits while too much of
+        the reply is unread, and drops the request once this is closed.
 
         Raises:
             TimeoutError: No chunk came within ``timeout`` seconds.
+            StoppedError: The caller's task was stopped meanwhile.
         """
+        reply, stop, final = new_reply(), callers_stop(), False
+        call = (deliver, self._name, self._client.ask, request, reply)
+        asking = self._runtime.spawn(*call, name=f"ask-{self._name}", target=Target.LOCAL)
         try:
-            yield from self._client.stream(request, timeout, stop=self._over)
-        except (StoppedError, ChanClosedError):
+            while not final:
+                chunk = reply.recv(timeout, stop=stop)
+                final = is_final(chunk)
+                yield chunk
+        except ChanClosedError:  # the hub has stopped, and so the asking
             yield Response(id=request.id, success=False, error=f"agent {self._name} has stopped")
-        except RuntimeError as e:
-            error = no_answer(self._name, self._client, e)
-            yield Response(id=request.id, success=False, error=error)
+        finally:
+            reply.close()
+            asking.cancel()

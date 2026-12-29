@@ -94,13 +94,16 @@ class Editor(ChatAgent):
         return super().ask(f"{question}\n\nKnown facts:\n{facts}", session, on_step=on_step)
 ```
 
-`ask` and `ask_stream` are those of the `Hub`. Asking an agent that is busy or not on the bus raises
+`ask` and `ask_stream` are those of the `Hub`. Asking an agent that is not on the bus raises
 `RuntimeError` at once; the `Hub` raises `KeyError` for one it does not know. An agent that is
-stopped while it waits for an answer gets a `StoppedError`. Without the trait, only its hub can ask
+stopped while it waits for an answer gets a `StoppedError`, and one whose request cannot be answered
+any more, because the other has stopped, a `RuntimeError`. Without the trait, only its hub can ask
 an agent.
 
-An agent answers one request at a time. The next one waits, and its `timeout` runs meanwhile, so
-two agents that ask each other at the same time both wait until it is over.
+An agent answers one request at a time, in the order they came. The others wait in its mailbox, and
+their `timeout` runs meanwhile, so two agents that ask each other at the same time both wait until
+it is over. A mailbox has room for 100 (`HubConfig.mailbox`). While it is full, the hub tries again
+until the `timeout` is over; an ask over the bus raises `RuntimeError` at once.
 
 A program outside the hub has a bus of its own, which its platform is given. There the `AgentRunner`
 puts an agent on the bus, so others can ask it, with a `BusTrait` or without; the trait is what lets

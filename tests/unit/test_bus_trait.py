@@ -77,17 +77,17 @@ class TestAsking:
 
 
 class TestMembership:
-    """An agent joins with the Inbox that is served for it, and leaves as it stops."""
+    """An agent joins with the mailbox that is served for it, and leaves as it stops."""
 
     def test_it_joins_under_its_name_with_no_limit_but_the_stop(self, bus, binding):
         bus.stream.return_value = iter([Response(id="1")])
-        inbox, stop = MagicMock(), StopSignal()
+        mailbox, stop = MagicMock(), StopSignal()
 
-        binding.join(inbox, stop)
+        binding.join(mailbox, stop)
 
         join, timeout = bus.stream.call_args.args
         assert isinstance(join.request, RegisterRequest)
-        assert (join.source, join.request.agent_id, join.inbox) == ("a", "a", inbox)
+        assert (join.source, join.request.agent_id, join.mailbox) == ("a", "a", mailbox)
         assert timeout == math.inf
         assert bus.stream.call_args.kwargs == {"stop": stop}
 

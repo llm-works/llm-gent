@@ -91,10 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: `Hub` alone starts and manages agents. Removed from `llm_gent.runtime`: `Core`,
   `AgentRegistry`, `AgentHandle`, `AgentInfo`, `State` (and its alias `AgentState`) and
   `server.create_app`.
-- Breaking: the hub asks an injected agent through an appinfra `Inbox` of its own. Without a
-  `BusTrait` it is not on the bus: other programs cannot ask it or see it join or leave.
-  `ManagedAgentRunner` and `AgentService` take `runs` and `inbox_config`, the latter also `bus`;
-  the runner has no `relay()`.
+- Breaking: the hub asks an injected agent through a mailbox of its own. Without a `BusTrait` it is
+  not on the bus: other programs cannot ask it or see it join or leave. `ManagedAgentRunner` and
+  `AgentService` take `runs` and `mailbox_config`, the latter also `bus`; the runner has no
+  `relay()`.
 - Breaking: an injected agent's `identity.name` must be the name the hub starts it under; otherwise
   its start fails.
 - Breaking: `Hub.broadcast()` reaches the agents of other programs only, not the hub's own.
@@ -109,16 +109,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   killed, a thread left running. An agent's start has no time limit.
 - `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
   heartbeat runs as a service on its `Services`.
-- Agent runners wait on their channel instead of polling the bus, so a request is handled as it
-  arrives; a runner whose channel closes ends its run as failed (an agent running its own loop,
-  once its `run()` returns). An agent's own `run()` runs on its service's task and must return once
-  `this_task().stop` is set; that stop also ends request serving (a request being handled
-  finishes first).
+- An agent runs as a coroutine, with a thread only while it works on a request or a cycle. Its own
+  `run()` has one until it returns, which it must once `this_task().stop` is set.
+- Whoever waits for an agent's answer is told at once that the agent was stopped, also if the agent
+  is at work on that request.
 - An agent's `schedule.interval` must be between 0 and `threading.TIMEOUT_MAX` seconds: a
   negative, NaN or infinite interval fails the agent's start with `ValueError`.
-- Breaking: `AgentRunner` is an appinfra `Service`: `services.spawn(runner).wait_ready()` returns
-  once it is registered, and `task.join()` replaces the blocking `run()`, now the service's run.
-  `start()` and `stop()` are removed: `request_shutdown()` or `remove()` ends the service.
+- Breaking: `AgentRunner` is an appinfra `AsyncService`: `services.spawn(runner).wait_ready()`
+  returns once it is registered, and `task.join()` replaces the blocking `run()`, now the service's
+  run. `start()` and `stop()` are removed: `request_shutdown()` or `remove()` ends the service.
 - Breaking: a platform `Trait` is shared by every agent and run; a `ScopedTrait` `bind(agent)`s a
   `TraitBinding` (the old `Trait` protocol) the agent holds, for memory a `MemoryBinding` with
   memory's operations. `Agent(lg, platform, config)`; `get` / `has` / `require` replace `*_trait`;
@@ -156,12 +155,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ZMQWorkerBus.discover(lg, hub_url)`, and gives it to each `AgentRunner`; one in the hub's program
   needs it too, as `hub.bus` takes only the agents the hub has started. Removed:
   `AgentRunner.connect()` and the bus configs' `recv_timeout_ms`.
-- Breaking: an agent joins with its client's `join()`, giving the bus its `Inbox` and a Chan for the
-  broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from `ZMQWorkerBus`:
-  `agent_id`, `transport`, `publish()`, `send_to_agent()` and `publish_heartbeat()`.
-- An agent with 100 unanswered requests is busy: one more fails at once and says so.
-  `HubConfig.inbox` and, for an `AgentRunner`, its `inbox_config` set the limit, which counts the
-  hub's requests and those over the bus separately.
+- Breaking: an agent joins with its client's `join()`, giving the bus a client of its mailbox and a
+  Chan for the broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from
+  `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()`, `publish_heartbeat()`.
+- An agent is busy while 100 requests wait for it, the hub's and those over the bus together. The
+  hub tries again until the ask's `timeout` is over; a request over the bus fails at once and says
+  so. `HubConfig.mailbox` and, for an `AgentRunner`, its `mailbox_config` set the limit.
 - An agent does not start on a request whose caller has given up, also one in another program.
 - Breaking: `AgentRunner.relay()` returns the other agent's own response; `RelayRequest` and
   `RelayResponse` are removed.

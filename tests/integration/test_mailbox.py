@@ -399,6 +399,44 @@ class TestLeaving:
         assert helpers[0].task.state is TaskState.STOPPED
 
 
+class TestFinish:
+    """An owner that finishes answers the request it is at, and no other."""
+
+    def test_the_request_under_way_is_answered_and_the_rest_fail(self, rt):
+        async def script(lead: _Lead) -> None:
+            mailbox = Mailbox(this_task().lg, Config())
+            client = mailbox.client()
+
+            def finish(letter: Request | Announcement) -> Any:
+                mailbox.finish()  # from the thread it works on
+                return letter.content
+
+            first, rest, _ = await asyncio.gather(
+                client.ask("first"),
+                client.ask("rest"),
+                mailbox.serve(finish),
+                return_exceptions=True,
+            )
+
+            assert first == "first"
+            assert isinstance(rest, GoneError)
+
+        _lead(rt, script)
+
+    def test_an_idle_one_ends_at_once(self, rt):
+        async def script(lead: _Lead) -> None:
+            mailbox = Mailbox(this_task().lg, Config())
+            serving = lead.scope.spawn(mailbox.serve, _work, target=Target.LOCAL)
+
+            mailbox.finish()
+
+            assert await serving is None
+            with pytest.raises(GoneError):
+                await mailbox.client().ask("late")
+
+        _lead(rt, script)
+
+
 class TestAnnouncements:
     """An announcement reaches every helper, in its turn."""
 

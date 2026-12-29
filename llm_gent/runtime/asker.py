@@ -43,9 +43,10 @@ class Asker(ABC):
         Raises:
             KeyError: Asked through the ``Hub``: it knows no agent of that name.
             RuntimeError: The agent's response is a failure or no answer, it is not on the bus,
-                stops before it answers, or is busy (``HubConfig.inbox`` sets when, for an
-                ``AgentRunner`` its ``inbox_config``).
-            TimeoutError: No response came within ``timeout`` seconds.
+                stops before it answers, or, asked over the bus, is busy (``HubConfig.mailbox``
+                sets when, for an ``AgentRunner`` its ``mailbox_config``).
+            TimeoutError: No response came within ``timeout`` seconds, in which the request may
+                have to wait for its turn.
             ChanClosedError: The bus the agent is on has stopped.
         """
         req = AskRequest(question=question, session=session, kwargs=kwargs or {})

@@ -4,17 +4,16 @@
 """The runners on a real runtime: an agent's own loop, and AgentRunner as a service."""
 
 import threading
-from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from appinfra.runtime import (
     Chan,
-    InboxClient,
-    InboxConfig,
+    Latest,
     Runtime,
+    Scope,
     StopSignal,
     Target,
     TaskState,
@@ -25,8 +24,12 @@ from appinfra.service import RestartPolicy, Services
 from llm_saia import TaskResult
 
 from llm_gent.agents.default.agent import OnIteration
+from llm_gent.bus.delivery import Delivery, new_reply
 from llm_gent.bus.protocol import AskRequest, FeedbackRequest
 from llm_gent.bus.transport import ZMQWorkerBus
+from llm_gent.mailbox import Client as MailboxClient
+from llm_gent.mailbox import Config as MailboxConfig
+from llm_gent.mailbox import Request as Letter
 from llm_gent.runtime import Answer
 from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner
 
@@ -39,24 +42,43 @@ from .test_hub import _start_hub
 pytestmark = pytest.mark.integration
 
 
-class _OwnLoopAgent:
-    """An agent with its own run(): it sends itself a request and returns once it is served."""
+@pytest.fixture
+def runtime(test_logger):
+    """What a program's agents run on."""
+    with Runtime(test_logger) as rt:
+        yield rt
+
+
+class _LoopAgent:
+    """What a runner needs of an agent, but for a run() of its own."""
 
     name = "own-loop"
+    cycle_count = 0
 
     def __init__(self) -> None:
+        self.cycles = Latest(0)
+
+    def stop(self) -> None:
+        """Nothing to stop."""
+
+
+class _OwnLoopAgent(_LoopAgent):
+    """An agent with its own run(): it sends itself a request and returns once it is served."""
+
+    def __init__(self) -> None:
+        super().__init__()
         self.feedback: list[str] = []
         self.reply = ""
-        self.inbox: InboxClient | None = None  # its own, once a runner has it
+        self.mailbox: MailboxClient | None = None  # its own, once a runner has it
 
     def run(self) -> None:
-        self.reply = type(self.inbox.submit(FeedbackRequest(message="hello"), 10.0)).__name__
+        delivery = Delivery(FeedbackRequest(message="hello"), new_reply())
+        with Scope(this_task()) as scope:
+            asking = scope.spawn(self.mailbox.ask, delivery, target=Target.LOCAL)
+            self.reply = type(asking.wait(10.0)).__name__
 
     def record_feedback(self, message: str) -> None:
         self.feedback.append(message)
-
-    def stop(self) -> None:
-        pass
 
 
 def _runner(agent: Any, service: StubService) -> ManagedAgentRunner:
@@ -65,54 +87,65 @@ def _runner(agent: Any, service: StubService) -> ManagedAgentRunner:
         lg=this_task().lg,
         agent=agent,
         runs=Chan(None),
-        inbox_config=InboxConfig(),
+        mailbox_config=MailboxConfig(),
         service=service,
     )
 
 
-def _run_own_loop() -> tuple[list[str], str]:
+async def _run_own_loop() -> tuple[list[str], str]:
     """In a task: an agent's own loop, served by the runner; the feedback and the reply."""
     agent = _OwnLoopAgent()
     runner = _runner(agent, StubService())
-    agent.inbox = runner._inbox.client()
-    runner._run_agent_loop()  # returns once the poller task has ended
+    agent.mailbox = runner.client()
+    await runner.serve()  # returns once the request task has ended
     return agent.feedback, agent.reply
 
 
-class _StopAwareAgent:
+class _StopAwareAgent(_LoopAgent):
     """An agent with its own run() that returns on its task's stop, as the contract asks."""
 
-    name = "stop-aware"
-
-    def __init__(self, serving_ended: StopSignal) -> None:
-        self.running = StopSignal()
+    def __init__(self) -> None:
+        super().__init__()
+        self.running, self.serving, self.serving_ended = StopSignal(), StopSignal(), StopSignal()
         self.serving_ended_first: bool | None = None
-        self._serving_ended = serving_ended
 
     def run(self) -> None:
         self.running.set()
         this_task().stop.wait()  # in a service's run, the service's stopping
-        self.serving_ended_first = self._serving_ended.wait(10.0)  # False only if it never ends
-
-    def stop(self) -> None:
-        pass
+        self.serving_ended_first = self.serving_ended.wait(10.0)  # False only if it never ends
 
 
-def _run_until_stopped(agent: _StopAwareAgent, serving_ended: StopSignal) -> None:
+async def _run_until_stopped(agent: _StopAwareAgent) -> None:
     """In a task: an agent's own loop, with the run task's stop as the service's stopping."""
     service = StubService()
     service.stopping = this_task().stop
     runner = _runner(agent, service)
-    serve = runner._serve_requests
+    serve = runner._mailbox.serve
 
-    def serve_then_mark() -> None:
+    async def serve_then_mark(handler: Any) -> None:
+        agent.serving.set()  # one that is stopped before this has nothing to end
         try:
-            serve()
+            await serve(handler)
         finally:
-            serving_ended.set()
+            agent.serving_ended.set()
 
-    runner._serve_requests = serve_then_mark  # type: ignore[method-assign]
-    runner._run_agent_loop()
+    runner._mailbox.serve = serve_then_mark  # type: ignore[method-assign]
+    await runner.serve()
+
+
+class _FailingAgent(_LoopAgent):
+    """An agent whose own run() raises, at once or as it is told to stop."""
+
+    def __init__(self, *, at_once: bool) -> None:
+        super().__init__()
+        self.running = StopSignal()
+        self._at_once = at_once
+
+    def run(self) -> None:
+        self.running.set()
+        if not self._at_once:
+            this_task().stop.wait()
+        raise ValueError("agent failed")
 
 
 class TestManagedAgentLoop:
@@ -120,20 +153,15 @@ class TestManagedAgentLoop:
 
     def test_a_stop_ends_request_serving_while_run_still_runs(self, runtime):
         """The stop reaches the request task's wait at once, not after agent.run() returns."""
-        serving_ended = StopSignal()
-        agent = _StopAwareAgent(serving_ended)
-        task = runtime.spawn(lambda: _run_until_stopped(agent, serving_ended), target=Target.LOCAL)
+        agent = _StopAwareAgent()
+        task = runtime.spawn(_run_until_stopped, agent, target=Target.LOCAL)
         assert agent.running.wait(10.0)
+        assert agent.serving.wait(10.0)
 
         task.cancel()
 
         assert task.join(timeout=30.0)
         assert agent.serving_ended_first is True
-
-    @pytest.fixture
-    def runtime(self, test_logger):
-        with Runtime(test_logger) as rt:
-            yield rt
 
     @pytest.mark.parametrize("target", [Target.LOCAL, Target.ISOLATED])
     def test_requests_are_served_and_the_poller_ends_with_the_run(self, runtime, target):
@@ -141,8 +169,96 @@ class TestManagedAgentLoop:
 
         assert task.wait(timeout=30.0) == (["hello"], "FeedbackResponse")
 
+    @pytest.mark.parametrize("at_once", [True, False])
+    def test_the_run_fails_with_the_agents_own_error(self, runtime, at_once):
+        """Also if it fails on its stop, which would be taken for a run that was stopped."""
+        agent = _FailingAgent(at_once=at_once)
 
-def test_a_chat_agents_steps_wait_for_a_slow_reader():
+        async def serve() -> None:
+            await _runner(agent, StubService()).serve()
+
+        task = runtime.spawn(serve, target=Target.LOCAL)
+        assert agent.running.wait(10.0)
+        if not at_once:
+            task.cancel()
+
+        with pytest.raises(ValueError, match="agent failed"):
+            task.wait(30.0)
+        assert task.state is TaskState.FAILED
+
+    def test_the_run_fails_with_the_serving_error(self, runtime):
+        """Once agent.run() returns: nobody could have asked the agent any more."""
+        agent = _StopAwareAgent()
+        agent.run = lambda: None  # type: ignore[method-assign]
+
+        async def serve() -> None:
+            runner = _runner(agent, StubService())
+            runner._mailbox.serve = AsyncMock(side_effect=ValueError("not served"))
+            await runner.serve()
+
+        with pytest.raises(ValueError, match="not served"):
+            runtime.spawn(serve, target=Target.LOCAL).wait(30.0)
+
+
+class _TakesTurns(_LoopAgent):
+    """An agent that works on a request, or a cycle, and notes if both were at once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.working, self.release = StopSignal(), StopSignal()
+        self.log: list[str] = []
+        self.overlapped = False
+        self._busy = False
+
+    def record_feedback(self, message: str) -> None:
+        """A request; the first one goes on until it is released."""
+        self._work(message)
+
+    def run_once(self) -> None:
+        """A cycle."""
+        self._work("cycle")
+
+    def _work(self, what: str) -> None:
+        self.overlapped |= self._busy
+        self._busy = True
+        self.log.append(what)
+        if what == "first":
+            self.working.set()
+            self.release.wait(10.0)
+        self._busy = False
+
+
+def test_a_cycle_that_is_due_waits_for_one_request_not_for_all(runtime, test_logger):
+    agent, service, requests = _TakesTurns(), StubService(), ["first", *map(str, range(20))]
+
+    async def serve_and_ask() -> None:
+        runner = _managed(agent, service=service, schedule_interval=0)
+        client = runner.client()
+        async with Scope(this_task()) as scope:
+            serving = scope.spawn(runner.serve, target=Target.LOCAL)
+            asked = [
+                scope.spawn(
+                    client.ask,
+                    Delivery(FeedbackRequest(message=message), new_reply()),
+                    target=Target.LOCAL,
+                )
+                for message in requests
+            ]
+            assert await agent.working.stopped(10.0)
+            agent.release.set()
+            for asking in asked:
+                await asking
+            runner.finish()
+            await serving
+
+    runtime.spawn(serve_and_ask, target=Target.LOCAL).wait(30.0)
+
+    first, last = agent.log.index("first"), max(agent.log.index(r) for r in requests)
+    assert "cycle" in agent.log[first:last]
+    assert not agent.overlapped
+
+
+def test_a_chat_agents_steps_wait_for_a_slow_reader(runtime):
     """It reports them on the event loop of its ask, which a wait would block."""
     behind = threading.Event()
     made = SimpleNamespace(input_tokens=1, output_tokens=1, tool_calls=[])
@@ -159,16 +275,15 @@ def test_a_chat_agents_steps_wait_for_a_slow_reader():
 
     saia = MagicMock(complete=complete)
     saia.compose.return_value = "hi"
-    runner = _managed(_agent(saia), inbox_config=InboxConfig(max_unread=1))
-    with ThreadPoolExecutor(1) as pool:
-        served = pool.submit(runner._serve_next, 10.0, StopSignal())
-        chunks = runner._inbox.client().stream(AskRequest(question="hi", stream=True), 10.0)
-        first = next(chunks)
-        assert behind.wait(10.0)
+    runner, reply = _managed(_agent(saia)), Chan(1)
+    letter = Letter(Delivery(AskRequest(question="hi", stream=True), reply))
+    work = runtime.spawn(runner._work_on, letter, target=Target.LOCAL)
+    first = reply.recv(10.0)
+    assert behind.wait(10.0)
 
-        *steps, last = chunks
+    steps = [reply.recv(10.0) for _ in range(5)]
 
-        served.result(10.0)
+    last = work.wait(10.0)
     assert (last.success, last.error, last.response) == (True, None, "done")
     assert [s.data["iteration"] for s in (first, *steps)] == list(range(6))
 

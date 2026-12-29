@@ -7,14 +7,19 @@ Four classes:
     BaseAgentRunner (ABC): Answers requests with a Handler. Not exported.
     AgentHandler: An Agent as the Handler of its runner, of either kind.
     ManagedAgentRunner: Internal runner for hub-managed agents. Wraps an Agent
-        instance the hub asks over its Inbox, adds scheduling (Ticker) and
+        instance the hub asks through its mailbox, adds scheduling (Ticker) and
         agent.run() delegation.
     AgentRunner: External runner for standalone agents joining the swarm, as
-        an appinfra Service. Takes a Handler and its program's bus.
+        an appinfra AsyncService. Takes a Handler and its program's bus.
+
+An agent that is idle needs no thread: a request gets one while it is worked on.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import threading
 from abc import ABC
 from collections.abc import Callable
 from functools import partial
@@ -24,18 +29,16 @@ from typing import TYPE_CHECKING, Any
 from appinfra.runtime import (
     Chan,
     ChanReply,
-    Inbox,
-    InboxClient,
-    InboxConfig,
     Scope,
     StoppedError,
     StopSignal,
     Target,
     this_task,
 )
-from appinfra.service import Service
+from appinfra.service import AsyncService, Service
 from appinfra.time import Ticker, TickerMode
 
+from ..bus.delivery import Delivery
 from ..bus.protocol import (
     AgentStats,
     AskProgress,
@@ -55,6 +58,10 @@ from ..bus.protocol import (
 )
 from ..bus.transport import HEARTBEAT, ZMQWorkerBus
 from ..core.agent.chat import AskStep, Chat, OnAskStep
+from ..mailbox import Announcement, Mailbox
+from ..mailbox import Client as MailboxClient
+from ..mailbox import Config as MailboxConfig
+from ..mailbox import Request as MailboxRequest
 from .answer import Answer
 from .handler import Handler
 from .link import RunStarted
@@ -76,18 +83,21 @@ _Send = Callable[[Response], object]
 
 
 class BaseAgentRunner(ABC):
-    """ABC for swarm participants: answers what comes to an agent's Inbox with its Handler.
+    """ABC for swarm participants: answers what comes to an agent's mailbox with its Handler.
 
     Subclasses serve it until ``_stop``, the service's ``stopping``, is set.
     """
 
     _service: Service  # whose run this is; set by the subclass
-    _inbox: Inbox  # the run's own; set by the subclass
 
-    def __init__(self, lg: Logger, agent_id: str, handler: Handler) -> None:
+    def __init__(
+        self, lg: Logger, agent_id: str, handler: Handler, mailbox_config: MailboxConfig
+    ) -> None:
         self._lg = lg
         self._agent_id = agent_id
         self._handler = handler
+        self._mailbox_config = mailbox_config
+        self._mailbox = Mailbox(lg, mailbox_config)
 
     @property
     def agent_id(self) -> str:
@@ -106,6 +116,8 @@ class BaseAgentRunner(ABC):
     def request_shutdown(self) -> None:
         """End the service for good (thread-safe): not restarted, however its run ends.
 
+        The request under way is answered first; those that wait fail.
+
         Raises:
             RuntimeError: Before its first run.
         """
@@ -119,23 +131,14 @@ class BaseAgentRunner(ABC):
     # Requests
     # -------------------------------------------------------------------------
 
-    def _serve_next(self, timeout: float | None, stop: StopSignal) -> None:
-        """Handle the next request, waiting up to *timeout* seconds (None: no
-        bound) or until *stop* is set."""
-        try:
-            key, request = self._inbox.recv(timeout, stop=stop)
-        except (TimeoutError, StoppedError):
-            return
+    def _work_on(self, letter: MailboxRequest | Announcement) -> Response:
+        """The mailbox's handler: answer the request in a letter, on a thread of its own."""
+        delivery = letter.content
+        if not isinstance(delivery, Delivery):
+            raise TypeError(f"an agent answers requests, not a {type(delivery).__name__}")
         # A step waits for its caller to read, or leave, once too much is unread
-        send = partial(self._inbox.reply, key, final=False, timeout=None, stop=stop)
-        self._inbox.reply(key, self._handle_request(request, send))
-
-    def _close_inbox(self) -> None:
-        """Take no more requests, and fail those that came too late to be served."""
-        self._inbox.close()
-        for key, request in self._inbox:
-            error = f"agent {self._agent_id} has stopped"
-            self._inbox.reply(key, Response(id=request.id, success=False, error=error))
+        send = partial(delivery.reply.send, timeout=None, stop=this_task().stop)
+        return self._handle_request(delivery.request, send)
 
     def _handle_request(self, request: Request, send: _Send) -> Response:
         """Dispatch incoming request to handler; ``send`` takes what precedes the response."""
@@ -226,10 +229,10 @@ class ManagedAgentRunner(BaseAgentRunner):
     """Runner for hub-managed (injected) agents.
 
     Wraps an Agent instance, adapting it to the Handler protocol, and serves
-    what the hub asks it over an Inbox of its own, which it gives the hub on
-    ``runs``. Adds scheduled execution via appinfra's Ticker and supports
-    agent-controlled loops via agent.run(). ``service`` is the one the runner
-    runs in: its loops end once the service's ``stopping`` is set.
+    the mailbox it is asked through, which it gives the hub on ``runs``. Adds
+    scheduled execution via appinfra's Ticker and supports agent-controlled
+    loops via agent.run(). ``service`` is the one the runner runs in, whose
+    ``stopping`` ends its run.
     """
 
     def __init__(
@@ -237,17 +240,16 @@ class ManagedAgentRunner(BaseAgentRunner):
         lg: Logger,
         agent: RunnableAgent,
         runs: Chan[RunStarted],
-        inbox_config: InboxConfig,
+        mailbox_config: MailboxConfig,
         service: Service,
         schedule_interval: float | None = None,
     ) -> None:
-        super().__init__(lg=lg, agent_id=agent.name, handler=AgentHandler(agent))
+        super().__init__(lg, agent.name, AgentHandler(agent), mailbox_config)
         self._agent = agent
         self._runs = runs
-        self._inbox = Inbox(inbox_config)
         self._stats: Chan[AgentStats] = Chan(None)  # the hub takes its close for the run's end
         self._service = service
-        self._serve_error: Exception | None = None  # why request serving failed, for the run
+        self._turn = threading.Lock()  # a request and a scheduled cycle take turns
         self._schedule_interval = schedule_interval
 
         if schedule_interval is not None and schedule_interval > 0:
@@ -270,26 +272,30 @@ class ManagedAgentRunner(BaseAgentRunner):
             raise StoppedError(f"agent {self._agent_id} was stopped as it started")
 
         def started(accepted: ChanReply[None]) -> RunStarted:
-            return RunStarted(self._agent_id, self._inbox.client(), self._stats, accepted)
+            return RunStarted(self._agent_id, self.client(), self._stats, accepted)
 
         self._runs.call(started, stop=self._stop)
 
-    def client(self) -> InboxClient:
-        """A client of the agent's Inbox, for someone else than the hub to ask it."""
-        return self._inbox.client()
+    def client(self) -> MailboxClient:
+        """A client of the agent's mailbox, to ask it through."""
+        return self._mailbox.client()
 
-    def serve(self) -> None:
+    async def serve(self) -> None:
         """Serve and run the agent until stopped: the service's run.
 
         Exceptions propagate to the caller so restart policies can trigger.
         """
-        with Scope(this_task()) as scope:
+        async with Scope(this_task()) as scope:
             scope.spawn(self._report, name=f"report-{self._agent_id}", target=Target.LOCAL)
-            self._run_loop()
+            await self._run_loop(scope)
+
+    def finish(self) -> None:
+        """Take no more requests, and have serving end once the one under way is answered."""
+        self._mailbox.finish()
 
     def disconnect(self) -> None:
         """Fail the requests that came too late, and stop the agent: the service's finalize."""
-        self._close_inbox()
+        self._mailbox.close()
         self._send_stats()
         self._stats.close()
         self._on_stopped()
@@ -317,55 +323,50 @@ class ManagedAgentRunner(BaseAgentRunner):
     # Run loop
     # -------------------------------------------------------------------------
 
-    def _run_loop(self) -> None:
+    async def _run_loop(self, scope: Scope) -> None:
         """Main execution loop: handle incoming requests + scheduled cycles."""
-        if hasattr(self._agent, "run") and callable(self._agent.run):
+        run = getattr(self._agent, "run", None)
+        if callable(run):
             self._lg.debug("delegating to agent.run()", extra={"agent": self._agent_id})
-            self._run_agent_loop()
-            return
+            await self._run_agent_loop(scope, run)
+        else:
+            await self._run_framework_loop(scope)
 
-        self._run_framework_loop()
+    async def _run_framework_loop(self, scope: Scope) -> None:
+        """Framework-controlled loop: serve requests, a cycle taking its turn when one is due."""
+        mode = self._get_execution_mode()
+        self._lg.trace("entering framework run loop", extra={"agent": self._agent_id, "mode": mode})
+        if mode != "message-only":
+            scope.spawn(self._run_cycles, name=f"cycles-{self._agent_id}", target=Target.LOCAL)
+        await self._mailbox.serve(self._work_on)
 
-    def _run_framework_loop(self) -> None:
-        """Framework-controlled loop: serve requests while waiting for the next cycle."""
-        self._lg.trace(
-            "entering framework run loop",
-            extra={"agent": self._agent_id, "mode": self._get_execution_mode()},
-        )
-        while self._running:
-            self._serve_next(self._next_cycle_in(), self._stop)
-            if self._running and self._should_run_cycle():
-                self._run_cycle()
+    async def _run_agent_loop(self, scope: Scope, run: Callable[[], Any]) -> None:
+        """Run the agent's own ``run``, serving requests in a task of ``scope`` meanwhile.
 
-    def _run_agent_loop(self) -> None:
-        """Run the agent's own run(), serving requests in a task of its own meanwhile.
-
-        agent.run() runs on the service's task: it must return once
+        agent.run() gets a thread for as long as it runs. It must return once
         ``this_task().stop``, the service's ``stopping``, is set, and pass that
-        stop to its blocking waits. The stop also ends request serving: the wait
-        for the next request at once, a request being handled once it is done.
-        The run ends when agent.run() returns, and fails then if serving
-        requests failed meanwhile.
+        stop to its blocking waits. The run ends when agent.run() returns and the
+        request under way is answered, and fails if serving requests failed.
         """
-        # The scope cancels the request task on this task's stop, and as run() ends
-        with Scope(this_task()) as scope:
-            scope.spawn(self._serve_requests, name=f"req-{self._agent_id}", target=Target.LOCAL)
-            self._agent.run()  # type: ignore[attr-defined]
-        if self._serve_error is not None:
-            raise self._serve_error
-
-    def _serve_requests(self) -> None:
-        """Handle requests until this task is cancelled; a failure is kept for the run."""
-        stop = this_task().stop
+        name = f"req-{self._agent_id}"
+        serving = scope.spawn(self._mailbox.serve, self._work_on, name=name, target=Target.LOCAL)
         try:
-            while not stop.is_set():
-                self._serve_next(None, stop)
-        except Exception as e:
-            # The run raises it once agent.run() returns, for the restart policy to act on
-            self._serve_error = e
-            self._lg.warning(
-                "request serving ended", extra={"agent": self._agent_id, "exception": e}
-            )
+            await this_task().call(run)
+        except Exception:
+            # The stop it failed on, if one came, would replace the failure as the scope is left
+            with contextlib.suppress(asyncio.CancelledError):
+                async with scope:
+                    pass
+            raise
+        self._mailbox.finish()
+        await serving
+
+    def _work_on(self, letter: MailboxRequest | Announcement) -> Response:
+        """As the base's, in turn with the cycles; StoppedError if nobody waits by then."""
+        with self._turn:
+            if this_task().stop.is_set():
+                raise StoppedError("the request was given up on")
+            return super()._work_on(letter)
 
     # -------------------------------------------------------------------------
     # Scheduling
@@ -378,13 +379,16 @@ class ManagedAgentRunner(BaseAgentRunner):
             return "scheduled"
         return "message-only"
 
-    def _next_cycle_in(self) -> float | None:
-        """Seconds until the next cycle is due: 0 when continuous, None with no schedule."""
-        if self._ticker is not None:
-            return max(0.0, self._ticker.time_until_next_tick())
-        if self._schedule_interval == 0:
-            return 0.0
-        return None
+    async def _run_cycles(self) -> None:
+        """Run each cycle once it is due, on a thread; an agent with a schedule runs this."""
+        while True:
+            await asyncio.sleep(self._next_cycle_in())
+            if self._should_run_cycle():
+                await this_task().call(self._run_cycle)
+
+    def _next_cycle_in(self) -> float:
+        """Seconds until the next cycle of a schedule is due: 0 when continuous."""
+        return 0.0 if self._ticker is None else max(0.0, self._ticker.time_until_next_tick())
 
     def _should_run_cycle(self) -> bool:
         if self._ticker is not None:
@@ -392,12 +396,15 @@ class ManagedAgentRunner(BaseAgentRunner):
         return self._schedule_interval == 0
 
     def _run_cycle(self) -> None:
-        """Run one scheduled execution cycle."""
-        self._lg.debug("running scheduled cycle", extra={"agent": self._agent_id})
-        try:
-            self._agent.run_once()
-        except Exception as e:
-            self._lg.warning("cycle failed", extra={"agent": self._agent_id, "exception": e})
+        """Run one scheduled execution cycle, once no request is worked on."""
+        with self._turn:
+            if not self._running:
+                return
+            self._lg.debug("running scheduled cycle", extra={"agent": self._agent_id})
+            try:
+                self._agent.run_once()
+            except Exception as e:
+                self._lg.warning("cycle failed", extra={"agent": self._agent_id, "exception": e})
 
 
 # =============================================================================
@@ -405,8 +412,8 @@ class ManagedAgentRunner(BaseAgentRunner):
 # =============================================================================
 
 
-class AgentRunner(BaseAgentRunner, Service):
-    """An external agent's gateway to the swarm, as an appinfra Service.
+class AgentRunner(BaseAgentRunner, AsyncService):
+    """An external agent's gateway to the swarm, as an appinfra AsyncService.
 
     Takes a Handler and keeps the agent on the bus: ready once registered
     with the hub, it serves requests until stopped, then unregisters. A
@@ -416,9 +423,9 @@ class AgentRunner(BaseAgentRunner, Service):
         services.spawn(bus := ZMQWorkerBus.discover(lg, "http://hub:8080"))
         services.spawn(AgentRunner(lg, MyHandler(), "my-agent", bus)).wait_ready()
 
-    ``inbox_config`` limits what the agent takes on: with ``max_pending`` requests unanswered it
-    is busy, and one more fails. Its ``response_timeout`` has no effect: a request has its
-    caller's. Broadcasts are handled on the runtime's event loop, also while the agent is busy.
+    ``mailbox_config`` limits what the agent takes on: with ``capacity`` requests waiting it is
+    busy, and one more fails. The handler works on one request at a time, each on a thread of its
+    own. Broadcasts are handled on the runtime's event loop, also while the agent is busy.
     """
 
     default_target = Target.LOCAL  # the handler lives in this process
@@ -431,11 +438,10 @@ class AgentRunner(BaseAgentRunner, Service):
         bus: ZMQWorkerBus,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
-        inbox_config: InboxConfig = InboxConfig(),
+        mailbox_config: MailboxConfig = MailboxConfig(),
     ) -> None:
-        super().__init__(lg=lg, agent_id=agent_id, handler=handler)
+        super().__init__(lg, agent_id, handler, mailbox_config)
         self._bus = bus.client(agent_id)
-        self._inbox_config = inbox_config
         self._capabilities = capabilities or []
         self._metadata = metadata or {}
         self.depends_on = (bus.name,)
@@ -450,10 +456,34 @@ class AgentRunner(BaseAgentRunner, Service):
     # Service
     # -------------------------------------------------------------------------
 
-    def setup(self) -> None:
+    async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
         """Join the bus, which registers the agent with the hub."""
-        self._inbox = Inbox(self._inbox_config)
+        self._mailbox = Mailbox(self._lg, self._mailbox_config)  # each run's own
         self._notices: Chan[Message] = Chan(None)
+        await this_task().call(self._join)
+
+    async def run(self) -> None:
+        """Serve requests until ``stopping`` is set, heeding the hub's broadcasts meanwhile."""
+        self._lg.trace("entering external agent run loop", extra={"agent": self._agent_id})
+        async with Scope(this_task()) as scope:
+            scope.spawn(self._heed, name=f"heed-{self._agent_id}", target=Target.LOCAL)
+            await self._mailbox.serve(self._work_on)
+        if self._running:
+            raise RuntimeError(f"agent {self._agent_id} is not on the bus any more")
+
+    async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
+        """Fail the requests that came too late, and leave the bus."""
+        self._mailbox.close()
+        await this_task().call(self._membership.leave, 2.0)
+        self._on_stopped()
+
+    def retire(self) -> None:
+        """As Service.retire(); the request under way is answered first."""
+        super().retire()
+        self._mailbox.finish()
+
+    def _join(self) -> None:
+        """Register with the hub, for the bus to put requests in the mailbox."""
         request = RegisterRequest(
             agent_id=self._agent_id,
             capabilities=self._capabilities,
@@ -461,7 +491,7 @@ class AgentRunner(BaseAgentRunner, Service):
         )
         try:
             self._membership = self._bus.join(
-                request, self._inbox.client(), self._notices, timeout=5.0, stop=self._stop
+                request, self._mailbox.client(), self._notices, timeout=5.0, stop=self._stop
             )
         except Exception as e:
             self._lg.warning(
@@ -471,26 +501,13 @@ class AgentRunner(BaseAgentRunner, Service):
             raise
         self._lg.info("registered on bus", extra={"agent": self._agent_id})
 
-    def run(self) -> None:
-        """Serve requests until ``stopping`` is set, heeding the hub's broadcasts meanwhile."""
-        self._lg.trace("entering external agent run loop", extra={"agent": self._agent_id})
-        with Scope(this_task()) as scope:
-            scope.spawn(self._heed, name=f"heed-{self._agent_id}", target=Target.LOCAL)
-            while self._running:
-                self._serve_next(None, self._stop)
-
-    def finalize(self) -> None:
-        """Fail the requests that came too late, and leave the bus."""
-        self._close_inbox()
-        self._membership.leave(timeout=2.0)
-        self._on_stopped()
-
     def relay(self, to_agent: str, message: Request, timeout: float = 30.0) -> Response:
         """Send a request to agent ``to_agent``; its response, also a failed one.
 
         Raises:
             TimeoutError: No response came within ``timeout`` seconds.
-            StoppedError: The caller's task, the runner's in a handler, was stopped meanwhile.
+            StoppedError: The caller's task was stopped meanwhile; in a handler, also as the one
+                who asked has left.
             ChanClosedError: The bus has stopped.
         """
         return self._bus.submit(to_agent, message, timeout)
@@ -510,7 +527,7 @@ class AgentRunner(BaseAgentRunner, Service):
                 )
         # The bus has stopped, or the agent's next run has its place: the run fails, as nobody can
         # ask it
-        self._inbox.close()
+        self._mailbox.close()
 
     def _handle_broadcast(self, message: Message) -> None:
         """Handle broadcast messages from hub (system-tier).

@@ -451,14 +451,6 @@ class TestHubAskOfItsOwnAgent:
         with pytest.raises(RuntimeError, match="agent agent-1 is not running"):
             hub.feedback("agent-1", "good job")
 
-    def test_what_waits_for_an_answer_fails_as_its_stop_gives_up_on_it(self, hub, run):
-        """A thread that runs past its stop is left running, and its run does not end."""
-        hub._injected["agent-1"] = object()
-
-        hub.stop_agent("agent-1")
-
-        run.end.assert_called_once_with()
-
 
 class TestHubAskFeedback:
     """Tests for ask/feedback of an agent of another program, over the bus."""
@@ -897,7 +889,7 @@ class TestHubSpawnService:
         assert first is not second
         given = mock_svc.call_args.kwargs
         assert given["agent_name"] == "agent-1"
-        assert (given["runs"], given["inbox_config"]) == (hub._runs.chan, hub._config.inbox)
+        assert (given["runs"], given["mailbox_config"]) == (hub._runs.chan, hub._config.mailbox)
 
     def test_each_run_after_the_first_counts_as_a_restart(self, hub):
         from appinfra import DotDict
@@ -956,7 +948,6 @@ class TestHubStopAgent:
         hub.stop_agent("agent-1")
 
         assert (entry.health, entry.is_alive()) == (AgentHealth.UNHEALTHY, False)
-        run.end.assert_called_once_with()
 
     def test_stop_agent_without_runner(self, hub):
         """stop_agent works even if no runner exists for the agent."""
