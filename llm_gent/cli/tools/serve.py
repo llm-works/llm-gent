@@ -27,6 +27,10 @@ if TYPE_CHECKING:
     from ...runtime.server.protocol.management import AskAgentRequest
 
 
+#: Seconds an agent has to take feedback: nobody else is answered meanwhile.
+_FEEDBACK_SECS = 30.0
+
+
 class ServeTool(Tool):
     """Start the agent gateway server."""
 
@@ -134,6 +138,7 @@ class ServeTool(Tool):
                 router_port=hub_yaml.router_port,
                 pub_port=hub_yaml.pub_port,
                 sub_port=hub_yaml.sub_port,
+                lost_after=hub_yaml.lost_after,
             ),
             dead_timeout=hub_yaml.dead_timeout,
             health_check_interval=hub_yaml.health_check_interval,
@@ -179,7 +184,7 @@ class ServeTool(Tool):
                 return shutdown_state["requested"] or not server.is_running
 
             assert server.inbox is not None  # as _build_server() gives it IPC
-            self._ipc_loop(hub, server.inbox, is_shutdown)
+            self._ipc_loop(hub, server.inbox, config.server.response_timeout, is_shutdown)
         finally:
             server.stop()
             do_shutdown()
@@ -199,7 +204,7 @@ class ServeTool(Tool):
 
         The routes are built in the server's process (``Lazy``): a FastAPI router does not pickle.
         """
-        bus = config.hub.model_dump(include={"router_port", "pub_port", "sub_port"})
+        bus = config.hub.model_dump(include={"router_port", "pub_port", "sub_port", "lost_after"})
         return (
             ServerBuilder(self.lg, "agent-gateway")
             .with_config(config.server)
@@ -218,10 +223,14 @@ class ServeTool(Tool):
         self,
         hub: Hub,
         inbox: Inbox,
+        response_timeout: float,
         is_shutdown: Callable[[], bool],
         poll_timeout: float = 0.1,
     ) -> None:
-        """Answer the FastAPI subprocess's requests until shutdown."""
+        """Answer the FastAPI subprocess's requests until shutdown.
+
+        One at a time: an ask gets ``response_timeout`` seconds, as its caller waits no longer.
+        """
         from ...runtime.server.protocol.base import Response
 
         while not is_shutdown():
@@ -230,20 +239,22 @@ class ServeTool(Tool):
             except TimeoutError:
                 continue
             try:
-                self._answer(hub, inbox, key, request)
+                self._answer(hub, inbox, key, request, response_timeout)
             except Exception as e:
                 self.lg.error("IPC request failed", extra={"exception": e})
                 error = "Internal server error"
                 inbox.reply(key, Response(id=request.id, success=False, error=error))
 
-    def _answer(self, hub: Hub, inbox: Inbox, key: Hashable, request: Request) -> None:
+    def _answer(
+        self, hub: Hub, inbox: Inbox, key: Hashable, request: Request, timeout: float
+    ) -> None:
         """Answer one request: an ask with the agent's reply, chunk by chunk."""
         from ...runtime.server.protocol.management import AskAgentRequest
 
         if not isinstance(request, AskAgentRequest):
             inbox.reply(key, self._handle_request(hub, request))
             return
-        with closing(_forward(hub, request)) as chunks:
+        with closing(_forward(hub, request, timeout)) as chunks:
             for chunk in chunks:
                 if not inbox.reply(key, chunk, final=getattr(chunk, "is_final", True)):
                     return  # its caller has left
@@ -376,7 +387,7 @@ class ServeTool(Tool):
             else FeedbackAgentRequest(**request.model_dump())
         )
         try:
-            hub.feedback(req.agent_name, req.message)
+            hub.feedback(req.agent_name, req.message, timeout=_FEEDBACK_SECS)
             return FeedbackAgentResponse(id=req.id)
         except Exception as e:
             return FeedbackAgentResponse(id=req.id, success=False, error=str(e))
@@ -432,7 +443,7 @@ class ServeTool(Tool):
             config.server.port = self.args.port
 
 
-def _forward(hub: Hub, req: AskAgentRequest) -> Generator[BusResponse]:
+def _forward(hub: Hub, req: AskAgentRequest, timeout: float) -> Generator[BusResponse]:
     """The agent's reply to the ask ``req`` carries, chunk by chunk, as the agent sends it.
 
     A failure to get the reply (no such agent, a timeout) is its last chunk.
@@ -440,7 +451,7 @@ def _forward(hub: Hub, req: AskAgentRequest) -> Generator[BusResponse]:
     from ...bus.protocol import AskResponse
 
     try:
-        reply = hub.forward(req.agent_name, req.ask)
+        reply = hub.forward(req.agent_name, req.ask, timeout)
     except KeyError:
         yield AskResponse(id=req.id, success=False, error=f"Agent not found: {req.agent_name}")
         return

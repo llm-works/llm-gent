@@ -18,7 +18,14 @@ from appinfra.runtime import FlatTimeout, StopSignal, Target
 from appinfra.service import DuplicateServiceError
 
 from llm_gent.core.traits import BusTrait
-from llm_gent.runtime.service import AgentService, spawn_agent, stop_agent, target_of
+from llm_gent.mailbox import Config as MailboxConfig
+from llm_gent.runtime.service import (
+    AgentService,
+    mailbox_config_of,
+    spawn_agent,
+    stop_agent,
+    target_of,
+)
 
 
 pytestmark = pytest.mark.unit
@@ -496,6 +503,29 @@ class TestTargetOf:
 
     def test_default_is_a_process(self):
         assert target_of(DotDict({})) is Target.ISOLATED
+
+
+# =============================================================================
+# mailbox_config_of()
+# =============================================================================
+
+
+class TestMailboxConfigOf:
+    DEFAULT = MailboxConfig(capacity=7, accept_timeout=3.0)
+
+    def test_an_agent_without_the_section_has_the_default(self):
+        assert mailbox_config_of(DotDict({}), self.DEFAULT) == self.DEFAULT
+
+    def test_the_section_sets_what_it_names(self):
+        config = DotDict({"mailbox": {"capacity": 2}})
+
+        given = mailbox_config_of(config, self.DEFAULT)
+
+        assert given == MailboxConfig(capacity=2, accept_timeout=3.0)
+
+    def test_a_wrong_name_is_refused(self):
+        with pytest.raises(TypeError, match="size"):
+            mailbox_config_of(DotDict({"mailbox": {"size": 2}}), self.DEFAULT)
 
 
 # =============================================================================

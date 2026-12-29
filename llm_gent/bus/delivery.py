@@ -12,8 +12,8 @@ from typing import Any
 
 from appinfra.runtime import Chan, ChanClosedError
 
-from ..mailbox import FullError, GoneError
-from .protocol import Request, Response
+from ..mailbox import Client, FullError, GoneError
+from .protocol import AgentBusy, Request, RequestReceived, Response
 
 
 #: Chunks of a reply that may wait to be read: with that many, the agent waits to send the next.
@@ -48,18 +48,25 @@ async def deliver(
     try:
         try:
             response = await ask(Delivery(request, reply))
+        except FullError as e:
+            response = AgentBusy(id=request.id, error=f"agent {name} is busy: {e}")
+        except GoneError:
+            response = Response(id=request.id, success=False, error=f"agent {name} has stopped")
         except Exception as e:
-            response = Response(id=request.id, success=False, error=_no_answer(name, e))
+            error = f"agent {name} did not answer: {e}"
+            response = Response(id=request.id, success=False, error=error)
         with contextlib.suppress(ChanClosedError):  # its reader has left
             await reply.asend(response)
     finally:
         reply.close()  # if this is cancelled, its reader would wait for more
 
 
-def _no_answer(name: str, error: Exception) -> str:
-    """Why there is no answer of agent ``name``, its mailbox having raised ``error``."""
-    if isinstance(error, GoneError):
-        return f"agent {name} has stopped"
-    if isinstance(error, FullError):
-        return f"agent {name} is busy: {error}"
-    return f"agent {name} did not answer: {error}"
+async def ask_once(mailbox: Client, delivery: Delivery) -> Any:
+    """Have an agent answer, unless its mailbox is full; its reply says once that it has the request.
+
+    Raises what the client's ``try_ask()`` does.
+    """
+    async with mailbox.asking(delivery) as answer:
+        with contextlib.suppress(ChanClosedError):  # its reader has left
+            await delivery.reply.asend(RequestReceived(id=delivery.request.id))
+        return await answer()

@@ -144,8 +144,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `subscribe()` adds a handler to a topic; before, it replaced the one there.
 - Breaking: an ask raises `KeyError` for an unknown agent, `RuntimeError` for a failed response (at
   once if the agent is not running, or stops, restarts or is killed before it answers),
-  `TimeoutError` when none comes in time, as when an external agent's program is killed, and
-  `ChanClosedError` if the bus an external agent is on has stopped.
+  `TimeoutError` when none comes within its `timeout`, and `ChanClosedError` if the bus an external
+  agent is on has stopped.
 - Breaking: `Hub.stop_agent` raises `KeyError` for an unknown agent, also for one already stopped;
   `POST /agents/{name}/stop` answers 404 for it, before 200.
 - Breaking: an agent's name is its own until it unregisters or its program has gone: another
@@ -162,9 +162,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: an agent joins with its client's `join()`, giving the bus a client of its mailbox and a
   Chan for the broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from
   `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()`, `publish_heartbeat()`.
-- An agent is busy while 100 requests wait for it, the hub's and those over the bus together. The
-  hub tries again until the ask's `timeout` is over; a request over the bus fails at once and says
-  so. `HubConfig.mailbox` and, for an `AgentRunner`, its `mailbox_config` set the limit.
+- An agent is busy while 100 requests wait for it, the hub's and those over the bus together; one
+  more is sent again later. `HubConfig.mailbox`, an agent's own `mailbox` section and, for an
+  `AgentRunner`, its `mailbox_config` set the limit.
+- Breaking: `ask()`, `ask_stream()`, `forward()`, `feedback()` and `relay()` wait without a limit
+  unless given a `timeout`; before, 60 or 30 s. An ask of an agent in another program fails once
+  nothing was heard of it for `lost_after` seconds (15; new in the bus configs and `hub:`).
 - An agent does not start on a request whose caller has given up, also one in another program. If it
   is at work on it, `this_task().stop` is set.
 - Breaking: `AgentRunner.relay()` returns the other agent's own response; `RelayRequest` and

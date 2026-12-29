@@ -15,6 +15,7 @@ import asyncio
 import contextlib
 import dataclasses
 import json
+import math
 import sys
 import urllib.parse
 import urllib.request
@@ -29,6 +30,7 @@ from uuid import uuid4
 import zmq
 import zmq.asyncio
 from appinfra.log import Logger
+from appinfra.rate_limit import Backoff
 from appinfra.runtime import (
     Chan,
     ChanClosedError,
@@ -40,15 +42,18 @@ from appinfra.runtime import (
 )
 from appinfra.service import AsyncService
 
+from ..mailbox import Config as MailboxConfig
 from .client import HUB, Call, Client, Join, Link, Publication
-from .delivery import deliver, is_final, new_reply
+from .delivery import ask_once, deliver, is_final, new_reply
 from .protocol import (
     MESSAGE_REGISTRY,
+    AgentBusy,
     Envelope,
     Message,
     RegisterRequest,
     Request,
     RequestAbandoned,
+    RequestReceived,
     Response,
     UnregisterRequest,
 )
@@ -68,6 +73,8 @@ _LINGER_MS = 100
 _BUS_INBOX = InboxConfig(max_pending=sys.maxsize)
 #: Why a request fails that the bus leaves unanswered.
 _STOPPED = "the bus has stopped"
+#: How a request is sent again to a busy agent: as the client of a mailbox does it by default.
+_RETRY = MailboxConfig()
 
 
 # =============================================================================
@@ -83,6 +90,7 @@ class CoordinatorBusConfig:
     pub_port: int = 5556
     sub_port: int = 5557
     bind_host: str = "*"
+    lost_after: float = 15.0  # as WorkerBusConfig's
 
 
 @dataclass
@@ -93,6 +101,10 @@ class WorkerBusConfig:
     router_port: int = 5555
     pub_port: int = 5556
     sub_port: int = 5557
+    # Seconds without a word on a request, after which the program asked, or the hub, is taken for
+    # gone and the request fails. An agent's program says five times as often that the agent has it:
+    # every program needs the same value, which discover() takes from the hub
+    lost_after: float = 15.0
 
     @property
     def router_addr(self) -> str:
@@ -153,17 +165,18 @@ class _Bus(AsyncService):
     """The bus of one program, an appinfra service on the runtime's event loop.
 
     It passes each request on to the agent it is for, in this program or in
-    another, and the reply back, chunk by chunk. It fails the ones an agent
-    leaves unanswered. Handlers run on the event loop: they must not block.
-    A bus runs once.
+    another, and the reply back, chunk by chunk. It sends one from here again
+    while the agent is busy, and fails the ones an agent leaves unanswered.
+    Handlers run on the event loop: they must not block. A bus runs once.
     """
 
     default_target = Target.LOCAL
     #: The ZMQ peer to ask for an agent that is not known here.
     _upstream: bytes | None = None
 
-    def __init__(self, lg: Logger) -> None:
+    def __init__(self, lg: Logger, lost_after: float) -> None:
         self._lg = lg
+        self._lost_after = lost_after
         self._inbox = Inbox(_BUS_INBOX)
         self._notes: Chan[Publication | Holder] = Chan(None)
         self._agents: dict[str, Join | bytes] = {}  # bytes: its program's ZMQ identity
@@ -287,15 +300,27 @@ class _Bus(AsyncService):
 
     async def _pass_on(self, asked: _Asked) -> None:
         """Have the agent a call is for answer it."""
+        backoff = Backoff(self._lg, base=_RETRY.backoff_base, max_delay=_RETRY.backoff_max)
+        while not await self._passed_on(asked):
+            if await asked.gone.stopped(backoff.next_delay()):
+                return
+
+    async def _passed_on(self, asked: _Asked) -> bool:
+        """Pass a call and its reply on; False if it is from here and the agent is busy."""
+        from_here = asked.peer is None
         async with contextlib.aclosing(self._chunks(asked)) as chunks:
             async for chunk in chunks:
-                await asked.reply(chunk, is_final(chunk))
+                if from_here and isinstance(chunk, AgentBusy):
+                    return False
+                if not (from_here and isinstance(chunk, RequestReceived)):
+                    await asked.reply(chunk, is_final(chunk))
+        return True
 
     def _chunks(self, asked: _Asked) -> AsyncGenerator[Response]:
         """The reply to a call, from the agent it is for or the program that knows it."""
         where = self._agents.get(asked.call.to)
         if isinstance(where, Join):
-            return _from_agent(where, asked)
+            return _from_agent(where, asked, self._lost_after / 5)
         if where is None and asked.peer is None:
             where = self._upstream
         return self._from_program(where, asked)
@@ -305,14 +330,18 @@ class _Bus(AsyncService):
         call, asked_with = asked.call, uuid4().hex  # the request's own id may be sent twice
         request, final = _envelope(call, call.request, asked_with), False
         replies = self._replies[asked_with] = Chan(None)
+        limit = math.inf if isinstance(call, Join) else self._lost_after  # who joins sets its own
         try:
             if peer is None or not await self._sent(peer, request):
                 final = True
                 yield call.failure(f"agent {call.to} is not on the bus")
             while not final:
-                chunk = await replies.arecv(stop=asked.gone)
+                chunk = await replies.arecv(limit, stop=asked.gone)
                 chunk.id, final = call.request.id, is_final(chunk)
                 yield chunk
+        except TimeoutError:
+            error = f"no word on it for {limit:g} s: its program, or the hub, is gone"
+            yield call.failure(f"agent {call.to} did not answer: {error}")
         finally:
             del self._replies[asked_with]
             if peer is not None and not final and call.to != HUB:  # the hub answers at once
@@ -453,7 +482,8 @@ class _Bus(AsyncService):
         if isinstance(message, Request):
             await self._asked_by(frames[0], envelope, message)
         elif isinstance(message, Response):
-            self._replied(message)
+            if not self._replied(message) and isinstance(message, RequestReceived):
+                await self._disown(frames[0], envelope.source, message.id)
         elif isinstance(message, RequestAbandoned):
             self._abandoned(frames[0], envelope.target or HUB, message.id)
 
@@ -462,8 +492,10 @@ class _Bus(AsyncService):
 
         async def reply(response: Response, final: bool) -> None:
             chunk = response.to_envelope()
+            chunk.source = call.to
             chunk.payload["id"] = request.id  # what it is known by there, whatever the agent set
-            await self._send(peer, chunk)
+            if not await self._sent(peer, chunk):
+                asked.gone.set()
 
         call = Call(envelope.source or "", envelope.target or HUB, request)
         asked = _Asked(call, peer, reply, gone=StopSignal())
@@ -479,11 +511,22 @@ class _Bus(AsyncService):
                 asked.gone.set()
                 return
 
-    def _replied(self, response: Response) -> None:
-        """Give a call sent to another program its reply; dropped if it waits no more."""
+    def _replied(self, response: Response) -> bool:
+        """Give a call sent to another program its reply; False if it waits no more."""
         replies = self._replies.get(response.id)
-        if replies is not None:
-            replies.post(response)
+        if replies is None:
+            return False
+        replies.post(response)
+        return True
+
+    async def _disown(self, peer: bytes, agent: str | None, request_id: str) -> None:
+        """Have ``agent`` of another program drop a request that nobody here waits for.
+
+        That program has not heard so: the hub is another one by now, or was not connected.
+        """
+        envelope = RequestAbandoned(id=request_id).to_envelope()
+        envelope.target = agent
+        await self._sent(peer, envelope)
 
     async def _refuse(self, peer: bytes, envelope: Envelope, error: str) -> None:
         """Fail the call that a message which cannot be read is for."""
@@ -507,14 +550,25 @@ def _envelope(call: Call, message: Message, asked_with: str) -> Envelope:
     return envelope
 
 
-async def _from_agent(agent: Join, asked: _Asked) -> AsyncGenerator[Response]:
-    """The reply of an agent of this program, a failure if it cannot be asked."""
+async def _from_agent(agent: Join, asked: _Asked, interval: float) -> AsyncGenerator[Response]:
+    """The reply of an agent of this program, a failure if it cannot be asked, or is busy.
+
+    It says that the agent has the request, and again after each ``interval`` seconds of silence.
+    """
     call, reply, final = asked.call, new_reply(), False
-    # try_ask: whoever asked over the bus is told that the agent is busy, and may try again
-    asking = asyncio.create_task(deliver(call.to, agent.mailbox.try_ask, call.request, reply))
+    received: RequestReceived | None = None
+    ask = partial(ask_once, agent.mailbox)
+    asking = asyncio.create_task(deliver(call.to, ask, call.request, reply))
     try:
         while not final:
-            chunk = await reply.arecv(stop=asked.gone)
+            try:
+                chunk = await reply.arecv(interval, stop=asked.gone)
+            except TimeoutError:
+                if received is None:
+                    continue  # the mailbox sets how long it may take to accept it
+                chunk = received
+            if isinstance(chunk, RequestReceived):
+                received = chunk
             final = is_final(chunk)
             yield chunk
     finally:
@@ -534,8 +588,8 @@ class ZMQCoordinatorBus(_Bus):
     name = "hub-bus"
 
     def __init__(self, lg: Logger, config: CoordinatorBusConfig | None = None) -> None:
-        super().__init__(lg)
         self._config = config or CoordinatorBusConfig()
+        super().__init__(lg, self._config.lost_after)
         self._hub = self.client(HUB)
         self._request_handler: RequestHandler | None = None
 
@@ -659,8 +713,8 @@ class ZMQWorkerBus(_Bus):
     _upstream = b""  # a DEALER's one peer: the hub
 
     def __init__(self, lg: Logger, config: WorkerBusConfig | None = None) -> None:
-        super().__init__(lg)
         self._config = config or WorkerBusConfig()
+        super().__init__(lg, self._config.lost_after)
         self.subscribe(BROADCAST, self._tell_agents)
 
     @classmethod

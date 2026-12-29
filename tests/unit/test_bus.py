@@ -192,6 +192,8 @@ class TestMessages:
             "shutdown_notice",
             "agent_joined",
             "agent_left",
+            "request_received",
+            "agent_busy",
             "request_abandoned",
             "response",
         }

@@ -14,13 +14,16 @@ from llm_gent.runtime.server.protocol.management import AskAgentRequest
 
 pytestmark = pytest.mark.unit
 
+RESPONSE_TIMEOUT = 45.0
+
 
 def _serve(hub, request, *, caller_leaves: bool = False) -> list:
     """The replies the main process gives to ``request``, the last of them final."""
     inbox = MagicMock()
     inbox.recv.return_value = ("key", request)
     inbox.reply.return_value = not caller_leaves
-    ServeTool()._ipc_loop(hub, inbox, is_shutdown=MagicMock(side_effect=[False, True]))
+    is_shutdown = MagicMock(side_effect=[False, True])
+    ServeTool()._ipc_loop(hub, inbox, RESPONSE_TIMEOUT, is_shutdown)
     calls = inbox.reply.call_args_list
     assert {c.args[0] for c in calls} == {"key"}
     assert [c.kwargs["final"] for c in calls] == [False] * (len(calls) - 1) + [not caller_leaves]
@@ -33,6 +36,7 @@ def _ask() -> AskAgentRequest:
 
 class TestServeAsk:
     def test_every_chunk_of_the_agents_reply_goes_to_the_caller(self):
+        """The hub waits for each no longer than the server's caller does."""
         reply = [
             AskProgress(id="r-1", name="model_call"),
             AskResponse(id="r-1", response="hello", session="s-1"),
@@ -42,7 +46,7 @@ class TestServeAsk:
         req = _ask()
 
         assert _serve(hub, req) == reply
-        hub.forward.assert_called_once_with("a", req.ask)
+        hub.forward.assert_called_once_with("a", req.ask, RESPONSE_TIMEOUT)
 
     def test_a_caller_that_leaves_ends_the_agents_reply(self):
         """The bus is told, as the reply is closed: nothing reads its further chunks."""

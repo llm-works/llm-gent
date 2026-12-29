@@ -9,10 +9,19 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from appinfra.runtime import Chan, ChanClosedError
+from appinfra.runtime import Chan, ChanClosedError, StopSignal
 
+from llm_gent.bus.client import Call
 from llm_gent.bus.delivery import Delivery, deliver, new_reply
-from llm_gent.bus.protocol import AskProgress, AskRequest, AskResponse, Response
+from llm_gent.bus.protocol import (
+    AgentBusy,
+    AskProgress,
+    AskRequest,
+    AskResponse,
+    RequestReceived,
+    Response,
+)
+from llm_gent.bus.transport import _from_agent
 from llm_gent.mailbox import FailedError, FullError, GoneError
 from llm_gent.runtime.link import Run
 
@@ -63,6 +72,7 @@ class TestDeliver:
 
         [last] = await _read(reply)
         assert (last.id, last.success, last.error) == (REQUEST.id, False, error)
+        assert isinstance(last, AgentBusy) is isinstance(raised, FullError)
 
     async def test_a_reader_that_has_left_misses_the_response(self):
         reply = new_reply()
@@ -78,6 +88,53 @@ class TestDeliver:
             await deliver("a", AsyncMock(side_effect=asyncio.CancelledError), REQUEST, reply)
 
         assert await _read(reply) == []
+
+
+class _Mailbox:
+    """An agent's mailbox client; the answer to a request comes once it is ``ready``."""
+
+    def __init__(self) -> None:
+        self.ready = asyncio.Event()
+
+    @contextlib.asynccontextmanager
+    async def asking(self, delivery: Delivery) -> Any:
+        async def answer() -> Response:
+            await self.ready.wait()
+            return AskResponse(id=delivery.request.id, response="that")
+
+        yield answer
+
+
+class TestFromAgent:
+    """The reply of an agent of this program, as its bus sends it on."""
+
+    async def test_it_says_that_the_agent_has_the_request_until_it_answers(self):
+        mailbox, gone = _Mailbox(), StopSignal()
+        asked = MagicMock(call=Call("b", "a", REQUEST), gone=gone)
+        chunks = _from_agent(MagicMock(mailbox=mailbox), asked, 0.001)
+
+        said = [await anext(chunks) for _ in range(3)]
+        mailbox.ready.set()
+        rest = [chunk async for chunk in chunks]
+
+        assert said == [RequestReceived(id=REQUEST.id)] * 3
+        assert rest[-1] == AskResponse(id=REQUEST.id, response="that")
+
+    async def test_it_does_not_say_so_before_the_mailbox_has_it(self):
+        """How long that may take is up to the mailbox, whose client raises then."""
+
+        class Silent(_Mailbox):
+            @contextlib.asynccontextmanager
+            async def asking(self, delivery: Delivery) -> Any:
+                await asyncio.sleep(0.02)  # the bus looks for a word meanwhile, several times
+                raise TimeoutError("not accepted")
+                yield
+
+        asked = MagicMock(call=Call("b", "a", REQUEST), gone=StopSignal())
+
+        [last] = [c async for c in _from_agent(MagicMock(mailbox=Silent()), asked, 0.001)]
+
+        assert last.error == "agent a did not answer: not accepted"
 
 
 class TestRun:

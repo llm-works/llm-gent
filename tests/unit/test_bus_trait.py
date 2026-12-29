@@ -68,6 +68,14 @@ class TestAsking:
 
         assert chunks == [AskStep("thinking", {"n": 1}), Answer("hello", "s")]
 
+    def test_an_answer_is_waited_for_without_a_limit_unless_one_is_given(self, bus, binding):
+        bus.stream.side_effect = lambda *_, **__: iter([AskResponse(id="1", response="hello")])
+
+        binding.ask("b", "hi")
+        list(binding.ask_stream("b", "hi"))
+
+        assert [call.args[1] for call in bus.stream.call_args_list] == [math.inf, math.inf]
+
     def test_an_agent_that_is_not_on_the_bus_does_not_answer(self, bus, binding):
         error = "agent b is not on the bus"
         bus.stream.return_value = iter([Response(id="1", success=False, error=error)])

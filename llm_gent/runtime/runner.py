@@ -444,8 +444,8 @@ class AgentRunner(BaseAgentRunner, AsyncService):
         services.spawn(AgentRunner(lg, MyHandler(), "my-agent", bus)).wait_ready()
 
     ``mailbox_config`` limits what the agent takes on: with ``capacity`` requests waiting it is
-    busy, and one more fails. The handler works on one request at a time, each on a thread of its
-    own. Broadcasts are handled on the runtime's event loop, also while the agent is busy.
+    busy, and who asks tries again later. The handler works on one request at a time, each on a
+    thread of its own. Broadcasts are handled on the runtime's event loop, also while it works.
     """
 
     default_target = Target.LOCAL  # the handler lives in this process
@@ -521,11 +521,11 @@ class AgentRunner(BaseAgentRunner, AsyncService):
             raise
         self._lg.info("registered on bus", extra={"agent": self._agent_id})
 
-    def relay(self, to_agent: str, message: Request, timeout: float = 30.0) -> Response:
+    def relay(self, to_agent: str, message: Request, timeout: float | None = None) -> Response:
         """Send a request to agent ``to_agent``; its response, also a failed one.
 
         Raises:
-            TimeoutError: No response came within ``timeout`` seconds.
+            TimeoutError: No response came within ``timeout`` seconds; without one, there is no limit.
             StoppedError: The caller's task was stopped meanwhile; in a handler, also as the one
                 who asked has left.
             ChanClosedError: The bus has stopped.

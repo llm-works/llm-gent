@@ -46,7 +46,14 @@ from ..bus.protocol import (
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
 from ..mailbox import Config as MailboxConfig
 from ..runtime.asker import Asker
-from ..runtime.service import AgentService, end_agent, spawn_agent, stop_agent, target_of
+from ..runtime.service import (
+    AgentService,
+    end_agent,
+    mailbox_config_of,
+    spawn_agent,
+    stop_agent,
+    target_of,
+)
 from .heartbeat import HeartbeatService
 from .registry import AgentEntry, AgentType, Registry
 from .runs import RunSpawner, RunsService
@@ -65,8 +72,8 @@ class HubConfig:
     """Configuration for the swarm hub."""
 
     bus: CoordinatorBusConfig = field(default_factory=CoordinatorBusConfig)
-    # Limits of each injected agent's mailbox: with capacity requests waiting, by default 100, it
-    # is busy. The hub's own requests are then sent again later, one over the bus fails
+    # Limits of an injected agent's mailbox, unless its config has a "mailbox" section: with
+    # capacity requests waiting, by default 100, it is busy, and who asks tries again later
     mailbox: MailboxConfig = field(default_factory=MailboxConfig)
     dead_timeout: float = 90.0
     health_check_interval: float = 30.0
@@ -329,7 +336,7 @@ class Hub(Asker):
                 config=config,
                 llm_config=llm_config or self._llm_config,
                 runs=self._runs.chan,
-                mailbox_config=self._config.mailbox,
+                mailbox_config=mailbox_config_of(config, self._config.mailbox),
                 bus=self._bus.link(),
                 learn_config=learn_config or self._learn_config,
                 variables=self._variables,
@@ -422,10 +429,10 @@ class Hub(Asker):
     # Agent communication
     # =========================================================================
 
-    def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:
+    def forward(
+        self, name: str, request: Request, timeout: float | None = None
+    ) -> Iterator[Response]:
         """As :meth:`Asker.forward`: through the agent's mailbox if it is the hub's own, else the bus.
-
-        While an agent of the hub's own is busy, the request is sent again later, until ``timeout``.
 
         Raises:
             KeyError: No agent of that name is registered.
@@ -439,13 +446,13 @@ class Hub(Asker):
             return iter([Response(id=request.id, success=False, error=error)])
         return run.stream(request, timeout)
 
-    def feedback(self, name: str, message: str, timeout: float = 30.0) -> None:
-        """Send feedback to an agent.
+    def feedback(self, name: str, message: str, timeout: float | None = None) -> None:
+        """Send feedback to an agent, which takes it in turn with its other requests.
 
         Raises:
             KeyError: No agent of that name is registered.
             RuntimeError: As :meth:`ask` raises it.
-            TimeoutError: No response came within ``timeout`` seconds.
+            TimeoutError: As :meth:`ask` raises it.
             StoppedError: As :meth:`forward` raises it.
             ChanClosedError: The bus an external agent is on has stopped.
         """

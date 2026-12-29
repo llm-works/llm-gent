@@ -369,6 +369,25 @@ class AgentLeft(Message):
 # -- Requests between programs --
 
 
+class RequestReceived(Response):
+    """The agent has the request, waiting or worked on; said again and again until it answers.
+
+    A program that hears nothing of a request for ``lost_after`` seconds gives it up.
+    """
+
+    message_type: ClassVar[str] = "request_received"
+
+    is_final: bool = False
+
+
+class AgentBusy(Response):
+    """The agent's mailbox is full; the request may be sent again later."""
+
+    message_type: ClassVar[str] = "agent_busy"
+
+    success: bool = False
+
+
 class RequestAbandoned(Message):
     """Nobody waits for the answer to request ``id`` any more; the other program sends none."""
 
@@ -402,5 +421,7 @@ MESSAGE_REGISTRY: dict[str, type[Message]] = {
     "shutdown_notice": ShutdownNotice,
     "agent_joined": AgentJoined,
     "agent_left": AgentLeft,
+    "request_received": RequestReceived,
+    "agent_busy": AgentBusy,
     "request_abandoned": RequestAbandoned,
 }

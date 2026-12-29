@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
@@ -42,6 +43,11 @@ if TYPE_CHECKING:
 def target_of(config: DotDict) -> Target:
     """Where an agent's ``execution`` setting runs it: ``thread`` in this process, else its own."""
     return Target.LOCAL if config.get("execution", "process") == "thread" else Target.ISOLATED
+
+
+def mailbox_config_of(config: DotDict, default: MailboxConfig) -> MailboxConfig:
+    """The limits of an agent's mailbox: ``default``, but for what its ``mailbox`` section sets."""
+    return replace(default, **config.get("mailbox", {}))
 
 
 def spawn_agent(

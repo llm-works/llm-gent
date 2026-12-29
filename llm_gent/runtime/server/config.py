@@ -209,6 +209,7 @@ class HubConfigYAML(BaseModel):
           router_port: 5555
           pub_port: 5556
           sub_port: 5557
+          lost_after: 15
           dead_timeout: 90
           health_check_interval: 30
           max_restarts: 3
@@ -224,6 +225,12 @@ class HubConfigYAML(BaseModel):
 
     sub_port: int = Field(default=5557, ge=1, le=65535)
     """ZMQ SUB port for heartbeats/events."""
+
+    lost_after: float = Field(default=15.0, gt=0)
+    """Seconds without a word on a request to another program before that is taken for gone.
+
+    The hub's programs learn it from ``GET /bus/config``.
+    """
 
     dead_timeout: float = Field(default=90.0, gt=0)
     """Seconds without a heartbeat before another program's agent is unhealthy; dead after twice."""

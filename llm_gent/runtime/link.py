@@ -47,14 +47,14 @@ class Run:
         self._client = client
         self._runtime = runtime
 
-    def stream(self, request: Request, timeout: float) -> Iterator[Response]:
+    def stream(self, request: Request, timeout: float | None) -> Iterator[Response]:
         """Send ``request``, again later while the agent is busy; its reply chunk by chunk.
 
         The last is a failed response if the run ends first. The agent waits while too much of
         the reply is unread, and drops the request once this is closed.
 
         Raises:
-            TimeoutError: No chunk came within ``timeout`` seconds.
+            TimeoutError: No chunk came within ``timeout`` seconds, None for no limit.
             StoppedError: The caller's task was stopped meanwhile.
         """
         reply, stop, final = new_reply(), callers_stop(), False

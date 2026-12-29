@@ -86,7 +86,9 @@ class BusBinding(Asker):
         self._membership = self._client.join(request, mailbox, Chan(None), math.inf, stop)
         self._lg.info("agent joined the bus", extra={"agent": name})
 
-    def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:
+    def forward(
+        self, name: str, request: Request, timeout: float | None = None
+    ) -> Iterator[Response]:
         """As :meth:`Asker.forward`; fails at once if agent ``name`` is not on the bus.
 
         Raises:

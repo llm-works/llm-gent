@@ -18,11 +18,14 @@ class Asker(ABC):
     """Asks agents by name; a subclass says how a request reaches one."""
 
     @abstractmethod
-    def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:
+    def forward(
+        self, name: str, request: Request, timeout: float | None = None
+    ) -> Iterator[Response]:
         """Send ``request`` to agent ``name``; its reply chunk by chunk, as the agent sends it.
 
         A streamed ask's reply is its :class:`AskProgress` chunks, then the
-        response; any other reply is the response alone.
+        response; any other reply is the response alone. While the agent is busy, the request is
+        sent again later. ``timeout`` bounds the wait for each chunk; without one there is no limit.
         """
 
     def ask(
@@ -32,7 +35,7 @@ class Asker(ABC):
         session: str | None = None,
         *,
         kwargs: dict[str, Any] | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
     ) -> Answer:
         """Ask an agent a question; its answer, and the session it ran in.
 
@@ -42,11 +45,10 @@ class Asker(ABC):
 
         Raises:
             KeyError: Asked through the ``Hub``: it knows no agent of that name.
-            RuntimeError: The agent's response is a failure or no answer, it is not on the bus,
-                stops before it answers, or, asked over the bus, is busy (``HubConfig.mailbox``
-                sets when, for an ``AgentRunner`` its ``mailbox_config``).
+            RuntimeError: The agent's response is a failure or no answer, it is not on the bus, or
+                it stops, or its program is gone, before it answers.
             TimeoutError: No response came within ``timeout`` seconds, in which the request may
-                have to wait for its turn.
+                have to wait for its turn. Without one, the wait has no limit.
             ChanClosedError: The bus the agent is on has stopped.
         """
         req = AskRequest(question=question, session=session, kwargs=kwargs or {})
@@ -60,7 +62,7 @@ class Asker(ABC):
         session: str | None = None,
         *,
         kwargs: dict[str, Any] | None = None,
-        timeout: float = 60.0,
+        timeout: float | None = None,
     ) -> Iterator[AskStep | Answer]:
         """Ask as :meth:`ask` does, yielding the agent's steps as it reports them, then the answer.
 

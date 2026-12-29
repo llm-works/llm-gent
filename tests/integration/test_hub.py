@@ -53,7 +53,6 @@ from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
 from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.core.traits import BusTrait
 from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
-from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.runtime import AgentHandler, AgentRunner, Answer
 from llm_gent.runtime.link import RunStarted
 from llm_gent.runtime.server import AgentServerConfig
@@ -381,7 +380,7 @@ class TestABusyAgent:
 
         The rest of the reply to that request.
         """
-        return self._hold(hub, MailboxConfig(capacity=0))
+        return self._hold(hub, mailbox={"capacity": 0})
 
     @pytest.fixture(autouse=True)
     def released_at_the_end(self, hub):
@@ -391,16 +390,15 @@ class TestABusyAgent:
         _Echo.release.set()
 
     @staticmethod
-    def _hold(hub: Hub, config: MailboxConfig) -> Iterator[AskStep | Answer]:
-        hub._config.mailbox = config
-        hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"bus": {}}))
+    def _hold(hub: Hub, **config: Any) -> Iterator[AskStep | Answer]:
+        hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"bus": {}} | config))
         chunks = hub.ask_stream("a", "hold", timeout=20.0)
         assert next(chunks) == AskStep("thinking", {"about": "hold"})
         return chunks
 
     def test_requests_wait_and_are_answered_in_order(self, hub, monkeypatch):
         monkeypatch.setattr(_Echo, "questions", questions := [])
-        held = self._hold(hub, MailboxConfig())
+        held = self._hold(hub)
         letters = hub.registry.get("a").run._client._letters
         with ThreadPoolExecutor(3) as pool:
             asked = []
@@ -431,10 +429,22 @@ class TestABusyAgent:
 
         assert asked.result(20.0).response == "a: hi"
 
-    def test_the_hubs_requests_and_those_over_the_bus_share_its_room(self, hub, program, held):
-        response = program.client("b").submit("a", AskRequest(question="hi"), 20.0)
+    def test_the_hubs_requests_and_those_over_the_bus_share_its_room(
+        self, threads, hub, program, held, monkeypatch
+    ):
+        refused = threading.Event()
 
-        assert (response.error or "").startswith("agent a is busy: ")
+        def next_delay(_: Backoff) -> float:
+            refused.set()
+            return 0.01
+
+        monkeypatch.setattr(Backoff, "next_delay", next_delay)
+        asked = threads.submit(program.client("b").submit, "a", AskRequest(question="hi"), 20.0)
+        assert refused.wait(10.0)
+
+        _Echo.release.set()
+
+        assert asked.result(20.0).response == "a: hi"
 
     def test_who_asked_is_told_as_soon_as_it_is_stopped(self, threads, hub, held):
         """Not once it is done with the request, which may take long."""

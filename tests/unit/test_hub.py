@@ -912,6 +912,18 @@ class TestHubSpawnService:
         assert given["agent_name"] == "agent-1"
         assert (given["runs"], given["mailbox_config"]) == (hub._runs.chan, hub._config.mailbox)
 
+    def test_an_agent_may_set_the_size_of_its_own_mailbox(self, hub):
+        from appinfra import DotDict
+
+        hub._spawn_service("agent-1", DotDict({"mailbox": {"capacity": 3}}), None, None)
+        make = hub._services.spawn.call_args.args[0]
+
+        with patch("llm_gent.hub.hub.AgentService") as mock_svc:
+            make()
+
+        assert mock_svc.call_args.kwargs["mailbox_config"].capacity == 3
+        assert hub._config.mailbox.capacity == 100
+
     def test_each_run_after_the_first_counts_as_a_restart(self, hub):
         from appinfra import DotDict
 

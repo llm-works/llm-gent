@@ -102,7 +102,7 @@ class TestServe:
             started.callback(server.stop)
             stopped = threading.Event()
             with ThreadPoolExecutor(1) as pool, httpx.Client(base_url=url, timeout=10.0) as client:
-                loop = pool.submit(ServeTool()._ipc_loop, hub, server.inbox, stopped.is_set)
+                loop = pool.submit(ServeTool()._ipc_loop, hub, server.inbox, 10.0, stopped.is_set)
                 yield client
                 stopped.set()
                 loop.result(10.0)
