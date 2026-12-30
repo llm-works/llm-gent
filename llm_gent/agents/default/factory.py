@@ -1,27 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Factory for creating Agent from configuration.
-
-Creates agents from YAML/dict configuration, wiring up traits automatically.
-"""
+"""Factory for prompt agents: from a prompt in one call, or from a YAML/dict configuration."""
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import asyncio
+import functools
+import threading
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Self, cast, overload
 
 from appinfra import DotDict
+from appinfra.log import Logger, create_lg
+from llm_infer.client import ChatClient
+from llm_infer.client import Factory as LLMClientFactory
 from llm_kelt.conversation import DbSessionStorage, SessionStorage
 
 from ...core.agent import Agent as CoreAgent
 from ...core.agent import Factory as BaseFactory
 from ...core.errors import ConfigError
 from ...core.llm.caller import Caller
-from ...core.platform import Platform
+from ...core.platform import Closeable, Platform, close_resources
+from ...core.platform import Factory as PlatformFactory
+from ...core.tools import FunctionTool, Tool
 from ...core.tools.names import ToolName
 from ...core.traits import TraitName
 from ...core.traits.builtin.memory import MemoryTrait
 from ...core.traits.builtin.saia import SAIAConfig, SAIATrait
+from ...core.traits.builtin.tools import ToolsTrait
 from .agent import Agent, ChatAgent
 
 
@@ -37,24 +45,16 @@ _MEMORY_TOOLS = (ToolName.REMEMBER, ToolName.RECALL)
 
 
 class Factory(BaseFactory):
-    """Factory for creating prompt-based Agent instances.
+    """Makes agents that answer with a model (:class:`llm_gent.AgentFactory`).
 
-    Extends base Factory with SAIA integration for LLM-driven agents.
-    Uses base Factory infrastructure for identity, traits, and tools.
+    :meth:`create` makes one that is ready to ask; :meth:`from_config` builds one from a config
+    and leaves starting and stopping it to the caller. Closing the factory, or leaving its
+    ``with`` block, stops the agents it created.
 
     Example:
-        platform = PlatformFactory(lg).from_config({"llm": llm_config, "memory": memory_config})
-        factory = Factory(platform)
-
-        config = {
-            "identity": {"name": "explorer"},
-            "directive": "You are a codebase exploration agent.",
-            "method": "Think step by step...",
-            "tools": {"shell": {}, "read_file": {}},
-        }
-
-        agent = factory.create(config)
-        agent.start()
+        with AgentFactory(llm="http://localhost:8000/v1") as factory:
+            agent = factory.create("You are a concise assistant.")
+            print(agent.ask("Say hello world.").content)
     """
 
     agent_class = Agent  # Use default prompt-based agent
@@ -64,15 +64,112 @@ class Factory(BaseFactory):
     required_traits = []
     default_tools = {}  # Tools specified in YAML config
 
-    def __init__(self, platform: Platform) -> None:
-        """Initialize factory.
+    @overload
+    def __init__(self, platform: Platform) -> None: ...
+
+    @overload
+    def __init__(self, *, llm: str | Mapping[str, Any]) -> None: ...
+
+    def __init__(
+        self, platform: Platform | None = None, *, llm: str | Mapping[str, Any] | None = None
+    ) -> None:
+        """A factory on ``platform``, or on one of its own that it closes.
 
         Args:
-            platform: The platform whose shared router SAIA runs on.
+            platform: The platform the agents run on; it stays the caller's to close.
+            llm: Where the model is: the address of an OpenAI-compatible server, or llm-infer's
+                settings (``base_url``, ``model``, ``api_key``, ...). Without a ``model``, the
+                first one the server lists.
         """
+        self._opened: list[Closeable] = []
+        if platform is None and llm is not None:
+            platform, self._opened = _open_platform(llm)
+        elif platform is None or llm is not None:
+            raise TypeError("AgentFactory takes either a platform or llm=, where the model is")
         super().__init__(platform)
         self._backend: Backend | None = None
         self._session_storage = _session_storage(platform)
+        self._agents: dict[ChatAgent, None] = {}  # those create() made that run, oldest first
+        self._closed = False
+        self._lock = threading.Lock()  # of a create() and a close() at once, one goes first
+
+    def __enter__(self) -> Self:
+        """The factory, closed at the end of the block."""
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        """Close the factory."""
+        self.close()
+
+    def close(self) -> None:
+        """Stop the agents :meth:`create` made, last first, then close what the factory opened.
+
+        It does not wait for an ask under way on another thread, which may fail at its next model
+        call. On a thread with a running event loop, its last connections to the model stay open
+        until the factory is garbage-collected: ``await asyncio.to_thread(factory.close)`` there.
+        """
+        with self._lock:
+            self._closed = True
+            agents = list(self._agents)[::-1]
+        for agent in agents:
+            try:
+                agent.stop()
+            except Exception as e:
+                self._lg.warning("agent stop failed", extra={"agent": agent.name, "exception": e})
+            self._agents.pop(agent, None)  # it is still there if its stop failed
+        opened, self._opened = self._opened, []
+        close_resources(self._lg, opened)
+
+    def create(
+        self,
+        prompt: str = "",
+        *,
+        name: str = "",
+        tools: Sequence[Tool | Callable[..., Any]] = (),
+        max_iterations: int = 50,
+    ) -> ChatAgent:
+        """An agent ready to ask, which runs until it is stopped or the factory closes.
+
+        One that is started again after a stop is its caller's to stop.
+
+        Args:
+            prompt: What the agent is and does: its system prompt.
+            name: Its name; on a platform with memory, what its sessions are kept under. It has
+                no memory of its own until ``agent.use(MemoryTrait)``.
+            tools: What it can use, next to the factory's ``default_tools``: tools, or functions
+                with a docstring and type hints (:class:`~llm_gent.FunctionTool`).
+            max_iterations: The model calls one answer may take; 0 for no limit. One cut short by
+                it has ``success`` False. Saving an answer to memory takes another call.
+
+        Raises:
+            ConfigError: No name on a platform with memory.
+            RuntimeError: The factory is closed.
+        """
+        if not name and self._platform.traits.has(MemoryTrait):
+            raise ConfigError(
+                "an agent on a platform with memory needs a name: its sessions are kept under it"
+            )
+        config = {
+            "identity": {"name": name or "agent"},
+            "directive": prompt,
+            "chat": {},
+            "max_iterations": max_iterations,
+        }
+        agent = cast(ChatAgent, self.from_config(config))  # the chat section makes it one
+        _add_tools(agent, tools)
+        agent.start()
+        self._keep(agent)
+        return agent
+
+    def _keep(self, agent: ChatAgent) -> None:
+        """Hold ``agent`` until it stops, for :meth:`close` to stop; if closed already, stop it."""
+        with self._lock:
+            if not self._closed:
+                self._agents[agent] = None
+                agent.on_stop(functools.partial(self._agents.pop, agent, None))
+                return
+        agent.stop()
+        raise RuntimeError("the agent factory is closed")
 
     def _new_agent(self, agent_class: type[CoreAgent], config: DotDict) -> CoreAgent:
         """A prompt agent; with a ``chat`` section, a :class:`ChatAgent` whose sessions
@@ -88,7 +185,10 @@ class Factory(BaseFactory):
             return super()._new_agent(agent_class, config)
         chat_class = ChatAgent if agent_class is Agent else agent_class
         if not issubclass(chat_class, ChatAgent):
-            raise ConfigError(f"{agent_class.__name__} has no chat; the chat section needs one")
+            raise ConfigError(
+                f"{agent_class.__name__} has no chat: create() and a config's chat section need an "
+                "agent_class that is a ChatAgent"
+            )
         return chat_class(self._lg, self._platform, config, session_storage=self._session_storage)
 
     def _get_backend(self) -> Backend:
@@ -99,29 +199,12 @@ class Factory(BaseFactory):
             self._backend = SAIAAdapter(client=self._platform.llm)
         return self._backend
 
-    def from_config(self, config: dict[str, Any]) -> Agent:
-        """Build a prompt agent from a plain dict config; see :meth:`create`."""
-        return self.create(config)
+    def from_config(self, config: dict[str, Any], variables: dict[str, str] | None = None) -> Agent:
+        """Build a prompt agent from a config; the caller starts and stops it.
 
-    def create(
-        self,
-        config: dict[str, Any],
-        variables: dict[str, str] | None = None,
-    ) -> Agent:
-        """Create prompt-based Agent from configuration.
-
-        Extends base create() to set the agent's ``default_prompt`` (what
-        ``run_once()`` runs) from ``task.description``.
-
-        Args:
-            config: Configuration dictionary.
-            variables: Variable substitutions for {{VAR}} patterns.
-
-        Returns:
-            Configured Agent ready to start.
+        Its ``task.description`` is what ``run_once()`` runs. ``variables`` are what the
+        config's ``{{VAR}}`` patterns stand for.
         """
-        from appinfra import DotDict
-
         # Agent reads default_prompt from the top level of its config
         task_config = config.get("task", {})
         config["default_prompt"] = task_config.get("description", config.get("default_prompt", ""))
@@ -129,8 +212,8 @@ class Factory(BaseFactory):
         # Convert to DotDict once for consistent usage
         dotdict_config = DotDict(config)
 
-        # Use base Factory.create() - handles identity, traits, tools, and variable substitution
-        agent = super().create(dotdict_config, variables=variables)
+        # The base handles identity, traits, tools, and variable substitution
+        agent = super().from_config(dotdict_config, variables)
 
         # Add SAIA trait and event handlers (prompt-agent specific)
         self._add_saia_trait(agent, dotdict_config)  # type: ignore[arg-type]
@@ -268,6 +351,63 @@ class Factory(BaseFactory):
             )
 
         return handler
+
+
+def _open_platform(llm: str | Mapping[str, Any]) -> tuple[Platform, list[Closeable]]:
+    """A platform on the model ``llm`` names, and what to close, in order, when done with it.
+
+    The packaged ``etc/llm.yaml`` is left out: it would add backends and retries nobody asked for.
+    """
+    lg = _own_lg()
+    settings = {"base_url": llm} if isinstance(llm, str) else llm
+    client = LLMClientFactory(lg).from_config(
+        DotDict({"type": "openai_compatible", "model": "auto", **settings})
+    )
+    platform = PlatformFactory(lg).with_llm(client).from_config({})
+    return platform, [platform, _OwnClient(client)]
+
+
+@dataclass(frozen=True)
+class _OwnClient:
+    """The model's client of a factory given no platform."""
+
+    client: ChatClient
+
+    def close(self) -> None:
+        """Close the async side, which the asks use, with the sync one, once no call is running."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(self.client.aclose())
+        else:  # it takes a loop of its own, and this thread has one running
+            self.client.close()
+
+
+_OWN_LG_LOCK = threading.Lock()
+
+
+def _own_lg() -> Logger:
+    """The logger of factories given no platform, for warnings."""
+    with _OWN_LG_LOCK:  # the cache alone lets two threads both create it
+        return _create_own_lg()
+
+
+@functools.cache
+def _create_own_lg() -> Logger:
+    """The logger, made once: a process can create one of a name only once."""
+    return create_lg("llm_gent.AgentFactory", "warning")
+
+
+def _add_tools(agent: Agent, tools: Sequence[Tool | Callable[..., Any]]) -> None:
+    """Give ``agent``, not started yet, ``tools`` next to those it has."""
+    if not tools:
+        return
+    trait = agent.get(ToolsTrait)
+    if trait is None:
+        trait = ToolsTrait(agent)
+        agent.add_trait(trait)
+    for tool in tools:
+        trait.register(tool if isinstance(tool, Tool) else FunctionTool(tool))
 
 
 def _session_storage(platform: Platform) -> SessionStorage | None:

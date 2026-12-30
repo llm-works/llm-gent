@@ -12,11 +12,20 @@ Plain model calls go through the platform's router (``platform.llm``, or
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
 
 from appinfra.log import Logger
-from llm_saia import SAIA, Backend, TaskResult, ToolDef
+from llm_saia import (
+    SAIA,
+    Backend,
+    ChatResponse,
+    IterationContext,
+    IterationGuard,
+    TaskResult,
+    ToolDef,
+)
 
 from ...runnable import ExecutionResult
 from ..base import BaseTrait
@@ -25,6 +34,41 @@ from ..base import BaseTrait
 if TYPE_CHECKING:
     from ...agent import Agent
     from ...tools.registry import Registry
+
+
+OnIteration = Callable[[int, ChatResponse], Awaitable[None]]
+"""SAIA's callback after each model call: the iteration and the model's response."""
+
+_EMPTY_REPLIES = 3
+"""How many empty replies in a row are asked again, as in SAIA's own task loop."""
+
+_CUT_OFF = ("length", "max_tokens")
+"""The finish reasons of a reply that reached the model's output limit; providers differ."""
+
+
+def _is_empty(response: ChatResponse) -> bool:
+    """Whether the model neither said anything nor called a tool."""
+    return not response.tool_calls and not response.content.strip()
+
+
+def _is_answer(response: ChatResponse) -> bool:
+    """Whether the model said something, to its end, and called no tool."""
+    cut_off = response.finish_reason in _CUT_OFF
+    return not response.tool_calls and not _is_empty(response) and not cut_off
+
+
+def _no_empty_reply() -> IterationGuard:
+    """A guard for one ask, which tells the model that its reply was empty."""
+    in_a_row = 0
+
+    def check(context: IterationContext) -> str | None:
+        nonlocal in_a_row
+        in_a_row = in_a_row + 1 if _is_empty(context.response) else 0
+        if 0 < in_a_row <= _EMPTY_REPLIES:
+            return "Your last reply was empty. Please go on, and give your answer."
+        return None
+
+    return IterationGuard(check, name="no empty reply")
 
 
 @dataclass
@@ -199,20 +243,44 @@ class SAIATrait(BaseTrait):
             RuntimeError: If trait not started.
         """
         if self._saia is None:
-            raise RuntimeError("SAIATrait not started - ensure agent.start() was called")
+            raise RuntimeError(
+                f"agent {self.agent.name!r} is not running: it was not started, or it was "
+                "stopped, by stop() or by closing its factory"
+            )
         return self._saia
 
-    def to_execution_result(self, saia_result: TaskResult) -> ExecutionResult:
-        """Convert SAIA TaskResult to ExecutionResult.
+    async def reply(self, prompt: str, on_iteration: OnIteration | None) -> ExecutionResult:
+        """What the model says to ``prompt`` once it has called the tools it needs.
 
-        Args:
-            saia_result: Result from SAIA execution.
-
-        Returns:
-            ExecutionResult with converted fields.
+        Not a success if it was still calling tools at the limit of iterations or time, was cut
+        off at its output limit, or said nothing.
         """
+        replied = False
+
+        async def seen(iteration: int, response: ChatResponse) -> None:
+            nonlocal replied
+            replied = _is_answer(response)  # SAIA does not say why its loop ended
+            if on_iteration is not None:
+                await on_iteration(iteration, response)
+
+        saia = self.saia.with_guard(_no_empty_reply())
+        result = await saia.instruct(prompt, on_iteration=seen)
         return ExecutionResult(
-            success=saia_result.completed,
+            success=replied,
+            content=result.value,
+            iterations=result.trace.total_llm_calls,
+            tokens_used=result.trace.total_tokens,
+            trace_id=result.trace.trace_id,
+        )
+
+    def to_execution_result(self, saia_result: TaskResult) -> ExecutionResult:
+        """The result of a task SAIA ran; no success if its last reply was cut off."""
+        cut_off = any(
+            not step.tools and step.llm_call.finish_reason in _CUT_OFF
+            for step in saia_result.trace.steps[-1:]
+        )
+        return ExecutionResult(
+            success=saia_result.completed and not cut_off,
             content=saia_result.output,
             iterations=saia_result.iterations,
             tokens_used=saia_result.score.total_tokens if saia_result.score else 0,

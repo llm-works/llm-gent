@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .types import ExecutionResult
+from .types import ChatAnswer, Session
 
 
 __all__ = ["AskStep", "Chat", "OnAskStep"]
@@ -46,19 +46,25 @@ class Chat(ABC):
     @abstractmethod
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
-    ) -> ExecutionResult:
+    ) -> ChatAnswer:
         """Answer ``question`` in a session.
 
         Args:
             question: The question to answer.
-            session: The id of the session to continue, as an earlier answer
-                returned it; ``None`` opens a new session.
+            session: The id of the session to continue; ``None`` opens a new one.
             on_step: Called with each step of the ask while it runs; may block.
 
         Returns:
-            The answer; its ``session`` continues the conversation.
+            The answer; ``answer.session.ask(...)`` continues the conversation.
 
         Raises:
             SessionNotFoundError: ``session`` is not a session of this agent.
         """
         ...
+
+    def session(self, session_id: str | None = None) -> Session:
+        """A conversation to ask in: a new one, or the one a saved ``session_id`` names.
+
+        A new one opens with its first ask, and an id this agent did not issue is refused there.
+        """
+        return Session(self.ask, session_id)

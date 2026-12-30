@@ -201,7 +201,7 @@ class AgentService(AsyncService):
 
     def _create_agent(self, platform: Platform) -> Any:
         """The agent its factory makes of the config; ConfigError if that gives it another name."""
-        agent = self._load_factory(platform).create(self._config, variables=self._variables)
+        agent = self._load_factory(platform).from_config(self._config, variables=self._variables)
         if agent.name != self._agent_name:  # another agent's, perhaps: it would be asked as that
             raise ConfigError(
                 f"agent {self._agent_name} has identity.name {agent.name!r} in its config; "

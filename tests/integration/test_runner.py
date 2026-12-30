@@ -23,12 +23,12 @@ from appinfra.runtime import (
 )
 from appinfra.runtime import Config as RuntimeConfig
 from appinfra.service import RestartPolicy, Services
-from llm_saia import TaskResult
+from llm_saia import VerbResult
 
-from llm_gent.agents.default.agent import OnIteration
 from llm_gent.bus.delivery import Delivery, new_reply
 from llm_gent.bus.protocol import AskRequest, FeedbackRequest
 from llm_gent.bus.transport import ZMQWorkerBus
+from llm_gent.core.traits.builtin.saia import OnIteration
 from llm_gent.mailbox import Client as MailboxClient
 from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.mailbox import Request as Letter
@@ -393,9 +393,11 @@ def test_the_run_fails_with_its_cycles(runtime, error):
 def test_a_chat_agents_steps_wait_for_a_slow_reader(runtime):
     """It reports them on the event loop of its ask, which a wait would block."""
     behind = threading.Event()
-    made = SimpleNamespace(input_tokens=1, output_tokens=1, tool_calls=[])
+    made = SimpleNamespace(
+        content="done", input_tokens=1, output_tokens=1, tool_calls=[], finish_reason="stop"
+    )
 
-    async def complete(prompt: str, on_iteration: OnIteration) -> TaskResult:
+    async def instruct(prompt: str, on_iteration: OnIteration) -> VerbResult[str]:
         try:
             for i in range(6):
                 if i == 2:  # the step before is unread: there is no room for this one
@@ -403,9 +405,10 @@ def test_a_chat_agents_steps_wait_for_a_slow_reader(runtime):
                 await on_iteration(i, made)
         finally:  # it failed on the way: the reader is not to wait for it
             behind.set()
-        return TaskResult(completed=True, output="done", iterations=6, history=[])
+        return VerbResult("done")
 
-    saia = MagicMock(complete=complete)
+    saia = MagicMock(instruct=instruct)
+    saia.with_guard.return_value = saia
     saia.compose.return_value = "hi"
     runner, reply = _managed(_agent(saia)), Chan(1)
     letter = Letter(Delivery(AskRequest(question="hi", stream=True), reply))

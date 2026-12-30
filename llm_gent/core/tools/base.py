@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Awaitable
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
@@ -93,14 +94,14 @@ class Tool(Protocol):
         """JSON Schema for tool parameters."""
         ...
 
-    def execute(self, **kwargs: Any) -> ToolResult:
+    def execute(self, **kwargs: Any) -> ToolResult | Awaitable[ToolResult]:
         """Execute the tool with given arguments.
 
         Args:
             **kwargs: Tool-specific arguments matching the parameters schema.
 
         Returns:
-            ToolResult with success status and output/error.
+            ToolResult with success status and output/error, or an awaitable of one.
         """
         ...
 
@@ -133,7 +134,7 @@ class BaseTool:
     terminal: bool = False
     """If True, calling this tool ends the execution loop."""
 
-    def execute(self, **kwargs: Any) -> ToolResult:
+    def execute(self, **kwargs: Any) -> ToolResult | Awaitable[ToolResult]:
         """Execute the tool. Must be implemented by subclasses."""
         raise NotImplementedError
 

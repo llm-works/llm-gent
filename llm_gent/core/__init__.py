@@ -28,7 +28,7 @@ from llm_kelt.conversation import (
     Config as ConversationConfig,
 )
 
-from .agent import Agent, ExecutionResult
+from .agent import Agent, ChatAnswer, ExecutionResult
 from .errors import (
     AgentError,
     ConfigError,
@@ -49,6 +49,7 @@ from .traits.factory import Factory as TraitFactory
 
 __all__ = [
     # Runnable
+    "ChatAnswer",
     "ExecutionResult",
     "Runnable",
     # Agents

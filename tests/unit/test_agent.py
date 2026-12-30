@@ -643,13 +643,16 @@ class TestAgentExecution:
 
         # Create trait with correct type for registry lookup
         # Use _saia (the backing field) instead of saia (the property)
-        return create_mock_trait(SAIATrait, _saia=mock_saia)
+        config = MagicMock(terminal_tool="complete_task")
+        return create_mock_trait(SAIATrait, _saia=mock_saia, config=config)
 
     @pytest.fixture
     def agent_with_saia(self, mock_logger, mock_saia_trait):
-        """Create agent with SAIATrait attached."""
+        """Create agent with SAIATrait attached, and a tool to work on its task with."""
         from llm_gent.agents.default import ChatAgent
         from llm_gent.agents.default.factory import Factory
+        from llm_gent.core.tools import ShellTool
+        from llm_gent.core.traits import ToolsTrait
         from tests.helpers import make_platform
 
         agent = ChatAgent(
@@ -659,6 +662,9 @@ class TestAgentExecution:
             session_storage=None,
         )
         agent._traits.register(mock_saia_trait)
+        tools = ToolsTrait(agent)
+        tools.register(ShellTool())
+        agent.add_trait(tools)
 
         # Register event handlers using factory's method (handlers now live in factory)
         factory = Factory(make_platform(mock_logger))
@@ -714,6 +720,55 @@ class TestAgentExecution:
 
         assert told == [("first", 1), ("second", 1), ("first", 2), ("second", 2)]
 
+    def test_each_listener_is_told_once_the_agent_has_stopped(self, mock_logger):
+        from llm_gent.agents.default import ChatAgent
+
+        config = DotDict(identity={"name": "test"})
+        agent = ChatAgent(mock_logger, make_platform(mock_logger), config, session_storage=None)
+        told = []
+        agent.on_stop(lambda: told.append(("first", agent._started)))
+        agent.on_stop(lambda: told.append(("second", agent._started)))
+        agent.start()
+        assert told == []
+
+        agent.stop()
+        agent.stop()
+
+        assert told == [("first", False), ("second", False)]
+
+    def test_an_agent_started_again_by_its_stop_listener_can_be_stopped(self, mock_logger):
+        from llm_gent.agents.default import ChatAgent
+
+        config = DotDict(identity={"name": "test"})
+        agent = ChatAgent(mock_logger, make_platform(mock_logger), config, session_storage=None)
+        events: list[str] = []
+        agent.add_trait(_recording_trait("trait", events)(agent))
+        restarts = iter([agent.start])
+        agent.on_stop(lambda: next(restarts, lambda: None)())  # once
+        agent.start()
+
+        agent.stop()
+        agent.stop()
+
+        assert events == ["trait.start", "trait.stop"] * 2
+
+    def test_a_stop_listener_that_fails_is_logged_and_the_others_are_told(self, mock_logger):
+        from llm_gent.agents.default import ChatAgent
+
+        config = DotDict(identity={"name": "test"})
+        agent = ChatAgent(mock_logger, make_platform(mock_logger), config, session_storage=None)
+        error, told = ValueError("not now"), []
+        agent.on_stop(MagicMock(side_effect=error))
+        agent.on_stop(lambda: told.append("second"))
+        agent.start()
+
+        agent.stop()
+
+        assert told == ["second"]
+        mock_logger.warning.assert_called_once_with(
+            "stop listener failed", extra={"agent": "test", "exception": error}
+        )
+
     def test_run_once_returns_result(self, agent_with_saia, mock_saia_trait):
         from llm_saia import TaskResult
 
@@ -730,13 +785,10 @@ class TestAgentExecution:
         assert result.iterations == 3
 
     def test_ask_returns_response(self, agent_with_saia, mock_saia_trait):
-        from llm_saia import TaskResult
+        from llm_saia import VerbResult
 
-        mock_saia_trait.saia.complete = AsyncMock(
-            return_value=TaskResult(
-                completed=True, output="The answer is 42", iterations=1, history=[]
-            )
-        )
+        saia = mock_saia_trait.saia.with_guard.return_value
+        saia.instruct = AsyncMock(return_value=VerbResult("The answer is 42"))
 
         result = agent_with_saia.ask("What is the answer?")
 
@@ -990,8 +1042,8 @@ class TestFactorySystemPrompt:
 
         assert system_prompt is None
 
-    def test_factory_create_passes_system_prompt_to_saia(self, mock_logger):
-        """Factory.create() passes system prompt to SAIATrait."""
+    def test_factory_passes_system_prompt_to_saia(self, mock_logger):
+        """Factory.from_config() passes system prompt to SAIATrait."""
         from llm_gent.core.traits.builtin.saia import SAIATrait
 
         factory = self._create_factory(mock_logger)
@@ -1003,7 +1055,7 @@ class TestFactorySystemPrompt:
             "traits": {"required": ["directive", "method"]},
         }
 
-        agent = factory.create(config)
+        agent = factory.from_config(config)
         saia_trait = agent.get(SAIATrait)
 
         assert saia_trait is not None

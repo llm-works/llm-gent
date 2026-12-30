@@ -20,7 +20,9 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Typing :: Typed",
 ]
-# SQLAlchemy, psycopg and pydantic come from appinfra's sql and validation extras
+# SQLAlchemy, psycopg and pydantic come from appinfra's sql and validation extras. pydantic is
+# listed for its minimum version: from 2.12 on, a tool's type hints are found in the module of
+# its function.
 dependencies = [
     "alembic>=1.13",
     "appinfra[sql,validation]>=0.14.0",
@@ -29,6 +31,7 @@ dependencies = [
     "llm-infer>=0.8.1",
     "llm-kelt>=0.5.1",
     "llm-saia>=0.6.3",
+    "pydantic>=2.12",
     "pyzmq>=26.0",
     "rapidfuzz>=3.0",
     "trafilatura>=2.0",

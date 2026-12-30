@@ -7,7 +7,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from llm_gent.core.tools.base import ToolCall, ToolResult
+from llm_gent.core.tools import FunctionTool
+from llm_gent.core.tools.base import Tool, ToolCall, ToolResult
 from llm_gent.core.tools.executor import SimpleToolExecutor
 
 
@@ -15,7 +16,7 @@ pytestmark = pytest.mark.unit
 
 
 def _make_executor(
-    registry_tools: dict[str, MagicMock] | None = None,
+    registry_tools: dict[str, Tool] | None = None,
 ) -> tuple[SimpleToolExecutor, MagicMock, MagicMock]:
     """Create executor with mock logger and registry.
 
@@ -56,6 +57,18 @@ class TestExecute:
         assert results[0].result.success is True
         assert results[0].result.output == "done"
         tool.execute.assert_called_once_with(x=1)
+
+    def test_a_coroutine_functions_result_is_awaited(self):
+        async def look_up(name: str) -> str:
+            """Look a name up."""
+            return f"found {name}"
+
+        executor, _, _ = _make_executor({"look_up": FunctionTool(look_up)})
+        call = ToolCall(id="c1", name="look_up", arguments={"name": "login"})
+
+        results = executor.execute([call], parse_errors={})
+
+        assert results[0].result == ToolResult(success=True, output="found login")
 
     def test_multiple_tool_calls(self):
         t1 = _make_tool(ToolResult(success=True, output="a"))

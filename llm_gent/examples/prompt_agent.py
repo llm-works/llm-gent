@@ -129,7 +129,7 @@ def _build(platform: Platform, args: argparse.Namespace) -> Any:
     raw = yaml.safe_load((ETC / "agents" / f"{args.agent}.yaml").read_text())
     agent_config = AgentServerConfig.from_dict({"agents": {args.agent: raw}}).agents[args.agent]
     variables = {"CODEBASE_PATH": str(Path(args.codebase).resolve())}
-    return Factory(platform=platform).create(agent_config.factory_config(args.agent), variables)
+    return Factory(platform).from_config(agent_config.factory_config(args.agent), variables)
 
 
 def main() -> int:

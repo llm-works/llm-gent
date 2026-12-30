@@ -10,6 +10,9 @@ This module provides:
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Awaitable
+from inspect import isawaitable
 from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel
@@ -50,11 +53,17 @@ class ToolExecutionResult(BaseModel):
     """Data from terminal tool call (e.g., task completion info)."""
 
 
+async def _wait_for(returned: Awaitable[ToolResult]) -> ToolResult:
+    """The result of a tool that returned an awaitable, which ``asyncio.run()`` does not take."""
+    return await returned
+
+
 class SimpleToolExecutor:
     """Pure tool execution - no loop, no decisions.
 
     Executes tool calls and returns results. All decision logic about
-    what to execute and when to stop is handled by SAIA.
+    what to execute and when to stop is handled by SAIA. It waits for a tool
+    that returns an awaitable, which fails inside a running event loop.
 
     Example:
         executor = SimpleToolExecutor(lg, registry)
@@ -114,7 +123,8 @@ class SimpleToolExecutor:
         self._lg.debug("executing tool", extra={"tool": call.name, "input": args_preview})
 
         try:
-            result = tool.execute(**call.arguments)
+            returned = tool.execute(**call.arguments)
+            result = asyncio.run(_wait_for(returned)) if isawaitable(returned) else returned
             self._log_tool_result(call.name, result)
             return result
         except Exception as e:

@@ -20,6 +20,7 @@ from .builtin import (
 )
 from .executor import SimpleToolExecutor, ToolExecutionResult
 from .factory import Factory
+from .function import FunctionTool
 from .names import ALL_TOOLS, ToolName
 from .registry import Registry
 
@@ -27,6 +28,7 @@ from .registry import Registry
 __all__ = [
     # Base types
     "BaseTool",
+    "FunctionTool",
     "Tool",
     "ToolCall",
     "ToolCallResult",

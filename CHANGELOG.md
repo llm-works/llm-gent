@@ -30,11 +30,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llm_gent.mailbox`: a task spawns helpers, on its event loop or in processes of their own, and
   gives them work through their mailboxes, without a hub or a bus. Requests are queued and answered
   one by one; `announce()` writes to many.
+- `AgentFactory(llm="http://localhost:8000/v1")` needs no platform: it opens its own, and closes it
+  with its agents at the end of a `with` block. `create(prompt, name=, tools=[...])` returns an
+  agent that is ready to ask, for at most `max_iterations` (50) model calls per answer.
+- `Agent.on_stop()` has a function called each time the agent has stopped.
+- `FunctionTool`: a function with a docstring and type hints as a tool; `create(tools=)` takes
+  functions as they are. For a coroutine function its `execute()` returns an awaitable, which
+  `Tool.execute()` now allows: code that calls tools itself has to await it.
+- `agent.session()` opens a conversation to ask in, `agent.session(id)` reopens a saved one.
 
 ### Changed
 
 - Building from source requires setuptools `>= 77.0.3`; the package declares its license as the
   SPDX expression `Apache-2.0`.
+- pydantic `>= 2.12` is required: it finds the type hints of a function given as a tool in the
+  function's own module.
 - A paused turn's messages are stored as an appinfra CAS `Vector`, one blob per message, so a turn
   paused again stores only the messages it added. Earlier gent versions cannot read such snapshots.
 - `PgStore` writes a batch of objects in one transaction and looks up object types in one query;
@@ -79,10 +89,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, `agent.require(MemoryTrait)`. Removed: `MemoryTrait(agent, ...)`, its `owns_*` flags and
   `with_*` swaps, `TraitFactory.create_memory_trait`, `MemoryResources`. `AgentStorage` takes
   `(lg, database, context)`.
-- Breaking: an agent's asks run in sessions. `ask(question, session=None)` returns the
-  `ExecutionResult`, whose `session` id continues the conversation; ids are issued by the agent,
-  and an unknown one raises `SessionNotFoundError`. The serve API and `Hub.ask` carry the session.
-  `ConversationTrait` is removed.
+- Breaking: an agent's asks run in sessions. `ask(question, session=None)` returns a `ChatAnswer`,
+  an `ExecutionResult` whose `session` continues the conversation (`answer.session.ask(...)`); ids
+  are issued by the agent, and an unknown one raises `SessionNotFoundError`. The serve API and
+  `Hub.ask` carry `session.id`. `ConversationTrait` is removed.
+- Breaking: `llm_gent.AgentFactory` is the factory of agents that answer with a model
+  (`llm_gent.agents.default.Factory`); the one of plain agents is `llm_gent.core.agent.Factory`.
+  Both build from a config with `from_config(config, variables)`; a factory that overrode
+  `create()` for that overrides `from_config()` instead.
+- An ask of an agent without the `complete_task` tool returns the model's first reply that has text
+  and calls no tool; before, a second model call judged whether that reply completed the task. An
+  agent without any tools can be asked and can `run_once()`, which both raised `ValueError` before.
 - Breaking: chat is opt-in. `ask` moves from `Runnable` to the `Chat` mixin; a prompt agent with a
   `chat` section (the sessions' settings, replacing `conversation`) is a `ChatAgent`, and the
   runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub` ask pass the
@@ -184,6 +201,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A task whose last reply was cut off at the model's output limit is no success; before, a second
+  model call could take the partial text for finished.
 - Several threads asking over the bus at once could lose replies or crash the process in libzmq
   ("Assertion failed").
 - `Hub.ask`, `ask_stream` and `feedback` reach agents of programs outside the hub; before, they

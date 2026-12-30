@@ -34,11 +34,36 @@ Traits provide specific capabilities to agents:
 ### Lifecycle
 
 ```python
-from llm_gent import PlatformFactory
-from llm_gent.agents.default import Factory as PromptAgentFactory
+from llm_gent import AgentFactory
 
-with PlatformFactory(lg).from_config({"llm": llm_config}) as platform:  # Shared clients
-    agent = PromptAgentFactory(platform).from_config(
+with AgentFactory(llm="http://localhost:8000/v1") as factory:
+    agent = factory.create("You are a helpful assistant.", tools=[look_up])  # ready to ask
+    first = agent.ask("Hello!")  # opens a session
+    again = first.session.ask("And once more?")  # continues it
+```
+
+The factory owns what its agents run on. At the end of the `with` block, or on `close()`, it stops
+the agents `create()` made and closes its model client. Let asks on other threads finish first:
+closing waits only for a model call under way, and an ask that needs another one fails. An agent no
+longer needed can be stopped before, with `agent.stop()`; the factory then lets go of it, and does
+not stop it if it is started again. `llm` is the address of an OpenAI-compatible server or
+llm-infer's settings for one (`base_url`, `model`, `api_key`, ...).
+`tools` takes tools and plain functions, whose docstring and type hints tell the model how to use
+them. An answer may take 50 model calls, or `max_iterations`; one that is cut short, there or at the
+model's output limit, has `success` False. Saving an answer to memory takes another call.
+
+`ask()` and `close()` run an event loop of their own. An async program calls them on a thread,
+`await asyncio.to_thread(agent.ask, question)`: on the event loop's thread `ask()` raises a
+`RuntimeError`, and `close()`, also at the end of a `with` block, leaves the last connections to the
+model open until the factory is garbage-collected.
+
+Agents that need more than a model share a platform, which holds the model router, memory and the
+bus, and stays with the program that made it. There an agent can also be built from a config, as
+`llm-gent serve` does; the caller then starts and stops it:
+
+```python
+with PlatformFactory(lg).from_config({"llm": llm_config, "memory": memory_config}) as platform:
+    agent = AgentFactory(platform).from_config(
         {
             "identity": {"name": "my-agent"},
             "directive": "You are a helpful assistant.",
@@ -47,25 +72,35 @@ with PlatformFactory(lg).from_config({"llm": llm_config}) as platform:  # Shared
         }
     )
     agent.start()  # Initialize all traits
-    first = agent.ask("Hello!")  # opens a session
-    again = agent.ask("And once more?", session=first.session)  # continues it
+    print(agent.ask("Hello!").content)
     agent.stop()  # Cleanup all traits
 ```
 
-Chat is opt-in: the `chat` section (the sessions' settings, possibly empty) makes the agent a
-`Chat`; without it the agent has no `ask`, and the runtime refuses asks to it. An agent that takes
-more than a question adds keyword-only parameters to its `ask`; over the wire (`Hub.ask`, the
-serve API) they travel as a `kwargs` dict.
+On a platform with memory, `create()` needs a `name`: the agent's sessions are kept under it. Memory
+is opt-in: after `agent.use(MemoryTrait)`, the agent saves a summary of each successful answer
+there, and a new session that opens with the same question starts with it.
+
+Asked something, an agent with the `complete_task` tool works until it calls it, and says there
+whether it succeeded; one without answers with its first reply that has text and calls no tool.
+`run_once()` works on the agent's task until it is done, with `complete_task` or not; an agent
+without any tools just replies.
+
+Chat is opt-in in a config: the `chat` section (the sessions' settings, possibly empty) makes the
+agent a `Chat`; without it the agent has no `ask`, and the runtime refuses asks to it. An agent
+that takes more than a question adds keyword-only parameters to its `ask`; over the wire
+(`Hub.ask`, the serve API) they travel as a `kwargs` dict.
 
 `ask(question, session, on_step=...)` reports the ask's steps while it runs (an `AskStep` per
 model call answering the question). `Hub.ask_stream` yields them, then the answer; the serve API
 streams them as server-sent events from `POST /agents/{name}/ask/stream`. Asked by its own hub, an
 agent waits while 100 steps are unread; over the bus, more are buffered.
 
-Every ask runs in a session: one conversation, under an id the agent issues.
-Asking without `session` opens a new one; the answer's `session` continues it.
-An id the agent did not issue raises `SessionNotFoundError`. Sessions persist
-in the platform's memory database when it has one, and in memory otherwise.
+Every ask runs in a session: one conversation, under an id the agent issues. `agent.ask()` opens a
+new one, and the answer's `session` continues it. `agent.session()` gives one to ask in from the
+start, as a loop does; an agent can have any number side by side. `session.id` is what to save or
+send to another program: `agent.session(id)` reopens it, and the serve API and `Hub.ask` take and
+return it. An id the agent did not issue raises `SessionNotFoundError` with the first ask. Sessions
+persist in the platform's memory database when it has one, and in memory otherwise.
 
 The platform holds what agents share (the model router, memory clients) and
 closes it at the end of the `with` block. Every agent built on it reaches models
@@ -74,7 +109,8 @@ call. An agent config has no `llm` section; backends are configured on the
 platform.
 
 For cycle-driven agents (`agent.run_once()`), use `RunnableAgent` — set
-`agent_class = RunnableAgent` on an `AgentFactory` subclass, or subclass
+`agent_class = RunnableAgent` on a subclass of `llm_gent.core.agent.Factory`,
+the factory of agents without a model of their own, or subclass
 `RunnableAgent` directly.
 
 See the [README quick start](../README.md#quick-start) or
@@ -122,7 +158,7 @@ it ask them:
 ```python
 services.spawn(bus := ZMQWorkerBus.discover(lg, "http://hub:8080")).wait_ready()
 with PlatformFactory(lg).with_bus(bus.link()).from_config({"llm": llm_config}) as platform:
-    agent = PromptAgentFactory(platform).from_config(config)  # with "chat" and "bus" sections
+    agent = AgentFactory(platform).from_config(config)  # with "chat" and "bus" sections
     agent.start()
     runner = AgentRunner(lg, AgentHandler(agent), agent.name, bus)
     services.spawn(runner).join()  # until the hub stops, or runner.request_shutdown()

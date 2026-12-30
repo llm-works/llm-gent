@@ -43,13 +43,13 @@ def _config(**sections: Any) -> dict[str, Any]:
 
 class TestTraitSelection:
     def test_sections_attach_their_traits(self) -> None:
-        agent = Factory(make_platform(MagicMock())).create(_config(directive="d", method="m"))
+        agent = Factory(make_platform(MagicMock())).from_config(_config(directive="d", method="m"))
 
         assert agent.has(DirectiveTrait)
         assert agent.has(MethodTrait)
 
     def test_class_requirements_add_to_the_sections(self, with_memory: Platform) -> None:
-        agent = _MemoryFactory(with_memory).create(_config(directive="d"))
+        agent = _MemoryFactory(with_memory).from_config(_config(directive="d"))
 
         assert agent.has(MemoryTrait)
         assert agent.has(DirectiveTrait)
@@ -58,14 +58,14 @@ class TestTraitSelection:
         class _DirectiveFactory(Factory):
             required_traits: ClassVar[list[TraitName]] = [TraitName.DIRECTIVE]
 
-        agent = _DirectiveFactory(make_platform(MagicMock())).create(_config(directive="d"))
+        agent = _DirectiveFactory(make_platform(MagicMock())).from_config(_config(directive="d"))
 
         assert agent.has(DirectiveTrait)
 
     def test_config_traits_required_overrides_both(self, with_memory: Platform) -> None:
         config = _config(directive="d", traits={"required": ["method"]}, method="m")
 
-        agent = _MemoryFactory(with_memory).create(config)
+        agent = _MemoryFactory(with_memory).from_config(config)
 
         assert agent.has(MethodTrait)
         assert not agent.has(DirectiveTrait)
