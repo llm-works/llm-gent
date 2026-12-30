@@ -3,8 +3,12 @@
 
 """An agent's sessions: ids the agent issues, one conversation each, saved and reloaded."""
 
+import copy
+import dataclasses
+import pickle
 import uuid
 from types import SimpleNamespace
+from typing import get_type_hints
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -19,7 +23,7 @@ from llm_gent.agents.default.factory import _session_storage
 from llm_gent.core.agent import (
     AskStep,
     Chat,
-    ExecutionResult,
+    ChatAnswer,
     Identity,
     LiveSession,
     Session,
@@ -192,10 +196,11 @@ def saia():
     """A SAIA that echoes the prompt back, as a reply and as a task's result."""
 
     async def instruct(prompt, on_iteration):
-        await on_iteration(1, SimpleNamespace(tool_calls=[]))
+        await on_iteration(1, SimpleNamespace(content="answer", tool_calls=[]))
         return VerbResult(f"answer to {prompt}")
 
     saia = MagicMock(instruct=instruct)
+    saia.with_guard.return_value = saia
     saia.compose.side_effect = lambda context, task: f"{context}|{task}"
     saia.complete = AsyncMock(
         side_effect=lambda prompt, **_: TaskResult(
@@ -274,7 +279,7 @@ class TestAgentAsk:
     def test_run_once_runs_in_no_session(self, saia):
         agent = _agent(saia, config={"default_prompt": "tell a joke"})
 
-        assert agent.run_once().session is None
+        assert not isinstance(agent.run_once(), ChatAnswer)
 
     def test_the_chat_section_sets_the_limits(self, saia):
         agent = _agent(saia, config={"chat": {"max_tokens": 8000, "max_live": 5}})
@@ -308,6 +313,13 @@ class TestAgentAsk:
 
 class TestSessionHandle:
     """A session to ask in: from an answer, or from the agent."""
+
+    @pytest.mark.parametrize("ask", [Chat.ask, ChatAgent.ask, Session.ask])
+    def test_an_answers_type_says_that_it_has_one(self, ask):
+        """Else a type checker refuses ``answer.session.ask(...)``."""
+        answer = get_type_hints(ask)["return"]
+
+        assert get_type_hints(answer)["session"] is Session
 
     def test_an_answers_session_continues_its_conversation(self, saia):
         first = _agent(saia).ask("my name is Ada")
@@ -349,8 +361,17 @@ class TestSessionHandle:
         with pytest.raises(SessionNotFoundError):
             _agent(saia).session(str(uuid.uuid4())).ask("hello")
 
+    def test_where_its_id_belongs_it_is_refused(self, saia):
+        agent = _agent(saia)
+        session = agent.ask("my name is Ada").session
+
+        with pytest.raises(TypeError, match=r"session\.id"):
+            agent.ask("what is my name?", session=session)
+        with pytest.raises(TypeError, match=r"session\.id"):
+            agent.session(session).ask("what is my name?")
+
     def test_one_whose_first_ask_failed_opens_with_the_next(self):
-        answered = ExecutionResult(success=True, content="hi", session=Session(MagicMock(), "s-1"))
+        answered = ChatAnswer(success=True, content="hi", session=Session(MagicMock(), "s-1"))
         ask = MagicMock(side_effect=[RuntimeError("model is down"), answered])
         session = Session(ask, None)
         with pytest.raises(RuntimeError, match="model is down"):
@@ -366,13 +387,32 @@ class TestSessionHandle:
 
         def ask(question, session_id):
             held.append(session._opening.locked())
-            return ExecutionResult(success=True, content="", session=Session(ask, "s-1"))
+            return ChatAnswer(success=True, content="", session=Session(ask, "s-1"))
 
         session = Session(ask, None)
         session.ask("first")
         session.ask("second")
 
         assert held == [True, False]
+
+    def test_a_copied_answer_goes_on_in_the_same_session(self, saia):
+        first = _agent(saia).ask("my name is Ada")
+
+        copy.deepcopy(first).session.ask("what is my name?")
+
+        assert "User: my name is Ada" in saia.compose.call_args[0][0]
+        assert dataclasses.asdict(first)["session"] is first.session
+        assert copy.copy(first.session) is first.session
+
+    def test_of_a_pickled_answer_only_the_session_id_goes_along(self, saia):
+        """The agent stays in its process, where the id reopens the session."""
+        first = _agent(saia).ask("hello")
+
+        sent = pickle.loads(pickle.dumps(first))
+
+        assert (sent.content, sent.session.id) == (first.content, first.session.id)
+        with pytest.raises(RuntimeError, match=r"agent\.session\("):
+            sent.session.ask("and now?")
 
     def test_it_asks_with_all_it_is_given(self):
         ask = MagicMock()

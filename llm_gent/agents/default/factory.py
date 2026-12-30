@@ -5,12 +5,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
+import threading
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self, cast, overload
 
 from appinfra import DotDict
 from appinfra.log import Logger, create_lg
+from llm_infer.client import ChatClient
 from llm_infer.client import Factory as LLMClientFactory
 from llm_kelt.conversation import DbSessionStorage, SessionStorage
 
@@ -86,6 +90,8 @@ class Factory(BaseFactory):
         self._backend: Backend | None = None
         self._session_storage = _session_storage(platform)
         self._agents: dict[ChatAgent, None] = {}  # those create() made that run, oldest first
+        self._closed = False
+        self._lock = threading.Lock()  # of a create() and a close() at once, one goes first
 
     def __enter__(self) -> Self:
         """The factory, closed at the end of the block."""
@@ -97,7 +103,10 @@ class Factory(BaseFactory):
 
     def close(self) -> None:
         """Stop the agents :meth:`create` made, last first, then close what the factory opened."""
-        for agent in list(self._agents)[::-1]:
+        with self._lock:
+            self._closed = True
+            agents = list(self._agents)[::-1]
+        for agent in agents:
             try:
                 agent.stop()
             except Exception as e:
@@ -116,20 +125,24 @@ class Factory(BaseFactory):
     ) -> ChatAgent:
         """An agent ready to ask, which runs until it is stopped or the factory closes.
 
+        One that is started again after a stop is its caller's to stop.
+
         Args:
             prompt: What the agent is and does: its system prompt.
-            name: Its name; on a platform with memory, what its memory and sessions are kept under.
+            name: Its name; on a platform with memory, what its sessions are kept under. It has
+                no memory of its own until ``agent.use(MemoryTrait)``.
             tools: What it can use, next to the factory's ``default_tools``: tools, or functions
                 with a docstring and type hints (:class:`~llm_gent.FunctionTool`).
-            max_iterations: The model calls one ask may take; 0 for no limit. An answer cut short
-                by it has ``success`` False.
+            max_iterations: The model calls one answer may take; 0 for no limit. One cut short by
+                it has ``success`` False. Saving an answer to memory takes another call.
 
         Raises:
             ConfigError: No name on a platform with memory.
+            RuntimeError: The factory is closed.
         """
         if not name and self._platform.traits.has(MemoryTrait):
             raise ConfigError(
-                "an agent on a platform with memory needs a name: it is kept under it"
+                "an agent on a platform with memory needs a name: its sessions are kept under it"
             )
         config = {
             "identity": {"name": name or "agent"},
@@ -140,9 +153,18 @@ class Factory(BaseFactory):
         agent = cast(ChatAgent, self.from_config(config))  # the chat section makes it one
         _add_tools(agent, tools)
         agent.start()
-        self._agents[agent] = None
-        agent.on_stop(functools.partial(self._agents.pop, agent, None))
+        self._keep(agent)
         return agent
+
+    def _keep(self, agent: ChatAgent) -> None:
+        """Hold ``agent`` until it stops, for :meth:`close` to stop; if closed already, stop it."""
+        with self._lock:
+            if not self._closed:
+                self._agents[agent] = None
+                agent.on_stop(functools.partial(self._agents.pop, agent, None))
+                return
+        agent.stop()
+        raise RuntimeError("the agent factory is closed")
 
     def _new_agent(self, agent_class: type[CoreAgent], config: DotDict) -> CoreAgent:
         """A prompt agent; with a ``chat`` section, a :class:`ChatAgent` whose sessions
@@ -158,7 +180,10 @@ class Factory(BaseFactory):
             return super()._new_agent(agent_class, config)
         chat_class = ChatAgent if agent_class is Agent else agent_class
         if not issubclass(chat_class, ChatAgent):
-            raise ConfigError(f"{agent_class.__name__} has no chat; the chat section needs one")
+            raise ConfigError(
+                f"{agent_class.__name__} has no chat: create() and a config's chat section need an "
+                "agent_class that is a ChatAgent"
+            )
         return chat_class(self._lg, self._platform, config, session_storage=self._session_storage)
 
     def _get_backend(self) -> Backend:
@@ -334,13 +359,38 @@ def _open_platform(llm: str | Mapping[str, Any]) -> tuple[Platform, list[Closeab
         DotDict({"type": "openai_compatible", "model": "auto", **settings})
     )
     platform = PlatformFactory(lg).with_llm(client).from_config({})
-    return platform, [platform, client]
+    return platform, [platform, _OwnClient(client)]
+
+
+@dataclass(frozen=True)
+class _OwnClient:
+    """The model's client of a factory given no platform."""
+
+    client: ChatClient
+
+    def close(self) -> None:
+        """Close the async side, which the asks use, with the sync one, once no call is running."""
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            asyncio.run(self.client.aclose())
+        else:  # it takes a loop of its own, and this thread has one running
+            self.client.close()
+
+
+_OWN_LG_LOCK = threading.Lock()
+
+
+def _own_lg() -> Logger:
+    """The logger of factories given no platform, for warnings."""
+    with _OWN_LG_LOCK:  # the cache alone lets two threads both create it
+        return _create_own_lg()
 
 
 @functools.cache
-def _own_lg() -> Logger:
-    """The logger of factories given no platform, for warnings; a process has a name only once."""
-    return create_lg("llm_gent", "warning")
+def _create_own_lg() -> Logger:
+    """The logger, made once: a process can create one of a name only once."""
+    return create_lg("llm_gent.AgentFactory", "warning")
 
 
 def _add_tools(agent: Agent, tools: Sequence[Tool | Callable[..., Any]]) -> None:

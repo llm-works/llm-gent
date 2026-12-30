@@ -643,13 +643,16 @@ class TestAgentExecution:
 
         # Create trait with correct type for registry lookup
         # Use _saia (the backing field) instead of saia (the property)
-        return create_mock_trait(SAIATrait, _saia=mock_saia)
+        config = MagicMock(terminal_tool="complete_task")
+        return create_mock_trait(SAIATrait, _saia=mock_saia, config=config)
 
     @pytest.fixture
     def agent_with_saia(self, mock_logger, mock_saia_trait):
-        """Create agent with SAIATrait attached."""
+        """Create agent with SAIATrait attached, and a tool to work on its task with."""
         from llm_gent.agents.default import ChatAgent
         from llm_gent.agents.default.factory import Factory
+        from llm_gent.core.tools import ShellTool
+        from llm_gent.core.traits import ToolsTrait
         from tests.helpers import make_platform
 
         agent = ChatAgent(
@@ -659,6 +662,9 @@ class TestAgentExecution:
             session_storage=None,
         )
         agent._traits.register(mock_saia_trait)
+        tools = ToolsTrait(agent)
+        tools.register(ShellTool())
+        agent.add_trait(tools)
 
         # Register event handlers using factory's method (handlers now live in factory)
         factory = Factory(make_platform(mock_logger))
@@ -730,6 +736,23 @@ class TestAgentExecution:
 
         assert told == [("first", False), ("second", False)]
 
+    def test_a_stop_listener_that_fails_is_logged_and_the_others_are_told(self, mock_logger):
+        from llm_gent.agents.default import ChatAgent
+
+        config = DotDict(identity={"name": "test"})
+        agent = ChatAgent(mock_logger, make_platform(mock_logger), config, session_storage=None)
+        error, told = ValueError("not now"), []
+        agent.on_stop(MagicMock(side_effect=error))
+        agent.on_stop(lambda: told.append("second"))
+        agent.start()
+
+        agent.stop()
+
+        assert told == ["second"]
+        mock_logger.warning.assert_called_once_with(
+            "stop listener failed", extra={"agent": "test", "exception": error}
+        )
+
     def test_run_once_returns_result(self, agent_with_saia, mock_saia_trait):
         from llm_saia import TaskResult
 
@@ -748,7 +771,8 @@ class TestAgentExecution:
     def test_ask_returns_response(self, agent_with_saia, mock_saia_trait):
         from llm_saia import VerbResult
 
-        mock_saia_trait.saia.instruct = AsyncMock(return_value=VerbResult("The answer is 42"))
+        saia = mock_saia_trait.saia.with_guard.return_value
+        saia.instruct = AsyncMock(return_value=VerbResult("The answer is 42"))
 
         result = agent_with_saia.ask("What is the answer?")
 

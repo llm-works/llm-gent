@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import inspect
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -24,29 +25,45 @@ class FunctionTool(BaseTool):
 
     Raises:
         ValueError: The function has no docstring, or takes what a model cannot give: ``*args``,
-            ``**kwargs`` or an object with no JSON form.
+            ``**kwargs``, positional-only arguments or an object with no JSON form. Or a type
+            hint is not found, or it is a ``functools.partial``.
     """
 
     def __init__(self, function: Callable[..., Any]) -> None:
         """The tool that calls ``function``, which may be a coroutine function."""
+        if isinstance(function, functools.partial):
+            # its schema has the fixed arguments too, as defaults that the model can change
+            raise ValueError(
+                f"{function} cannot be a tool: write a function that passes the fixed arguments"
+            )
         self.name = getattr(function, "__name__", type(function).__name__)
         self.description = inspect.getdoc(function) or ""
         if not self.description:
             raise ValueError(
                 f"{self.name} needs a docstring: it tells the model what the tool does"
             )
-        try:
-            # pydantic takes functions here, which its type hints do not say
-            self.parameters = TypeAdapter(function).json_schema()  # type: ignore[arg-type]
-        except PydanticUserError as e:
-            raise ValueError(f"{self.name} cannot be a tool: {e}") from e
+        self.parameters = _schema(self.name, function)
         self._is_coroutine = inspect.iscoroutinefunction(function)
         self._call = validate_call(function)
 
-    def execute(self, **kwargs: Any) -> Any:
+    def execute(self, **kwargs: Any) -> ToolResult | Awaitable[ToolResult]:
         """Call the function; a coroutine function's result is to be awaited."""
         returned = self._call(**kwargs)
         return _awaited(returned) if self._is_coroutine else _result(returned)
+
+
+def _schema(name: str, function: Callable[..., Any]) -> dict[str, Any]:
+    """The JSON schema of the function's arguments, an object with their names."""
+    try:
+        # pydantic takes functions here, which its type hints do not say
+        schema = TypeAdapter(function).json_schema()  # type: ignore[arg-type]
+    except (PydanticUserError, NameError) as e:  # the latter for a type hint that is not found
+        raise ValueError(f"{name} cannot be a tool: {e}") from e
+    if schema["type"] != "object":
+        raise ValueError(
+            f"{name} cannot be a tool: a model names its arguments, and some are positional-only"
+        )
+    return schema
 
 
 async def _awaited(returned: Awaitable[Any]) -> ToolResult:

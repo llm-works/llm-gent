@@ -49,7 +49,7 @@ from llm_gent.bus.protocol import (
 )
 from llm_gent.bus.transport import HEARTBEAT, ZMQWorkerBus
 from llm_gent.cli.tools.serve import ServeTool
-from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
+from llm_gent.core.agent import AskStep, ChatAnswer, ExecutionResult, OnAskStep
 from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.core.traits import BusTrait
 from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
@@ -221,7 +221,7 @@ class _Echo(ChatAgent):
 
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
-    ) -> ExecutionResult:
+    ) -> ChatAnswer:
         self.questions.append(question)
         if on_step is not None:
             on_step(AskStep("thinking", {"about": question}))
@@ -229,7 +229,7 @@ class _Echo(ChatAgent):
             threading.Event().wait(60.0)  # its process is killed before
         elif question == "hold":
             self.release.wait(30.0)
-        return ExecutionResult(True, f"{self.name}: {question}", session=self.session("s"))
+        return ChatAnswer(True, f"{self.name}: {question}", session=self.session("s"))
 
 
 class _Passes(_Echo):
@@ -237,7 +237,7 @@ class _Passes(_Echo):
 
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
-    ) -> ExecutionResult:
+    ) -> ChatAnswer:
         to, _, rest = question.partition(": ")
         if not rest:
             return super().ask(question, session, on_step=on_step)
@@ -245,7 +245,7 @@ class _Passes(_Echo):
         for step in steps:
             if on_step is not None:
                 on_step(step)
-        return ExecutionResult(True, answer.response, session=self.session(answer.session))
+        return ChatAnswer(True, answer.response, session=self.session(answer.session))
 
 
 class _DeafService(Service):

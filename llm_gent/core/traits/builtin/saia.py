@@ -17,7 +17,15 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
 
 from appinfra.log import Logger
-from llm_saia import SAIA, Backend, ChatResponse, TaskResult, ToolDef
+from llm_saia import (
+    SAIA,
+    Backend,
+    ChatResponse,
+    IterationContext,
+    IterationGuard,
+    TaskResult,
+    ToolDef,
+)
 
 from ...runnable import ExecutionResult
 from ..base import BaseTrait
@@ -30,6 +38,28 @@ if TYPE_CHECKING:
 
 OnIteration = Callable[[int, ChatResponse], Awaitable[None]]
 """SAIA's callback after each model call: the iteration and the model's response."""
+
+_EMPTY_REPLIES = 3
+"""How many empty replies in a row are asked again, as in SAIA's own task loop."""
+
+
+def _is_empty(response: ChatResponse) -> bool:
+    """Whether the model neither said anything nor called a tool."""
+    return not response.tool_calls and not response.content.strip()
+
+
+def _no_empty_reply() -> IterationGuard:
+    """A guard for one ask, which tells the model that its reply was empty."""
+    in_a_row = 0
+
+    def check(context: IterationContext) -> str | None:
+        nonlocal in_a_row
+        in_a_row = in_a_row + 1 if _is_empty(context.response) else 0
+        if 0 < in_a_row <= _EMPTY_REPLIES:
+            return "Your last reply was empty. Please go on, and give your answer."
+        return None
+
+    return IterationGuard(check, name="no empty reply")
 
 
 @dataclass
@@ -210,17 +240,20 @@ class SAIATrait(BaseTrait):
     async def reply(self, prompt: str, on_iteration: OnIteration | None) -> ExecutionResult:
         """What the model says to ``prompt`` once it has called the tools it needs.
 
-        Not a success if it was still calling tools at the limit of iterations or time.
+        Not a success if it was still calling tools at the limit of iterations or time, or said
+        nothing.
         """
         replied = False
 
         async def seen(iteration: int, response: ChatResponse) -> None:
             nonlocal replied
-            replied = not response.tool_calls  # SAIA does not say why its loop ended
+            # SAIA does not say why its loop ended
+            replied = not response.tool_calls and not _is_empty(response)
             if on_iteration is not None:
                 await on_iteration(iteration, response)
 
-        result = await self.saia.instruct(prompt, on_iteration=seen)
+        saia = self.saia.with_guard(_no_empty_reply())
+        result = await saia.instruct(prompt, on_iteration=seen)
         return ExecutionResult(
             success=replied,
             content=result.value,

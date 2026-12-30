@@ -30,7 +30,7 @@ from llm_gent.bus.protocol import (
     ShutdownResponse,
 )
 from llm_gent.bus.transport import HEARTBEAT
-from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep, Session
+from llm_gent.core.agent import AskStep, ChatAnswer, OnAskStep, Session
 from llm_gent.mailbox import Announcement, GoneError
 from llm_gent.mailbox import Client as MailboxClient
 from llm_gent.mailbox import Config as MailboxConfig
@@ -64,9 +64,9 @@ def chat_agent():
     return agent
 
 
-def _answer(content: str, session_id: str) -> ExecutionResult:
+def _answer(content: str, session_id: str | None) -> ChatAnswer:
     """What an agent returns from an ask."""
-    return ExecutionResult(success=True, content=content, session=Session(MagicMock(), session_id))
+    return ChatAnswer(success=True, content=content, session=Session(MagicMock(), session_id))
 
 
 @pytest.fixture
@@ -218,8 +218,8 @@ class TestAgentHandler:
         assert result == Answer(response="hello", session="s-1")
         chat_agent.ask.assert_called_once_with("question?", "s-1", on_step=on_step, job="j-1")
 
-    def test_an_answer_given_in_no_session_names_none(self, chat_agent):
-        chat_agent.ask.return_value = ExecutionResult(success=True, content="hello")
+    def test_an_answer_whose_session_has_no_id_names_none(self, chat_agent):
+        chat_agent.ask.return_value = _answer("hello", None)
 
         result = AgentHandler(chat_agent).on_ask("question?", None, {}, None)
 
@@ -707,7 +707,7 @@ class TestWorkOn:
         assert len(reply) == 0
 
     def test_the_steps_of_a_streamed_ask_go_on_the_reply(self, chat_agent, task):
-        def ask(question: str, session: str | None, on_step: OnAskStep) -> ExecutionResult:
+        def ask(question: str, session: str | None, on_step: OnAskStep) -> ChatAnswer:
             on_step(AskStep("model_call", {"iteration": 1}))
             return _answer("42", "s")
 

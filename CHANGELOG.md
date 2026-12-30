@@ -32,7 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one by one; `announce()` writes to many.
 - `AgentFactory(llm="http://localhost:8000/v1")` needs no platform: it opens its own, and closes it
   with its agents at the end of a `with` block. `create(prompt, name=, tools=[...])` returns an
-  agent that is ready to ask, for at most `max_iterations` (50) model calls each time.
+  agent that is ready to ask, for at most `max_iterations` (50) model calls per answer.
 - `Agent.on_stop()` has a function called each time the agent has stopped.
 - `FunctionTool`: a function with a docstring and type hints as a tool; `create(tools=)` takes
   functions as they are.
@@ -86,15 +86,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it, `agent.require(MemoryTrait)`. Removed: `MemoryTrait(agent, ...)`, its `owns_*` flags and
   `with_*` swaps, `TraitFactory.create_memory_trait`, `MemoryResources`. `AgentStorage` takes
   `(lg, database, context)`.
-- Breaking: an agent's asks run in sessions. `ask(question, session=None)` returns the
-  `ExecutionResult`, whose `session` continues the conversation (`answer.session.ask(...)`); ids
+- Breaking: an agent's asks run in sessions. `ask(question, session=None)` returns a `ChatAnswer`,
+  an `ExecutionResult` whose `session` continues the conversation (`answer.session.ask(...)`); ids
   are issued by the agent, and an unknown one raises `SessionNotFoundError`. The serve API and
   `Hub.ask` carry `session.id`. `ConversationTrait` is removed.
 - Breaking: `llm_gent.AgentFactory` is the factory of agents that answer with a model
   (`llm_gent.agents.default.Factory`); the one of plain agents is `llm_gent.core.agent.Factory`.
-  Building from a config is `from_config(config, variables)` on both, before also `create()`.
-- An ask of an agent without the `complete_task` tool returns the model's first reply that calls no
-  tool; before, it raised `ValueError` unless the agent had tools.
+  Both build from a config with `from_config(config, variables)`; a factory that overrode
+  `create()` for that overrides `from_config()` instead.
+- An ask of an agent without the `complete_task` tool returns the model's first reply that has text
+  and calls no tool. Without any tools, `run_once()` does too; both raised `ValueError` before.
 - Breaking: chat is opt-in. `ask` moves from `Runnable` to the `Chat` mixin; a prompt agent with a
   `chat` section (the sessions' settings, replacing `conversation`) is a `ChatAgent`, and the
   runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub` ask pass the

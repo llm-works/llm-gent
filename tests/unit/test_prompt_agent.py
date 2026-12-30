@@ -110,6 +110,29 @@ class TestAnswers:
         assert answer.success is False
         assert len(model.requests) == 2
 
+    def test_without_tools_a_task_is_answered_like_a_question(self) -> None:
+        with _agent(_Model(_says("Knock, knock.")), default_prompt="Tell a joke.") as agent:
+            result = agent.run_once()
+
+        assert (result.success, result.content) == (True, "Knock, knock.")
+
+    def test_after_an_empty_reply_the_model_is_asked_again(self) -> None:
+        model = _Model(_says(""), _says("It is 42."))
+
+        with _agent(model) as agent:
+            answer = agent.ask("What is it?")
+
+        assert (answer.success, answer.content) == (True, "It is 42.")
+        assert "empty" in str(model.requests[-1].messages[-1])
+
+    def test_a_model_that_only_replies_with_nothing_has_not_answered(self) -> None:
+        model = _Model(_says(" \n"))
+
+        with _agent(model) as agent:
+            answer = agent.ask("What is it?")
+
+        assert (answer.success, len(model.requests)) == (False, 4)
+
     def test_an_answer_counts_its_tokens(self) -> None:
         usage = ChatCompletionUsage(prompt_tokens=3, completion_tokens=4, total_tokens=7)
 

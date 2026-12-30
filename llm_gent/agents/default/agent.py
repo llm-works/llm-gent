@@ -19,7 +19,7 @@ from appinfra.time import time
 from llm_kelt.conversation import Role, SessionStorage
 from llm_saia.core.backend import ChatResponse
 
-from ...core.agent import AskStep, Chat, OnAskStep
+from ...core.agent import AskStep, Chat, ChatAnswer, OnAskStep
 from ...core.agent import RunnableAgent as BaseAgent
 from ...core.agent.session import LiveSession, SessionConfig, Sessions
 from ...core.dispatcher import Dispatcher
@@ -139,7 +139,7 @@ class Agent(BaseAgent):
 
         # Execute task
         prompt = saia_trait.saia.compose(context, task)
-        if session is None or self._reports_completion(saia_trait):
+        if self._works_until_done(saia_trait, session):
             saia_result = await saia_trait.saia.complete(prompt, on_iteration=on_iteration)
             result = saia_trait.to_execution_result(saia_result)
         else:
@@ -151,10 +151,13 @@ class Agent(BaseAgent):
 
         return result
 
-    def _reports_completion(self, saia_trait: SAIATrait) -> bool:
-        """Whether the agent has the tool with which its model reports a task as completed."""
+    def _works_until_done(self, saia_trait: SAIATrait, session: LiveSession | None) -> bool:
+        """Whether the model works until its task is done; else its first reply is the answer."""
         tools = self.get(ToolsTrait)
-        return tools is not None and saia_trait.config.terminal_tool in tools.registry
+        if tools is None or not tools.has_tools():
+            return False
+        # A question is answered by a reply, unless the model has a tool to say that it is done
+        return session is None or saia_trait.config.terminal_tool in tools.registry
 
     def _recall_context(
         self,
@@ -349,7 +352,7 @@ class ChatAgent(Agent, Chat):
 
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
-    ) -> ExecutionResult:
+    ) -> ChatAnswer:
         """Answer ``question`` in a session; see :meth:`Chat.ask`."""
         on_iteration = None if on_step is None else _model_calls(on_step)
         with self._sessions.use(session) as current:
@@ -359,9 +362,9 @@ class ChatAgent(Agent, Chat):
             current.conversation.add(question)
             current.conversation.add(result.content, Role.ASSISTANT)
             self._sessions.save(current)
-        result.session = self.session(current.id)
-        self._store_result(result)
-        return result
+        answer = ChatAnswer(**vars(result), session=self.session(current.id))
+        self._store_result(answer)
+        return answer
 
 
 def _model_calls(on_step: OnAskStep) -> OnIteration:

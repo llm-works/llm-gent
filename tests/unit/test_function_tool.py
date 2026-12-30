@@ -4,6 +4,7 @@
 """A plain function as a tool: what its model is told about it, and what a call returns."""
 
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Literal
 
 import pytest
@@ -64,6 +65,27 @@ class TestDescription:
 
         with pytest.raises(ValueError, match="register"):
             FunctionTool(register)
+
+    def test_one_whose_arguments_have_no_names_is_refused(self) -> None:
+        def double(number: int, /) -> int:
+            """Double a number."""
+            return 2 * number
+
+        with pytest.raises(ValueError, match="double .*names its arguments"):
+            FunctionTool(double)
+
+    def test_one_with_a_type_hint_that_is_not_found_is_refused(self) -> None:
+        def pay(amount: "Amount") -> str:  # type: ignore[name-defined]  # noqa: F821
+            """Pay an amount."""
+            return "paid"
+
+        with pytest.raises(ValueError, match="pay .*'Amount'"):
+            FunctionTool(pay)
+
+    def test_a_partial_is_refused(self) -> None:
+        """The model would be offered the argument it fixes, and could change it."""
+        with pytest.raises(ValueError, match="list_files.*fixed"):
+            FunctionTool(partial(list_files, folder="src"))
 
 
 class TestExecute:

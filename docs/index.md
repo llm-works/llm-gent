@@ -43,12 +43,13 @@ with AgentFactory(llm="http://localhost:8000/v1") as factory:
 ```
 
 The factory owns what its agents run on. At the end of the `with` block, or on `close()`, it stops
-the agents `create()` made and closes the connection to the model. An agent no longer needed can be
-stopped before, with `agent.stop()`; the factory then lets go of it. `llm` is the address of an
-OpenAI-compatible server or llm-infer's settings for one (`base_url`, `model`, `api_key`, ...).
+the agents `create()` made and closes its model client, once no call is running on it. An agent no
+longer needed can be stopped before, with `agent.stop()`; the factory then lets go of it, and does
+not stop it if it is started again. `llm` is the address of an OpenAI-compatible server or
+llm-infer's settings for one (`base_url`, `model`, `api_key`, ...).
 `tools` takes tools and plain functions, whose docstring and type hints tell the model how to use
-them. An ask may take 50 model calls, or `max_iterations`; one that is cut short has `success`
-False.
+them. An answer may take 50 model calls, or `max_iterations`; one that is cut short has `success`
+False. Saving an answer to memory takes another call.
 
 Agents that need more than a model share a platform, which holds the model router, memory and the
 bus, and stays with the program that made it. There an agent can also be built from a config, as
@@ -69,9 +70,14 @@ with PlatformFactory(lg).from_config({"llm": llm_config, "memory": memory_config
     agent.stop()  # Cleanup all traits
 ```
 
-On a platform with memory, `create()` needs a `name`: memory and sessions are kept under it. An
-agent with the `complete_task` tool works until it calls it, and says there whether it succeeded;
-one without answers with its first reply that calls no tool.
+On a platform with memory, `create()` needs a `name`: the agent's sessions are kept under it. Memory
+is opt-in: after `agent.use(MemoryTrait)`, the agent saves its answers there and starts new sessions
+with what it knows from earlier ones.
+
+Asked something, an agent with the `complete_task` tool works until it calls it, and says there
+whether it succeeded; one without answers with its first reply that has text and calls no tool.
+`run_once()` works on the agent's task until it is done, with `complete_task` or not; an agent
+without any tools just replies.
 
 Chat is opt-in in a config: the `chat` section (the sessions' settings, possibly empty) makes the
 agent a `Chat`; without it the agent has no `ask`, and the runtime refuses asks to it. An agent

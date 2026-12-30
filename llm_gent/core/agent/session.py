@@ -191,9 +191,14 @@ def _check_id(session_id: str) -> None:
     The error does not repeat the rejected value: it is the caller's text, and
     it would travel into error messages read downstream.
     """
+    if not isinstance(session_id, str):
+        raise TypeError(
+            "a session is named by its id: pass session.id, or ask in the session itself, "
+            "session.ask(...)"
+        )
     try:
         canonical = str(uuid.UUID(session_id))
-    except (ValueError, TypeError, AttributeError):
+    except ValueError:
         canonical = None
     if canonical != session_id:
         raise SessionNotFoundError("no session: malformed session id")

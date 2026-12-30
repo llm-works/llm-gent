@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from .types import ExecutionResult, Session
+from .types import ChatAnswer, Session
 
 
 __all__ = ["AskStep", "Chat", "OnAskStep"]
@@ -46,7 +46,7 @@ class Chat(ABC):
     @abstractmethod
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
-    ) -> ExecutionResult:
+    ) -> ChatAnswer:
         """Answer ``question`` in a session.
 
         Args:

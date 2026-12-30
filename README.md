@@ -45,7 +45,8 @@ with AgentFactory(llm="http://localhost:8000/v1") as factory:
 
 `llm` is the address of a server with an OpenAI-compatible API. The agent uses the first model the
 server lists; `llm={"base_url": ..., "model": ..., "api_key": ...}` names another. At the end of
-the `with` block the factory stops its agents and closes the connection.
+the `with` block the factory stops its agents and closes its model client: they answer only inside
+it.
 
 Give the agent a job and tools, and go on in the same conversation:
 

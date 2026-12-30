@@ -12,11 +12,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from appinfra import DotDict
-from llm_infer.client import ChatRequest, ChatResponse
+from appinfra.log import LoggerFactory, create_lg
+from llm_infer.client import ChatRequest, ChatResponse, LLMClient
 from llm_infer.client import Factory as LLMInferFactory
 from llm_infer.schemas.openai import FunctionCall, ToolCall
 
 from llm_gent import AgentFactory, FileReadTool, MemoryTrait, PlatformFactory
+from llm_gent.agents.default import Agent, ChatAgent
+from llm_gent.agents.default import factory as default_factory
 from llm_gent.core.errors import ConfigError
 from llm_gent.core.platform import Platform
 from llm_gent.core.traits.builtin.saia import SAIATrait
@@ -27,7 +30,16 @@ from tests.helpers import make_platform, make_test_logger
 pytestmark = pytest.mark.unit
 
 _URL = "http://localhost:8000/v1"
-_CLIENTS = "llm_gent.agents.default.factory.LLMClientFactory"
+_START = ChatAgent.start
+
+
+@contextmanager
+def _own_client() -> Iterator[MagicMock]:
+    """llm-infer's ``from_config``, giving a stand-in client to a factory given no platform."""
+    with patch.object(default_factory, "LLMClientFactory") as clients:
+        made = clients.return_value.from_config
+        made.return_value = MagicMock(spec=LLMClient)
+        yield made
 
 
 def list_files(folder: str) -> str:
@@ -109,6 +121,16 @@ class TestCreate:
         with AgentFactory(platform) as factory, pytest.raises(ConfigError, match="name"):
             factory.create()
 
+    def test_a_factorys_own_agent_class_needs_chat(self, platform: Platform) -> None:
+        class Plain(Agent):
+            pass
+
+        class PlainFactory(AgentFactory):
+            agent_class = Plain
+
+        with PlainFactory(platform) as factory, pytest.raises(ConfigError, match="a ChatAgent"):
+            factory.create()
+
     def test_one_that_does_not_start_is_not_kept(self, platform: Platform) -> None:
         factory = AgentFactory(platform)
 
@@ -182,6 +204,27 @@ class TestClose:
 
         assert first._started is False
 
+    def test_it_creates_none_afterwards(self, platform: Platform) -> None:
+        factory = AgentFactory(platform)
+        factory.close()
+
+        with pytest.raises(RuntimeError, match="closed"):
+            factory.create()
+
+    def test_one_that_is_starting_meanwhile_is_stopped(self, platform: Platform) -> None:
+        factory = AgentFactory(platform)
+        started: list[ChatAgent] = []
+
+        def start(agent: ChatAgent) -> None:
+            _START(agent)
+            started.append(agent)
+            factory.close()
+
+        with patch.object(ChatAgent, "start", start), pytest.raises(RuntimeError, match="closed"):
+            factory.create()
+
+        assert [agent._started for agent in started] == [False]
+
     def test_a_platform_it_was_given_stays_open(self, platform: Platform) -> None:
         with patch.object(platform, "close") as close, AgentFactory(platform):
             pass
@@ -190,15 +233,43 @@ class TestClose:
 
     def test_a_platform_it_opened_is_closed_after_its_agents_and_before_its_model(self) -> None:
         closed: list[tuple[str, bool]] = []
-        with patch(_CLIENTS) as clients, AgentFactory(llm=_URL) as factory:
+        with _own_client() as made, AgentFactory(llm=_URL) as factory:
             agent = factory.create()
-            opened, client = factory._platform, clients.return_value.from_config.return_value
-            client.close.side_effect = lambda: closed.append(("model", agent._started))
+            opened, client = factory._platform, made.return_value
+            client.aclose.side_effect = lambda: closed.append(("model", agent._started))
             with patch.object(opened, "close") as close:
                 close.side_effect = lambda: closed.append(("platform", agent._started))
                 factory.close()
 
         assert closed == [("platform", False), ("model", False)]
+
+    async def test_in_an_event_loop_its_model_is_closed_as_far_as_it_can_be(self) -> None:
+        """Closing the client's async side takes a loop of its own, which a running one refuses."""
+        with _own_client() as made, AgentFactory(llm=_URL):
+            pass
+
+        made.return_value.close.assert_called_once_with()
+        made.return_value.aclose.assert_not_called()
+
+
+class TestLogger:
+    """A factory given no platform makes a logger; a process can make one of a name only once."""
+
+    def test_the_first_factory_makes_it_with_the_others_held_off(self) -> None:
+        held: list[bool] = []
+        with patch.object(default_factory, "_create_own_lg") as create:
+            create.side_effect = lambda: held.append(default_factory._OWN_LG_LOCK.locked())
+            default_factory._own_lg()
+
+        assert held == [True]
+
+    def test_a_program_can_have_one_of_the_packages_name(self) -> None:
+        create_lg("llm_gent", "warning")
+        try:
+            with _own_client(), AgentFactory(llm=_URL) as factory:
+                assert factory._lg.name == "llm_gent.AgentFactory"
+        finally:
+            LoggerFactory.destroy("llm_gent")
 
 
 class TestModel:
@@ -207,8 +278,8 @@ class TestModel:
     @staticmethod
     def _settings(llm: Any) -> dict[str, Any]:
         """What llm-infer makes the model's client of; the packaged backends are not in it."""
-        with patch(_CLIENTS) as clients, AgentFactory(llm=llm):
-            return dict(clients.return_value.from_config.call_args.args[0])
+        with _own_client() as made, AgentFactory(llm=llm):
+            return dict(made.call_args.args[0])
 
     def test_an_address_is_enough(self) -> None:
         assert self._settings(_URL) == {
@@ -223,7 +294,7 @@ class TestModel:
         assert self._settings(llm) == {"type": "openai_compatible", **llm}
 
     def test_a_program_can_have_several_factories(self) -> None:
-        with patch(_CLIENTS), AgentFactory(llm=_URL) as one, AgentFactory(llm=_URL) as other:
+        with _own_client(), AgentFactory(llm=_URL) as one, AgentFactory(llm=_URL) as other:
             assert one._platform is not other._platform
 
     def test_a_platform_and_a_model_are_one_too_many(self, platform: Platform) -> None:

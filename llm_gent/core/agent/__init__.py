@@ -9,13 +9,14 @@ from .factory import Factory
 from .identity import Identity
 from .runnable import RunnableAgent
 from .session import LiveSession, SessionConfig, Sessions
-from .types import ExecutionResult, Session
+from .types import ChatAnswer, ExecutionResult, Session
 
 
 __all__ = [
     "Agent",
     "AskStep",
     "Chat",
+    "ChatAnswer",
     "Factory",
     "OnAskStep",
     "ExecutionResult",

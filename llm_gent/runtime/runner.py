@@ -212,9 +212,8 @@ class AgentHandler:
         if not isinstance(self._agent, Chat):
             raise TypeError(f"agent {self._agent.name} has no chat")
         result = self._agent.ask(question, session, on_step=on_step, **kwargs)
-        # The id is what travels; an agent of its own may answer in no session
-        ran_in = result.session.id if result.session is not None else None
-        return Answer(response=result.content, session=ran_in or "")
+        # The id is what travels; the session of an agent that keeps none has no id
+        return Answer(response=result.content, session=result.session.id or "")
 
     def on_feedback(self, message: str) -> None:
         self._agent.record_feedback(message)

@@ -478,8 +478,15 @@ class Agent:
                     extra={"trait": type(held).__name__, "exception": e},
                 )
         self._started = False
+        self._tell_stopped()
+
+    def _tell_stopped(self) -> None:
+        """Call each stop listener; a failure is logged and the rest are still called."""
         for listener in self._stop_listeners:
-            listener()
+            try:
+                listener()
+            except Exception as e:
+                self._lg.warning("stop listener failed", extra={"agent": self.name, "exception": e})
 
     # =========================================================================
     # Configuration Helpers
