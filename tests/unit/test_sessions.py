@@ -196,7 +196,9 @@ def saia():
     """A SAIA that echoes the prompt back, as a reply and as a task's result."""
 
     async def instruct(prompt, on_iteration):
-        await on_iteration(1, SimpleNamespace(content="answer", tool_calls=[]))
+        await on_iteration(
+            1, SimpleNamespace(content="answer", tool_calls=[], finish_reason="stop")
+        )
         return VerbResult(f"answer to {prompt}")
 
     saia = MagicMock(instruct=instruct)
@@ -292,7 +294,10 @@ class TestAgentAsk:
 
     def test_each_model_call_is_a_step(self, saia):
         response = SimpleNamespace(
-            input_tokens=3, output_tokens=4, tool_calls=[SimpleNamespace(name="shell")]
+            input_tokens=3,
+            output_tokens=4,
+            tool_calls=[SimpleNamespace(name="shell")],
+            finish_reason="tool_calls",
         )
 
         async def instruct(prompt, on_iteration):

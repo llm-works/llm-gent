@@ -133,6 +133,16 @@ class TestAnswers:
 
         assert (answer.success, len(model.requests)) == (False, 4)
 
+    @pytest.mark.parametrize("reason", ["length", "max_tokens"])
+    def test_an_answer_cut_off_at_the_models_output_limit_is_no_success(self, reason: str) -> None:
+        """Its text is still returned."""
+        model = _Model(ChatResponse(content="It is", finish_reason=reason))
+
+        with _agent(model) as agent:
+            answer = agent.ask("What is it?")
+
+        assert (answer.success, answer.content, len(model.requests)) == (False, "It is", 1)
+
     def test_after_an_ask_without_an_answer_the_session_holds_the_question_alone(self) -> None:
         model = _Model(*[_says("")] * 4, _says("It is 42."))
 

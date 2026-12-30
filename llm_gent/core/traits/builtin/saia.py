@@ -42,10 +42,19 @@ OnIteration = Callable[[int, ChatResponse], Awaitable[None]]
 _EMPTY_REPLIES = 3
 """How many empty replies in a row are asked again, as in SAIA's own task loop."""
 
+_CUT_OFF = ("length", "max_tokens")
+"""The finish reasons of a reply that reached the model's output limit; providers differ."""
+
 
 def _is_empty(response: ChatResponse) -> bool:
     """Whether the model neither said anything nor called a tool."""
     return not response.tool_calls and not response.content.strip()
+
+
+def _is_answer(response: ChatResponse) -> bool:
+    """Whether the model said something, to its end, and called no tool."""
+    cut_off = response.finish_reason in _CUT_OFF
+    return not response.tool_calls and not _is_empty(response) and not cut_off
 
 
 def _no_empty_reply() -> IterationGuard:
@@ -234,21 +243,23 @@ class SAIATrait(BaseTrait):
             RuntimeError: If trait not started.
         """
         if self._saia is None:
-            raise RuntimeError("SAIATrait not started - ensure agent.start() was called")
+            raise RuntimeError(
+                f"agent {self.agent.name!r} is not running: it was not started, or it was "
+                "stopped, by stop() or by closing its factory"
+            )
         return self._saia
 
     async def reply(self, prompt: str, on_iteration: OnIteration | None) -> ExecutionResult:
         """What the model says to ``prompt`` once it has called the tools it needs.
 
-        Not a success if it was still calling tools at the limit of iterations or time, or said
-        nothing.
+        Not a success if it was still calling tools at the limit of iterations or time, was cut
+        off at its output limit, or said nothing.
         """
         replied = False
 
         async def seen(iteration: int, response: ChatResponse) -> None:
             nonlocal replied
-            # SAIA does not say why its loop ended
-            replied = not response.tool_calls and not _is_empty(response)
+            replied = _is_answer(response)  # SAIA does not say why its loop ended
             if on_iteration is not None:
                 await on_iteration(iteration, response)
 

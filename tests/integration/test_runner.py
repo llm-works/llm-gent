@@ -393,7 +393,9 @@ def test_the_run_fails_with_its_cycles(runtime, error):
 def test_a_chat_agents_steps_wait_for_a_slow_reader(runtime):
     """It reports them on the event loop of its ask, which a wait would block."""
     behind = threading.Event()
-    made = SimpleNamespace(content="done", input_tokens=1, output_tokens=1, tool_calls=[])
+    made = SimpleNamespace(
+        content="done", input_tokens=1, output_tokens=1, tool_calls=[], finish_reason="stop"
+    )
 
     async def instruct(prompt: str, on_iteration: OnIteration) -> VerbResult[str]:
         try:

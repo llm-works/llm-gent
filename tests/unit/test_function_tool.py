@@ -51,12 +51,21 @@ class TestDescription:
             FunctionTool(nameless)
 
     def test_one_that_takes_any_arguments_is_refused(self) -> None:
-        def anything(*args: str, **more: str) -> str:
+        def by_name(**kwargs: str) -> str:
             """Do anything."""
             return ""
 
-        with pytest.raises(ValueError, match="anything"):
-            FunctionTool(anything)
+        def more_by_name(item: str, **more: str) -> str:
+            """Do anything with an item."""
+            return ""
+
+        def by_position(item: str, *args: str) -> str:
+            """Do anything with an item."""
+            return ""
+
+        for function in (by_name, more_by_name, by_position):
+            with pytest.raises(ValueError, match=f"{function.__name__} .*names its arguments"):
+                FunctionTool(function)
 
     def test_one_that_takes_an_object_the_model_cannot_give_is_refused(self) -> None:
         def register(tool: FunctionTool) -> str:

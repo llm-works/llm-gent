@@ -736,6 +736,22 @@ class TestAgentExecution:
 
         assert told == [("first", False), ("second", False)]
 
+    def test_an_agent_started_again_by_its_stop_listener_can_be_stopped(self, mock_logger):
+        from llm_gent.agents.default import ChatAgent
+
+        config = DotDict(identity={"name": "test"})
+        agent = ChatAgent(mock_logger, make_platform(mock_logger), config, session_storage=None)
+        events: list[str] = []
+        agent.add_trait(_recording_trait("trait", events)(agent))
+        restarts = iter([agent.start])
+        agent.on_stop(lambda: next(restarts, lambda: None)())  # once
+        agent.start()
+
+        agent.stop()
+        agent.stop()
+
+        assert events == ["trait.start", "trait.stop"] * 2
+
     def test_a_stop_listener_that_fails_is_logged_and_the_others_are_told(self, mock_logger):
         from llm_gent.agents.default import ChatAgent
 

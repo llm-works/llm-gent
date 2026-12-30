@@ -211,6 +211,15 @@ class TestClose:
         with pytest.raises(RuntimeError, match="closed"):
             factory.create()
 
+    def test_an_agent_asked_afterwards_says_why_it_does_not_answer(
+        self, platform: Platform
+    ) -> None:
+        with AgentFactory(platform) as factory:
+            agent = factory.create(name="guide")
+
+        with pytest.raises(RuntimeError, match="'guide' is not running.* closing its factory"):
+            agent.ask("Say hello.")
+
     def test_one_that_is_starting_meanwhile_is_stopped(self, platform: Platform) -> None:
         factory = AgentFactory(platform)
         started: list[ChatAgent] = []

@@ -48,8 +48,8 @@ longer needed can be stopped before, with `agent.stop()`; the factory then lets 
 not stop it if it is started again. `llm` is the address of an OpenAI-compatible server or
 llm-infer's settings for one (`base_url`, `model`, `api_key`, ...).
 `tools` takes tools and plain functions, whose docstring and type hints tell the model how to use
-them. An answer may take 50 model calls, or `max_iterations`; one that is cut short has `success`
-False. Saving an answer to memory takes another call.
+them. An answer may take 50 model calls, or `max_iterations`; one that is cut short, there or at the
+model's output limit, has `success` False. Saving an answer to memory takes another call.
 
 `ask()` and `close()` run an event loop of their own. An async program calls them on a thread,
 `await asyncio.to_thread(agent.ask, question)`: on the event loop's thread `ask()` raises a

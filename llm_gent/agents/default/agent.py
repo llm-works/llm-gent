@@ -87,7 +87,6 @@ class Agent(BaseAgent):
             return
         self._start_traits()
         self._register_event_handlers()
-        self._started = True
         self._lg.info("agent started", extra={"agent": self.name})
 
     def stop(self) -> None:
@@ -95,7 +94,6 @@ class Agent(BaseAgent):
         if not self._started:
             return
         self._stop_traits()
-        self._started = False
         self._lg.info("agent stopped", extra={"agent": self.name})
 
     def _register_event_handlers(self) -> None:
