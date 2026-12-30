@@ -31,6 +31,11 @@ class Client:
         self._opened = opened
         self._config = config
 
+    @property
+    def config(self) -> Config:
+        """The mailbox's limits."""
+        return self._config
+
     async def ask(self, content: Any) -> Any:
         """Have a request answered; while the mailbox is full, back off and try again.
 

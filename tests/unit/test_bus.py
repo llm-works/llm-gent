@@ -3,6 +3,7 @@
 
 """Tests for the bus module: protocol, discovery and registry (unit tests only)."""
 
+import math
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -12,6 +13,7 @@ from appinfra.runtime import Chan, StopSignal
 from llm_gent.bus.client import HUB, Client
 from llm_gent.bus.protocol import (
     MESSAGE_REGISTRY,
+    AgentBusy,
     AgentStats,
     Envelope,
     ErrorReport,
@@ -64,6 +66,14 @@ class TestEnvelope:
 
         assert restored.source == "agent-a"
         assert restored.target == "agent-b"
+
+    def test_a_limit_may_be_infinite(self):
+        """A mailbox's config allows it, and the program that asks has to hear of it."""
+        busy = AgentBusy(id="1", backoff_base=0.1, backoff_max=math.inf)
+
+        restored = Envelope.from_bytes(busy.to_envelope().to_bytes())
+
+        assert restored.unwrap(MESSAGE_REGISTRY) == busy
 
     def test_unwrap_known_type(self):
         """Unwrap deserializes payload into correct message class."""

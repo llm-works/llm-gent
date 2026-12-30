@@ -32,7 +32,7 @@ class TestStopTimeout:
 
 
 class TestLostAfter:
-    """Every program needs the same value: the hub's own bus, and those that ask it for theirs."""
+    """The hub's own bus has it, and the programs that ask the hub for their bus config."""
 
     def test_a_configured_one_reaches_the_hubs_bus(self):
         assert ServeTool._hub_config(HubConfigYAML(lost_after=12.0)).bus.lost_after == 12.0

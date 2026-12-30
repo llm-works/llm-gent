@@ -9,6 +9,7 @@ import argparse
 import signal
 from collections.abc import Callable, Generator, Hashable
 from contextlib import closing
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
@@ -25,10 +26,6 @@ if TYPE_CHECKING:
     from ...runtime.server.config import HubConfigYAML
     from ...runtime.server.protocol.base import Request, Response
     from ...runtime.server.protocol.management import AskAgentRequest
-
-
-#: Seconds an agent has to take feedback: nobody else is answered meanwhile.
-_FEEDBACK_SECS = 30.0
 
 
 class ServeTool(Tool):
@@ -229,7 +226,7 @@ class ServeTool(Tool):
     ) -> None:
         """Answer the FastAPI subprocess's requests until shutdown.
 
-        One at a time: an ask gets ``response_timeout`` seconds, as its caller waits no longer.
+        One at a time: an agent has ``response_timeout`` seconds, as its caller waits no longer.
         """
         from ...runtime.server.protocol.base import Response
 
@@ -252,14 +249,14 @@ class ServeTool(Tool):
         from ...runtime.server.protocol.management import AskAgentRequest
 
         if not isinstance(request, AskAgentRequest):
-            inbox.reply(key, self._handle_request(hub, request))
+            inbox.reply(key, self._handle_request(hub, request, timeout))
             return
         with closing(_forward(hub, request, timeout)) as chunks:
             for chunk in chunks:
                 if not inbox.reply(key, chunk, final=getattr(chunk, "is_final", True)):
                     return  # its caller has left
 
-    def _get_ipc_handlers(self) -> dict[str, Callable[..., Response]]:
+    def _get_ipc_handlers(self, timeout: float) -> dict[str, Callable[..., Response]]:
         """Get mapping of message types to handlers."""
         from ...runtime.server.protocol.management import (
             FeedbackAgentRequest,
@@ -277,15 +274,15 @@ class ServeTool(Tool):
             GetAgentRequest.message_type: self._handle_get_agent,
             StartAgentRequest.message_type: self._handle_start_agent,
             StopAgentRequest.message_type: self._handle_stop_agent,
-            FeedbackAgentRequest.message_type: self._handle_feedback_agent,
+            FeedbackAgentRequest.message_type: partial(self._handle_feedback_agent, timeout),
             GetInsightsRequest.message_type: self._handle_get_insights,
         }
 
-    def _handle_request(self, hub: Hub, request: Request) -> Response:
-        """Dispatch IPC request to appropriate handler."""
+    def _handle_request(self, hub: Hub, request: Request, timeout: float) -> Response:
+        """Dispatch IPC request to appropriate handler; an agent has ``timeout`` seconds."""
         from ...runtime.server.protocol.base import Response
 
-        handler = self._get_ipc_handlers().get(request.message_type)
+        handler = self._get_ipc_handlers(timeout).get(request.message_type)
         if handler is None:
             return Response(
                 id=request.id,
@@ -374,8 +371,8 @@ class ServeTool(Tool):
                 id=req.id, success=False, error=f"Agent not found: {req.agent_name}"
             )
 
-    def _handle_feedback_agent(self, hub: Hub, request: Request) -> Response:
-        """Handle feedback request."""
+    def _handle_feedback_agent(self, timeout: float, hub: Hub, request: Request) -> Response:
+        """Handle feedback request, which the agent has ``timeout`` seconds to take."""
         from ...runtime.server.protocol.management import (
             FeedbackAgentRequest,
             FeedbackAgentResponse,
@@ -387,7 +384,7 @@ class ServeTool(Tool):
             else FeedbackAgentRequest(**request.model_dump())
         )
         try:
-            hub.feedback(req.agent_name, req.message, timeout=_FEEDBACK_SECS)
+            hub.feedback(req.agent_name, req.message, timeout=timeout)
             return FeedbackAgentResponse(id=req.id)
         except Exception as e:
             return FeedbackAgentResponse(id=req.id, success=False, error=str(e))

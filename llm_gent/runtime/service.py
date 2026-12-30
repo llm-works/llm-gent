@@ -46,8 +46,16 @@ def target_of(config: DotDict) -> Target:
 
 
 def mailbox_config_of(config: DotDict, default: MailboxConfig) -> MailboxConfig:
-    """The limits of an agent's mailbox: ``default``, but for what its ``mailbox`` section sets."""
-    return replace(default, **config.get("mailbox", {}))
+    """The limits of an agent's mailbox: ``default``, but for what its ``mailbox`` section sets.
+
+    Raises:
+        ConfigError: The section is wrong.
+    """
+    section = config.get("mailbox")
+    try:
+        return default if section is None else replace(default, **section)
+    except (TypeError, ValueError) as e:
+        raise ConfigError(f"mailbox section: {e}") from e
 
 
 def spawn_agent(

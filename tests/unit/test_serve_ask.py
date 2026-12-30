@@ -9,7 +9,11 @@ import pytest
 
 from llm_gent.bus.protocol import AskProgress, AskRequest, AskResponse
 from llm_gent.cli.tools.serve import ServeTool
-from llm_gent.runtime.server.protocol.management import AskAgentRequest
+from llm_gent.runtime.server.protocol.management import (
+    AskAgentRequest,
+    FeedbackAgentRequest,
+    FeedbackAgentResponse,
+)
 
 
 pytestmark = pytest.mark.unit
@@ -84,3 +88,13 @@ class TestServeAsk:
         replies = _serve(hub, _ask())
 
         assert replies[-1] == AskResponse(id="r-1", success=False, error="no reply")
+
+
+def test_feedback_waits_no_longer_for_the_agent_than_its_caller_does():
+    hub, inbox = MagicMock(), MagicMock()
+    inbox.recv.return_value = ("key", FeedbackAgentRequest(id="r-1", agent_name="a", message="ok"))
+
+    ServeTool()._ipc_loop(hub, inbox, RESPONSE_TIMEOUT, MagicMock(side_effect=[False, True]))
+
+    hub.feedback.assert_called_once_with("a", "ok", timeout=RESPONSE_TIMEOUT)
+    inbox.reply.assert_called_once_with("key", FeedbackAgentResponse(id="r-1"))

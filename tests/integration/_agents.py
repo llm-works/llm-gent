@@ -25,9 +25,9 @@ LIMIT = 10.0
 class HandMailbox:
     """A mailbox that the test works on: it takes each request, and answers it when it wants."""
 
-    def __init__(self, capacity: int = 100) -> None:
-        self._config = Config(capacity=capacity)
-        self._letters: Chan[Asked] = Chan(capacity)
+    def __init__(self, config: Config = Config()) -> None:
+        self._config = config
+        self._letters: Chan[Asked] = Chan(config.capacity)
         self._opened: Chan[None] = Chan(None)
 
     def client(self) -> Client:
@@ -73,10 +73,13 @@ class BusAgent:
     """Agent ``name`` of the program whose bus is ``bus``; it leaves once nothing refers to it."""
 
     def __init__(
-        self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str, capacity: int = 100
+        self,
+        bus: ZMQCoordinatorBus | ZMQWorkerBus,
+        name: str,
+        mailbox: Config = Config(),
     ) -> None:
         self.client = bus.client(name)
-        self.mailbox = HandMailbox(capacity)
+        self.mailbox = HandMailbox(mailbox)
         self.notices: Chan[Message] = Chan(None)
         self._membership: Membership | None = None
 

@@ -17,6 +17,7 @@ from appinfra import DotDict
 from appinfra.runtime import FlatTimeout, StopSignal, Target
 from appinfra.service import DuplicateServiceError
 
+from llm_gent.core.errors import ConfigError
 from llm_gent.core.traits import BusTrait
 from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.runtime.service import (
@@ -513,8 +514,9 @@ class TestTargetOf:
 class TestMailboxConfigOf:
     DEFAULT = MailboxConfig(capacity=7, accept_timeout=3.0)
 
-    def test_an_agent_without_the_section_has_the_default(self):
-        assert mailbox_config_of(DotDict({}), self.DEFAULT) == self.DEFAULT
+    @pytest.mark.parametrize("config", [{}, {"mailbox": None}, {"mailbox": {}}])
+    def test_an_agent_without_the_section_or_an_empty_one_has_the_default(self, config):
+        assert mailbox_config_of(DotDict(config), self.DEFAULT) == self.DEFAULT
 
     def test_the_section_sets_what_it_names(self):
         config = DotDict({"mailbox": {"capacity": 2}})
@@ -523,9 +525,19 @@ class TestMailboxConfigOf:
 
         assert given == MailboxConfig(capacity=2, accept_timeout=3.0)
 
-    def test_a_wrong_name_is_refused(self):
-        with pytest.raises(TypeError, match="size"):
-            mailbox_config_of(DotDict({"mailbox": {"size": 2}}), self.DEFAULT)
+    @pytest.mark.parametrize(
+        ("section", "why"),
+        [
+            ({"size": 2}, "size"),
+            ({"capacity": "2"}, "str"),
+            ({"capacity": -1}, "capacity must be 0 or more, not -1"),
+            (2, "int"),
+            (0, "int"),
+        ],
+    )
+    def test_a_wrong_section_is_refused_by_name(self, section, why):
+        with pytest.raises(ConfigError, match=f"^mailbox section: .*{why}"):
+            mailbox_config_of(DotDict({"mailbox": section}), self.DEFAULT)
 
 
 # =============================================================================

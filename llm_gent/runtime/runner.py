@@ -237,6 +237,8 @@ class ManagedAgentRunner(BaseAgentRunner):
     cancelled.
     """
 
+    _loop: asyncio.AbstractEventLoop  # the one that serve() runs on
+
     def __init__(
         self,
         lg: Logger,
@@ -250,6 +252,8 @@ class ManagedAgentRunner(BaseAgentRunner):
         self._agent = agent
         self._runs = runs
         self._activity: Chan[Activity] = Chan(None)  # the hub takes its close for the run's end
+        self._newest: Activity | None = None
+        self._due = True  # _tell() is to be called: first by serve(), which has the event loop
         agent.on_cycle(self._report)
         self._service = service
         self._turn = threading.Lock()  # a request and a scheduled cycle take turns
@@ -289,6 +293,8 @@ class ManagedAgentRunner(BaseAgentRunner):
 
         Exceptions propagate to the caller so restart policies can trigger.
         """
+        self._loop = asyncio.get_running_loop()
+        self._tell()
         async with Scope(this_task()) as scope:
             await self._run_loop(scope)
 
@@ -303,10 +309,22 @@ class ManagedAgentRunner(BaseAgentRunner):
         self._on_stopped()
 
     def _report(self, cycles: int) -> None:
-        """Tell the hub that the agent has completed a cycle, its ``cycles``-th; waits for nothing."""
-        activity = Activity(AgentStats(ticks=cycles), last_run=datetime.now(UTC))
-        with contextlib.suppress(ChanClosedError):  # a thread left running counts on after the end
-            self._activity.post(activity)
+        """Tell the hub that the agent has completed a cycle, its ``cycles``-th; waits for nothing.
+
+        Of the cycles completed before the event loop's next turn, it hears of the last only.
+        """
+        self._newest = Activity(AgentStats(ticks=cycles), last_run=datetime.now(UTC))
+        if not self._due:  # looked at after the above, and _tell() clears it before it reads that
+            self._due = True
+            with contextlib.suppress(RuntimeError):  # a thread left running outlives the loop
+                self._loop.call_soon_threadsafe(self._tell)
+
+    def _tell(self) -> None:
+        """Send the hub the newest activity, if there is any yet; on the event loop."""
+        self._due = False
+        if self._newest is not None:
+            with contextlib.suppress(ChanClosedError):  # the run has ended
+                self._activity.post(self._newest)
 
     def _on_stopped(self) -> None:
         """Stop the agent on runner shutdown."""

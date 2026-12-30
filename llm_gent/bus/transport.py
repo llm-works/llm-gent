@@ -42,7 +42,6 @@ from appinfra.runtime import (
 )
 from appinfra.service import AsyncService
 
-from ..mailbox import Config as MailboxConfig
 from .client import HUB, Call, Client, Join, Link, Publication
 from .delivery import ask_once, deliver, is_final, new_reply
 from .protocol import (
@@ -73,8 +72,9 @@ _LINGER_MS = 100
 _BUS_INBOX = InboxConfig(max_pending=sys.maxsize)
 #: Why a request fails that the bus leaves unanswered.
 _STOPPED = "the bus has stopped"
-#: How a request is sent again to a busy agent: as the client of a mailbox does it by default.
-_RETRY = MailboxConfig()
+#: How often a program says that it is there, in the time without a word that would have who asked
+#: its agent take it for gone.
+_WORDS = 5
 
 
 # =============================================================================
@@ -101,9 +101,8 @@ class WorkerBusConfig:
     router_port: int = 5555
     pub_port: int = 5556
     sub_port: int = 5557
-    # Seconds without a word on a request, after which the program asked, or the hub, is taken for
-    # gone and the request fails. An agent's program says five times as often that the agent has it:
-    # every program needs the same value, which discover() takes from the hub
+    # Seconds without a word on a request of this program's, after which the one asked, or the hub,
+    # is taken for gone and the request fails. It goes with the request: who has it says so in time
     lost_after: float = 15.0
 
     @property
@@ -151,13 +150,16 @@ class _Asked:
     """A call the bus has not answered yet.
 
     ``peer`` is the ZMQ identity of the program it comes from, None if that is
-    this one; ``gone`` is set once its caller has left.
+    this one; ``gone`` is set once its caller has left, which gives it up
+    after ``lost_after`` seconds without a word. ``reply`` takes a chunk, and
+    whether it is the last; it is False if the caller's program is not connected.
     """
 
     call: Call
     peer: bytes | None
-    reply: Callable[[Response, bool], Awaitable[Any]]  # a chunk, and whether it is the last
+    reply: Callable[[Response, bool], Awaitable[bool]]
     gone: StopSignal
+    lost_after: float
     task: asyncio.Task[None] | None = None  # the one at work on it
 
 
@@ -217,7 +219,8 @@ class _Bus(AsyncService):
     async def _read_calls(self) -> None:
         """Start work on each call of a client here."""
         async for key, call in self._inbox:
-            asked = _Asked(call, None, partial(self._answer, key), self._inbox.gone(key))
+            reply, gone = partial(self._answer, key), self._inbox.gone(key)
+            asked = _Asked(call, None, reply, gone, self._lost_after)
             self._start(asked, self._seat if isinstance(call, Join) else self._pass_on)
             await asyncio.sleep(0)  # the Inbox does not yield while calls wait
 
@@ -300,27 +303,43 @@ class _Bus(AsyncService):
 
     async def _pass_on(self, asked: _Asked) -> None:
         """Have the agent a call is for answer it."""
-        backoff = Backoff(self._lg, base=_RETRY.backoff_base, max_delay=_RETRY.backoff_max)
-        while not await self._passed_on(asked):
+        backoff: Backoff | None = None
+        while (busy := await self._passed_on(asked)) is not None:
+            if backoff is None:
+                backoff = Backoff(self._lg, base=busy.backoff_base, max_delay=busy.backoff_max)
             if await asked.gone.stopped(backoff.next_delay()):
                 return
 
-    async def _passed_on(self, asked: _Asked) -> bool:
-        """Pass a call and its reply on; False if it is from here and the agent is busy."""
+    async def _passed_on(self, asked: _Asked) -> AgentBusy | None:
+        """Pass a call and its reply on, but for a busy agent's to a call from here: returns that."""
         from_here = asked.peer is None
         async with contextlib.aclosing(self._chunks(asked)) as chunks:
             async for chunk in chunks:
                 if from_here and isinstance(chunk, AgentBusy):
-                    return False
+                    return chunk
                 if not (from_here and isinstance(chunk, RequestReceived)):
-                    await asked.reply(chunk, is_final(chunk))
-        return True
+                    await self._reach(asked, chunk)
+        return None
+
+    async def _reach(self, asked: _Asked, chunk: Response) -> None:
+        """Send a caller a chunk, again later while its program is not connected.
+
+        After ``lost_after`` seconds its caller is taken for gone.
+        """
+        waited, backoff = 0.0, Backoff(self._lg, max_delay=asked.lost_after / _WORDS)
+        while not await asked.reply(chunk, is_final(chunk)):
+            waited += (delay := backoff.next_delay())
+            # The hub answers its own in turn: the others would wait, too
+            if asked.call.to == HUB or waited > asked.lost_after:
+                asked.gone.set()
+            if await asked.gone.stopped(delay):
+                return
 
     def _chunks(self, asked: _Asked) -> AsyncGenerator[Response]:
         """The reply to a call, from the agent it is for or the program that knows it."""
         where = self._agents.get(asked.call.to)
         if isinstance(where, Join):
-            return _from_agent(where, asked, self._lost_after / 5)
+            return _from_agent(where, asked)
         if where is None and asked.peer is None:
             where = self._upstream
         return self._from_program(where, asked)
@@ -329,8 +348,9 @@ class _Bus(AsyncService):
         """The reply from another program, a failure if there is none, or it is not connected."""
         call, asked_with = asked.call, uuid4().hex  # the request's own id may be sent twice
         request, final = _envelope(call, call.request, asked_with), False
+        request.lost_after = asked.lost_after  # the caller's, also if the hub only passes it on
         replies = self._replies[asked_with] = Chan(None)
-        limit = math.inf if isinstance(call, Join) else self._lost_after  # who joins sets its own
+        limit = math.inf if isinstance(call, Join) else asked.lost_after  # who joins sets its own
         try:
             if peer is None or not await self._sent(peer, request):
                 final = True
@@ -348,9 +368,10 @@ class _Bus(AsyncService):
                 abandoned = RequestAbandoned(id=asked_with)
                 await self._guarded(self._sent(peer, _envelope(call, abandoned, asked_with)))
 
-    async def _answer(self, key: Hashable, response: Response, final: bool) -> None:
+    async def _answer(self, key: Hashable, response: Response, final: bool) -> bool:
         """Send a client a chunk of its reply; one that reads slowly is waited for."""
         await self._inbox.areply(key, response, final=final, timeout=None)
+        return True  # one that has left does not miss it
 
     async def _fail(self, name: str, error: str) -> None:
         """End each call to agent ``name`` with a failure."""
@@ -414,7 +435,10 @@ class _Bus(AsyncService):
 
     @abstractmethod
     async def _unregister(self, name: str) -> None:
-        """Tell the hub that an agent of this program has left; returns once it knows."""
+        """Tell the hub that an agent of this program has left.
+
+        Waits until it knows, but no longer than ``lost_after`` seconds, or until the bus ends.
+        """
 
     async def _put(self, name: str, agent: Join | bytes) -> None:
         """Keep where the agent that has registered is."""
@@ -490,15 +514,15 @@ class _Bus(AsyncService):
     async def _asked_by(self, peer: bytes, envelope: Envelope, request: Request) -> None:
         """Answer another program's request."""
 
-        async def reply(response: Response, final: bool) -> None:
+        async def reply(response: Response, final: bool) -> bool:
             chunk = response.to_envelope()
             chunk.source = call.to
             chunk.payload["id"] = request.id  # what it is known by there, whatever the agent set
-            if not await self._sent(peer, chunk):
-                asked.gone.set()
+            return await self._sent(peer, chunk)
 
         call = Call(envelope.source or "", envelope.target or HUB, request)
-        asked = _Asked(call, peer, reply, gone=StopSignal())
+        lost_after = envelope.lost_after or self._lost_after
+        asked = _Asked(call, peer, reply, StopSignal(), lost_after)
         if call.to == HUB:  # in turn: an agent may register and leave again
             await self._worked_on(asked, self._pass_on)
         else:
@@ -550,13 +574,14 @@ def _envelope(call: Call, message: Message, asked_with: str) -> Envelope:
     return envelope
 
 
-async def _from_agent(agent: Join, asked: _Asked, interval: float) -> AsyncGenerator[Response]:
+async def _from_agent(agent: Join, asked: _Asked) -> AsyncGenerator[Response]:
     """The reply of an agent of this program, a failure if it cannot be asked, or is busy.
 
-    It says that the agent has the request, and again after each ``interval`` seconds of silence.
+    It says once that the agent has the request, and is never silent for so long that its caller
+    would give it up.
     """
     call, reply, final = asked.call, new_reply(), False
-    received: RequestReceived | None = None
+    interval = asked.lost_after / _WORDS
     ask = partial(ask_once, agent.mailbox)
     asking = asyncio.create_task(deliver(call.to, ask, call.request, reply))
     try:
@@ -564,11 +589,7 @@ async def _from_agent(agent: Join, asked: _Asked, interval: float) -> AsyncGener
             try:
                 chunk = await reply.arecv(interval, stop=asked.gone)
             except TimeoutError:
-                if received is None:
-                    continue  # the mailbox sets how long it may take to accept it
-                chunk = received
-            if isinstance(chunk, RequestReceived):
-                received = chunk
+                chunk = RequestReceived(id=call.request.id)
             final = is_final(chunk)
             yield chunk
     finally:
@@ -746,14 +767,18 @@ class ZMQWorkerBus(_Bus):
             raise
 
     async def _unregister(self, name: str) -> None:
-        """Send it to the hub; its answer is waited for until the bus ends."""
+        """Send it to the hub; without an answer, the message may still reach it."""
 
-        async def nobody(response: Response, final: bool) -> None:
-            """There is no caller to reply to."""
+        async def check(response: Response, final: bool) -> bool:
+            """Log a failure: there is no caller to reply to."""
+            if not response.success:
+                extra = {"agent": name, "error": response.error}
+                self._lg.warning("hub has not confirmed that an agent left", extra=extra)
+            return True
 
         call = Call(name, HUB, UnregisterRequest(agent_id=name))
         with contextlib.suppress(StoppedError):
-            await self._pass_on(_Asked(call, None, nobody, gone=self._ended))
+            await self._pass_on(_Asked(call, None, check, self._ended, self._lost_after))
 
     async def _publish(self, publication: Publication) -> None:
         """An agent's goes to the hub."""

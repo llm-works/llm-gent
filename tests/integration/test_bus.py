@@ -58,6 +58,7 @@ from llm_gent.bus.transport import (
     ZMQCoordinatorBus,
     ZMQWorkerBus,
 )
+from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.mailbox.letter import Asked
 from llm_gent.runtime import AgentRunner, Answer
 from tests.helpers import make_test_logger
@@ -97,10 +98,13 @@ class _Swarm:
     agents: list[BusAgent] = field(default_factory=list)
 
     def join(
-        self, bus: ZMQCoordinatorBus | ZMQWorkerBus, name: str, capacity: int = 100
+        self,
+        bus: ZMQCoordinatorBus | ZMQWorkerBus,
+        name: str,
+        mailbox: MailboxConfig = MailboxConfig(),
     ) -> BusAgent:
         """Register agent ``name`` on ``bus``, where it stays until the test ends or it leaves."""
-        agent = BusAgent(bus, name, capacity).join()
+        agent = BusAgent(bus, name, mailbox).join()
         self.agents.append(agent)
         return agent
 
@@ -357,17 +361,19 @@ class TestRequests:
     def test_a_busy_agent_is_asked_again_until_it_has_room(
         self, swarm, serve, home, asker, monkeypatch
     ):
-        """Of two requests one waits in its mailbox, and there is no room for the other."""
-        refused = threading.Event()
+        """Of two requests one waits in its mailbox, whose config says when the other comes again."""
+        refused, limits = threading.Event(), set()
 
-        def next_delay(_: Backoff) -> float:
+        def next_delay(backoff: Backoff) -> float:
+            limits.add((backoff.base, backoff.max_delay))
             refused.set()
             return 0.01
 
         monkeypatch.setattr(Backoff, "next_delay", next_delay)
         bus = swarm.hub if home == "hub" else swarm.programs[0]
         askers = {"hub": swarm.hub, "same program": bus, "other program": swarm.programs[1]}
-        agent, client = swarm.join(bus, "a", capacity=1), askers[asker].client("asker")
+        agent = swarm.join(bus, "a", MailboxConfig(capacity=1, backoff_base=0.2, backoff_max=3.0))
+        client = askers[asker].client("asker")
         with ThreadPoolExecutor(2) as pool:
             asks = [AskRequest(question=q) for q in ("one", "two")]
             both = [pool.submit(client.submit, "a", ask, LIMIT) for ask in asks]
@@ -377,6 +383,7 @@ class TestRequests:
             serve(agent, _echo)
 
             assert [asked.result(LIMIT).response for asked in both] == ["one", "two"]
+        assert limits == {(0.2, 3.0)}
 
     def test_an_agent_says_at_once_that_it_has_a_request(self, swarm, stranger):
         """Every one of them, though it has answered none; then it answers them in order."""
@@ -667,6 +674,21 @@ class TestNames:
 
             assert asked.result(LIMIT).error == "agent a has left the bus"
 
+    def test_a_leave_the_hub_does_not_confirm_is_logged(self, swarm, monkeypatch):
+        """It is down, or the message was lost with the connection: it may still list the agent."""
+        bus, lg = swarm.programs[0], MagicMock()
+        agent = swarm.join(bus, "a")
+        monkeypatch.setattr(bus, "_lg", lg)
+        monkeypatch.setattr(bus, "_lost_after", 0.05)
+        swarm.services.remove(swarm.hub.name).join()
+
+        agent.leave(LIMIT)
+
+        [warned] = lg.warning.call_args_list
+        assert warned.args == ("hub has not confirmed that an agent left",)
+        assert warned.kwargs["extra"]["agent"] == "a"
+        assert "no word on it for 0.05 s" in warned.kwargs["extra"]["error"]
+
 
 class TestStop:
     """What still waits when a bus stops fails, instead of waiting for its limit."""
@@ -888,6 +910,10 @@ class TestPublish:
         swarm.join(swarm.hub, "a")  # still answered
 
 
+#: Seconds without a word after which the programs of :class:`TestAKilledProgram` take one for gone.
+_LOST_AFTER = 0.5
+
+
 def _program(ports: list[int] | None, asks: str | None, news: Any) -> None:
     """Another program, until it is killed: the hub's if there are no ``ports`` to reach that at.
 
@@ -900,6 +926,7 @@ def _program(ports: list[int] | None, asks: str | None, news: Any) -> None:
         bus.on_request(_register)
     else:
         bus = ZMQWorkerBus(lg, worker_config(ports))
+    bus._lost_after = _LOST_AFTER
     with Runtime(lg) as runtime:
         _started_services(runtime).spawn(bus).wait_ready()
         agent = BusAgent(bus, "there").join()
@@ -936,9 +963,10 @@ class TestAKilledProgram:
 
     @pytest.fixture
     def lost_after(self, monkeypatch) -> None:
-        """The programs here take one for gone sooner than by default."""
+        """The programs here take one for gone sooner than by default, as :func:`_program` does."""
         for config in (CoordinatorBusConfig, WorkerBusConfig):
-            monkeypatch.setattr(config, "__init__", partialmethod(config.__init__, lost_after=0.5))
+            init = partialmethod(config.__init__, lost_after=_LOST_AFTER)
+            monkeypatch.setattr(config, "__init__", init)
 
     @staticmethod
     def _ports(hub: ZMQCoordinatorBus) -> list[int]:
@@ -947,9 +975,9 @@ class TestAKilledProgram:
 
     @staticmethod
     def _fails_once_killed(client: Client, process: Any, news: Any) -> None:
-        """Ask agent "there" without a limit, and kill ``process`` once it has the request."""
+        """Ask agent "there", and kill ``process`` once it has the request: the ask fails by then."""
         with ThreadPoolExecutor(1) as pool:
-            asked = pool.submit(client.submit, "there", AskRequest(question="hi"), None)
+            asked = pool.submit(client.submit, "there", AskRequest(question="hi"), 2 * LIMIT)
             assert news.get(timeout=LIMIT) == "taken"
 
             process.kill()
@@ -985,26 +1013,59 @@ class TestAKilledProgram:
         assert agent.mailbox.has_left(letter)
 
 
-def test_an_answer_may_take_longer_than_a_lost_program_is_waited_for(swarm, monkeypatch):
-    """As long as the agent's program says that the agent has the request."""
-    agent, asker = swarm.join(swarm.programs[0], "a"), swarm.hub
-    monkeypatch.setattr(asker, "_lost_after", 1.0)
-    monkeypatch.setattr(swarm.programs[0], "_lost_after", 0.05)  # it says so 100 times a second
-    words, replied = [], asker._replied
+@pytest.mark.parametrize(
+    ("asker", "home"),
+    [("hub", "program"), ("program", "hub"), ("other program", "program")],
+    ids=["hub-to-program", "program-to-hub", "over-the-hub"],
+)
+def test_an_answer_may_take_longer_than_a_lost_program_is_waited_for(
+    swarm, asker, home, monkeypatch
+):
+    """The agent's program says in the asker's time that it is there, whatever its own config."""
+    buses = {"hub": swarm.hub, "program": swarm.programs[0], "other program": swarm.programs[1]}
+    agent, bus = swarm.join(buses[home], "a"), buses[asker]
+    monkeypatch.setattr(bus, "_lost_after", 1.0)  # a word each 0.2 s; the others' is 15 s
+    words, replied = [], bus._replied
 
     def counted(response: Response) -> bool:
         words.append(type(response))
         return replied(response)
 
-    monkeypatch.setattr(asker, "_replied", counted)
+    monkeypatch.setattr(bus, "_replied", counted)
     with ThreadPoolExecutor(1) as pool:
-        asked = pool.submit(asker.client(HUB).submit, "a", AskRequest(question="hi"), None)
+        ask = AskRequest(question="hi")
+        asked = pool.submit(bus.client("asker").submit, "a", ask, 2 * LIMIT)
         letter, request = agent.mailbox.recv(LIMIT)
-        send_until(lambda: None, holds(lambda: words.count(RequestReceived) > 120))
+        # The seventh comes after 1.2 s
+        waited = holds(lambda: words.count(RequestReceived) >= 7 or asked.done())
+        send_until(lambda: None, waited, LIMIT)
 
         _answer(agent, letter, _echo(request))
 
-        assert asked.result(LIMIT).response == "hi"
+        assert asked.result(LIMIT) == AskResponse(id=ask.id, response="hi")
+
+
+@pytest.mark.parametrize("missed", [RequestReceived, AskResponse])
+def test_a_caller_not_connected_for_a_moment_gets_its_answer(swarm, serve, missed, monkeypatch):
+    """What could not be sent to its program is sent again."""
+    hub, asker, misses = swarm.hub, swarm.programs[0], []
+    monkeypatch.setattr(asker, "_lost_after", 1.0)
+    sent = hub._sent
+
+    async def not_at_first(peer: bytes, envelope: Envelope) -> bool:
+        if envelope.msg_type == missed.message_type and len(misses) < 2:
+            misses.append(envelope)
+            return False
+        return await sent(peer, envelope)
+
+    monkeypatch.setattr(hub, "_sent", not_at_first)
+    serve(swarm.join(hub, "a"), _echo)
+
+    ask = AskRequest(question="hi")
+    answer = asker.client("asker").submit("a", ask, LIMIT)
+
+    assert answer == AskResponse(id=ask.id, response="hi")
+    assert len(misses) == 2
 
 
 class TestStalledProgram:

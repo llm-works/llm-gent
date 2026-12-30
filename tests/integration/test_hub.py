@@ -670,6 +670,21 @@ def test_an_ask_of_a_frozen_agent_ends_at_its_timeout(threads, hub):
         os.kill(pid, signal.SIGCONT)  # frozen, it would hold the hub's stop up to its limit
 
 
+def test_who_waits_for_an_agent_that_froze_is_told_once_it_is_stopped(threads, hub, monkeypatch):
+    """It has the request, and its process is there: without a timeout nothing else ends the ask."""
+    monkeypatch.setattr(hub._config, "stop_timeout", 0.1)
+    hub.start_agent("a", _echo_config("a", "process"))
+    asked = hub.ask_stream("a", "hang")
+    assert next(asked) == AskStep("thinking", {"about": "hang"})
+    os.kill(hub._services.current("a", timeout=5.0).process.detail().pid, signal.SIGSTOP)
+    waiting = threads.submit(next, asked)
+
+    hub.stop_agent("a")
+
+    with pytest.raises(RuntimeError, match="agent a has stopped"):
+        waiting.result(10.0)
+
+
 def test_the_entry_of_an_agent_that_ended_by_itself_says_so(hub):
     entry = hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"returns": True}))
 

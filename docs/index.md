@@ -108,9 +108,12 @@ which has room for 100: `HubConfig.mailbox` sets another number for all of a hub
 An answer is waited for as long as it takes, unless the ask has a `timeout`, which includes the wait
 in the mailbox. Two agents that ask each other at the same time wait for each other, and without a
 `timeout` for good. The wait ends with a `RuntimeError` once the agent has stopped or its program is
-gone. A program shows that it is there by saying again and again that its agent has the request;
-after `lost_after` seconds without a word (15, set in the bus configs or as `hub.lost_after` for
-`llm-gent serve`) it is taken for gone, as is the hub between two other programs.
+gone. An agent that hangs is neither: who waits for it is told once it is stopped.
+
+A program shows that it is there by saying again and again that its agent has the request. After
+`lost_after` seconds without a word, who asked takes it for gone, or the hub between them. The hub
+drops the request of a program that it cannot reach for as long. Each program may have its own
+limit, 15 unless its bus config, or `hub.lost_after` for `llm-gent serve`, sets another.
 
 A program outside the hub has a bus of its own, which its platform is given. There the `AgentRunner`
 puts an agent on the bus, so others can ask it, with a `BusTrait` or without; the trait is what lets

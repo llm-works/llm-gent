@@ -4,6 +4,7 @@
 """The runners on a real runtime: an agent's own loop, and AgentRunner as a service."""
 
 import asyncio
+import contextlib
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -99,6 +100,42 @@ async def _run_own_loop() -> tuple[list[str], str]:
     agent.mailbox = runner.client()
     await runner.serve()  # returns once the request task has ended
     return agent.feedback, agent.reply
+
+
+class _FastAgent(_LoopAgent):
+    """An agent that completes 1,000 cycles before its event loop gets a turn."""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+        super().__init__()
+        self.loop = loop
+        self.completed: Any = None  # what is called with the count at each
+
+    def on_cycle(self, listener: Any) -> None:
+        self.completed = listener
+
+    def run(self) -> None:
+        done = threading.Event()
+
+        def complete() -> None:
+            for cycles in range(3, 1003):
+                self.completed(cycles)
+            done.set()
+
+        self.loop.call_soon_threadsafe(complete)
+        done.wait(10.0)
+
+
+async def _cycles_told() -> list[int]:
+    """In a task: what the hub is told of such an agent's cycles, two of them before it is served."""
+    agent = _FastAgent(asyncio.get_running_loop())
+    runner, told = _runner(agent, StubService()), []
+    agent.completed(1)
+    agent.completed(2)
+    await runner.serve()
+    with contextlib.suppress(TimeoutError):
+        while True:
+            told.append((await runner._activity.arecv(0)).stats.ticks)
+    return told
 
 
 class _StopAwareAgent(_LoopAgent):
@@ -217,6 +254,10 @@ class TestManagedAgentLoop:
         task = runtime.spawn(_run_own_loop, target=target)
 
         assert task.wait(timeout=30.0) == (["hello"], "FeedbackResponse")
+
+    def test_of_many_cycles_at_once_the_hub_is_told_the_newest_count(self, runtime):
+        """However fast the agent is, no reports pile up in its program."""
+        assert runtime.spawn(_cycles_told, target=Target.LOCAL).wait(timeout=30.0) == [2, 1002]
 
     @pytest.mark.parametrize("at_once", [True, False])
     def test_the_run_fails_with_the_agents_own_error(self, runtime, at_once):

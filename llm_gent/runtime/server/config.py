@@ -229,7 +229,7 @@ class HubConfigYAML(BaseModel):
     lost_after: float = Field(default=15.0, gt=0)
     """Seconds without a word on a request to another program before that is taken for gone.
 
-    The hub's programs learn it from ``GET /bus/config``.
+    A program that gets its bus config from ``GET /bus/config`` has the same.
     """
 
     dead_timeout: float = Field(default=90.0, gt=0)

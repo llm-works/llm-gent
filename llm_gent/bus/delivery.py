@@ -48,8 +48,6 @@ async def deliver(
     try:
         try:
             response = await ask(Delivery(request, reply))
-        except FullError as e:
-            response = AgentBusy(id=request.id, error=f"agent {name} is busy: {e}")
         except GoneError:
             response = Response(id=request.id, success=False, error=f"agent {name} has stopped")
         except Exception as e:
@@ -62,11 +60,17 @@ async def deliver(
 
 
 async def ask_once(mailbox: Client, delivery: Delivery) -> Any:
-    """Have an agent answer, unless its mailbox is full; its reply says once that it has the request.
+    """Have an agent answer; its reply says once that it has the request.
 
-    Raises what the client's ``try_ask()`` does.
+    With its mailbox full, the answer is an :class:`AgentBusy`. Raises what the client's ``ask()``
+    does.
     """
-    async with mailbox.asking(delivery) as answer:
-        with contextlib.suppress(ChanClosedError):  # its reader has left
-            await delivery.reply.asend(RequestReceived(id=delivery.request.id))
-        return await answer()
+    request_id = delivery.request.id
+    try:
+        async with mailbox.asking(delivery) as answer:
+            with contextlib.suppress(ChanClosedError):  # its reader has left
+                await delivery.reply.asend(RequestReceived(id=request_id))
+            return await answer()
+    except FullError as e:
+        base, limit = mailbox.config.backoff_base, mailbox.config.backoff_max
+        return AgentBusy(id=request_id, error=str(e), backoff_base=base, backoff_max=limit)

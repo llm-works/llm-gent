@@ -18,7 +18,7 @@ from enum import StrEnum
 from typing import Any, ClassVar
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # =============================================================================
@@ -98,11 +98,15 @@ class Envelope(BaseModel):
     source/target for agent-to-agent communication.
     """
 
+    model_config = ConfigDict(ser_json_inf_nan="constants")  # by default, no limit arrives as null
+
     version: int = Field(default=1, ge=1)
     msg_type: str
     tier: str = "system"
     source: str | None = None
     target: str | None = None
+    lost_after: float | None = Field(default=None, gt=0)
+    """Of a request: seconds without a word after which its caller takes the agent for gone."""
     payload: dict[str, Any] = Field(default_factory=dict)
 
     def unwrap(self, registry: dict[str, type[Message]]) -> Message:
@@ -370,9 +374,9 @@ class AgentLeft(Message):
 
 
 class RequestReceived(Response):
-    """The agent has the request, waiting or worked on; said again and again until it answers.
+    """The agent has the request, waiting or worked on; its program goes on to say so.
 
-    A program that hears nothing of a request for ``lost_after`` seconds gives it up.
+    That program is there, then: who hears nothing for ``lost_after`` seconds gives the request up.
     """
 
     message_type: ClassVar[str] = "request_received"
@@ -381,11 +385,13 @@ class RequestReceived(Response):
 
 
 class AgentBusy(Response):
-    """The agent's mailbox is full; the request may be sent again later."""
+    """The agent's mailbox is full; the request may be sent again later, as its config says."""
 
     message_type: ClassVar[str] = "agent_busy"
 
     success: bool = False
+    backoff_base: float
+    backoff_max: float
 
 
 class RequestAbandoned(Message):

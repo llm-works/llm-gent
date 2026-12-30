@@ -635,21 +635,49 @@ class TestManagedLifecycle:
             managed_runner._activity.recv(0)
         mock_agent.stop.assert_called_once_with()
 
-    def test_each_cycle_is_reported_as_it_is_completed(self, managed_runner, mock_agent):
-        (completed,) = mock_agent.on_cycle.call_args.args
+    async def test_a_cycle_is_reported_at_the_event_loops_next_turn(
+        self, managed_runner, mock_agent
+    ):
+        (completed,), reported = mock_agent.on_cycle.call_args.args, []
+        self._serve_on(managed_runner, asyncio.get_running_loop())
 
-        completed(1)
-        completed(2)
+        for cycles in (1, 2):
+            completed(cycles)
+            await asyncio.sleep(0)
+            reported.append(managed_runner._activity.recv(0))
 
-        first, second = managed_runner._activity.recv(0), managed_runner._activity.recv(0)
+        first, second = reported
         assert (first.stats, second.stats) == (AgentStats(ticks=1), AgentStats(ticks=2))
         assert first.last_run <= second.last_run
 
-    def test_a_cycle_completed_after_the_end_is_not_reported(self, managed_runner, mock_agent):
-        """A thread left running goes on counting: it must not fail there."""
+    async def test_a_cycle_completed_after_the_end_is_not_reported(
+        self, managed_runner, mock_agent
+    ):
+        """A thread left running goes on counting: that must not fail on the event loop."""
+        loop, failed = asyncio.get_running_loop(), MagicMock()
+        loop.set_exception_handler(failed)
+        self._serve_on(managed_runner, loop)
         managed_runner.disconnect()
 
         mock_agent.on_cycle.call_args.args[0](1)
+        await asyncio.sleep(0)
+
+        failed.assert_not_called()
+
+    def test_a_cycle_completed_after_the_event_loop_has_ended_does_not_fail(
+        self, managed_runner, mock_agent
+    ):
+        ended = asyncio.new_event_loop()
+        ended.close()
+        self._serve_on(managed_runner, ended)
+
+        mock_agent.on_cycle.call_args.args[0](1)
+
+    @staticmethod
+    def _serve_on(runner: ManagedAgentRunner, loop: asyncio.AbstractEventLoop) -> None:
+        """Have ``runner`` report on ``loop``, as serve() does at first."""
+        runner._loop = loop
+        runner._tell()
 
 
 class TestWorkOn:

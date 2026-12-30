@@ -102,6 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An injected agent is healthy while it can be asked, not by heartbeats (`Hub.get_insights()` has
   None as its `last_heartbeat`); one whose run has ended stays listed, unhealthy, until it is
   restarted or stopped, and its `error` says how it ended.
+- Breaking: `AgentEntry.stats`, `last_run` and `error` cannot be set any more, nor given to its
+  constructor: they are what the agent has reported, and how its run has ended.
 - Breaking: an agent with its own `run_once()` calls `_count_cycle()` for each cycle it completes,
   in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on, and
   `Agent.on_cycle()` has a function called with it at each.
@@ -203,7 +205,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of taking down the agent that holds it.
 - `llm-gent stop` waits for the gateway's reply instead of reporting a failed connection after 30 s.
 - `llm-gent serve` applies `server.response_timeout` to a route's wait for the hub, before always
-  60 s; an agent still has 60 s to answer an ask.
+  60 s, and gives an agent as long to answer an ask or take feedback.
 
 ## [0.4.1] - 2026-11-01
 
