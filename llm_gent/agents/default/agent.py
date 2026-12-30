@@ -360,7 +360,8 @@ class ChatAgent(Agent, Chat):
                 self.handle_task(question, "semantic", 5, current, on_iteration=on_iteration)
             )
             current.conversation.add(question)
-            current.conversation.add(result.content, Role.ASSISTANT)
+            if result.content.strip():  # without an answer, the question stays alone
+                current.conversation.add(result.content, Role.ASSISTANT)
             self._sessions.save(current)
         answer = ChatAnswer(**vars(result), session=self.session(current.id))
         self._store_result(answer)

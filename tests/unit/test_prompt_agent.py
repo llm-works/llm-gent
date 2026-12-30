@@ -133,6 +133,16 @@ class TestAnswers:
 
         assert (answer.success, len(model.requests)) == (False, 4)
 
+    def test_after_an_ask_without_an_answer_the_session_holds_the_question_alone(self) -> None:
+        model = _Model(*[_says("")] * 4, _says("It is 42."))
+
+        with _agent(model) as agent:
+            agent.ask("What is it?").session.ask("Try again.")
+
+        prompt = str(model.requests[-1].messages[-1])
+        assert "User: What is it?" in prompt
+        assert "Assistant:" not in prompt
+
     def test_an_answer_counts_its_tokens(self) -> None:
         usage = ChatCompletionUsage(prompt_tokens=3, completion_tokens=4, total_tokens=7)
 

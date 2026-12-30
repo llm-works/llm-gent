@@ -35,7 +35,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   agent that is ready to ask, for at most `max_iterations` (50) model calls per answer.
 - `Agent.on_stop()` has a function called each time the agent has stopped.
 - `FunctionTool`: a function with a docstring and type hints as a tool; `create(tools=)` takes
-  functions as they are.
+  functions as they are. For a coroutine function its `execute()` returns an awaitable, which
+  `Tool.execute()` now allows: code that calls tools itself has to await it.
 - `agent.session()` opens a conversation to ask in, `agent.session(id)` reopens a saved one.
 
 ### Changed
@@ -95,7 +96,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Both build from a config with `from_config(config, variables)`; a factory that overrode
   `create()` for that overrides `from_config()` instead.
 - An ask of an agent without the `complete_task` tool returns the model's first reply that has text
-  and calls no tool. Without any tools, `run_once()` does too; both raised `ValueError` before.
+  and calls no tool; before, a second model call judged whether that reply completed the task. An
+  agent without any tools can be asked and can `run_once()`, which both raised `ValueError` before.
 - Breaking: chat is opt-in. `ask` moves from `Runnable` to the `Chat` mixin; a prompt agent with a
   `chat` section (the sessions' settings, replacing `conversation`) is a `ChatAgent`, and the
   runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub` ask pass the

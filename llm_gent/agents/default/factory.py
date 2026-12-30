@@ -102,7 +102,11 @@ class Factory(BaseFactory):
         self.close()
 
     def close(self) -> None:
-        """Stop the agents :meth:`create` made, last first, then close what the factory opened."""
+        """Stop the agents :meth:`create` made, last first, then close what the factory opened.
+
+        On a thread with a running event loop, its last connections to the model stay open until
+        the factory is garbage-collected: ``await asyncio.to_thread(factory.close)`` there.
+        """
         with self._lock:
             self._closed = True
             agents = list(self._agents)[::-1]

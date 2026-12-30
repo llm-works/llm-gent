@@ -51,6 +51,11 @@ llm-infer's settings for one (`base_url`, `model`, `api_key`, ...).
 them. An answer may take 50 model calls, or `max_iterations`; one that is cut short has `success`
 False. Saving an answer to memory takes another call.
 
+`ask()` and `close()` run an event loop of their own. An async program calls them on a thread,
+`await asyncio.to_thread(agent.ask, question)`: on the event loop's thread `ask()` raises a
+`RuntimeError`, and `close()`, also at the end of a `with` block, leaves the last connections to the
+model open until the factory is garbage-collected.
+
 Agents that need more than a model share a platform, which holds the model router, memory and the
 bus, and stays with the program that made it. There an agent can also be built from a config, as
 `llm-gent serve` does; the caller then starts and stops it:
@@ -71,8 +76,8 @@ with PlatformFactory(lg).from_config({"llm": llm_config, "memory": memory_config
 ```
 
 On a platform with memory, `create()` needs a `name`: the agent's sessions are kept under it. Memory
-is opt-in: after `agent.use(MemoryTrait)`, the agent saves its answers there and starts new sessions
-with what it knows from earlier ones.
+is opt-in: after `agent.use(MemoryTrait)`, the agent saves a summary of each successful answer
+there, and a new session that opens with the same question starts with it.
 
 Asked something, an agent with the `complete_task` tool works until it calls it, and says there
 whether it succeeded; one without answers with its first reply that has text and calls no tool.
