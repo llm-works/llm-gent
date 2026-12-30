@@ -199,7 +199,7 @@ class AgentConfigYAML(BaseModel):
 class HubConfigYAML(BaseModel):
     """Hub/bus configuration from YAML.
 
-    Controls the ZMQ bus ports and health monitoring settings.
+    Controls the bus's port and health monitoring settings.
     The hub is always enabled — the ``enabled`` field is reserved for
     future use.
 
@@ -207,8 +207,6 @@ class HubConfigYAML(BaseModel):
 
         hub:
           router_port: 5555
-          pub_port: 5556
-          sub_port: 5557
           lost_after: 15
           dead_timeout: 90
           health_check_interval: 30
@@ -218,13 +216,7 @@ class HubConfigYAML(BaseModel):
     """
 
     router_port: int = Field(default=5555, ge=1, le=65535)
-    """ZMQ ROUTER port for RPC."""
-
-    pub_port: int = Field(default=5556, ge=1, le=65535)
-    """ZMQ PUB port for broadcasts."""
-
-    sub_port: int = Field(default=5557, ge=1, le=65535)
-    """ZMQ SUB port for heartbeats/events."""
+    """The port the buses of other programs connect to."""
 
     lost_after: float = Field(default=15.0, gt=0)
     """Seconds without a word on a request to another program before that is taken for gone.

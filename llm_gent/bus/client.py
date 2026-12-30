@@ -144,7 +144,10 @@ class Client:
         yield from self._bus.stream(call, timeout, stop=stop)
 
     def publish(self, topic: str, message: Message) -> None:
-        """Publish ``message``: the hub to every agent's program, an agent to the hub."""
+        """Publish ``message``: the hub to every agent's program, an agent to the hub.
+
+        What an agent publishes while the hub is away waits until that is back.
+        """
         self._publications.post(Publication(self.name, topic, message))
 
 

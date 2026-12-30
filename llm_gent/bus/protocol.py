@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Bus protocol: envelope, base message types, and v1 messages.
+"""Bus protocol: envelope, base message types, and messages.
 
 All bus communication uses envelope-wrapped messages for versioning and routing.
 Messages are Pydantic models serialized to JSON for transport.
@@ -19,6 +19,10 @@ from typing import Any, ClassVar
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
+
+
+#: The protocol's version, raised with each change that a program without it cannot follow.
+VERSION = 2
 
 
 # =============================================================================
@@ -51,17 +55,9 @@ class Message(BaseModel):
     message_type: ClassVar[str] = "base"
     tier: ClassVar[MessageTier] = MessageTier.SYSTEM
 
-    def to_envelope(self, version: int = 1) -> Envelope:
-        """Wrap this message in an envelope for transport.
-
-        Args:
-            version: Protocol version.
-
-        Returns:
-            Envelope ready for serialization.
-        """
+    def to_envelope(self) -> Envelope:
+        """Wrap this message in an envelope for transport."""
         return Envelope(
-            version=version,
             msg_type=self.message_type,
             tier=self.tier.value,
             payload=self.model_dump(mode="json"),
@@ -100,11 +96,13 @@ class Envelope(BaseModel):
 
     model_config = ConfigDict(ser_json_inf_nan="constants")  # by default, no limit arrives as null
 
-    version: int = Field(default=1, ge=1)
+    version: int = Field(default=VERSION, ge=1)
     msg_type: str
     tier: str = "system"
     source: str | None = None
     target: str | None = None
+    topic: str | None = None
+    """The topic it is published on; None if it is a message of a request or its reply."""
     lost_after: float | None = Field(default=None, gt=0)
     """Of a request: seconds without a word after which its caller takes the agent for gone."""
     payload: dict[str, Any] = Field(default_factory=dict)
@@ -119,8 +117,12 @@ class Envelope(BaseModel):
             Deserialized message instance.
 
         Raises:
-            ValueError: If message type is unknown.
+            ValueError: If message type is unknown, or the sender's protocol version is another.
         """
+        if self.version != VERSION:
+            raise ValueError(
+                f"sent with version {self.version} of the bus's protocol, not {VERSION}"
+            )
         msg_class = registry.get(self.msg_type)
         if msg_class is None:
             raise ValueError(f"unknown message type: {self.msg_type}")
@@ -137,7 +139,7 @@ class Envelope(BaseModel):
 
 
 # =============================================================================
-# V1 protocol messages
+# Messages
 # =============================================================================
 
 

@@ -7,8 +7,11 @@ import contextlib
 import errno
 import math
 import multiprocessing
+import os
 import queue
+import signal
 import socket
+import stat
 import threading
 from collections.abc import Callable, Generator, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -33,6 +36,7 @@ from appinfra.service import NotReadyError, Services
 from llm_gent.bus.client import HUB, Client, Join
 from llm_gent.bus.protocol import (
     MESSAGE_REGISTRY,
+    VERSION,
     AgentStats,
     AskProgress,
     AskRequest,
@@ -64,11 +68,7 @@ from llm_gent.mailbox.letter import Asked
 from llm_gent.runtime import AgentRunner, Answer
 from tests.helpers import make_test_logger
 from tests.integration._agents import LIMIT, BusAgent, HandMailbox
-from tests.integration._ports import (
-    coordinator_config,
-    start_on_free_ports,
-    worker_config,
-)
+from tests.integration._ports import bind_on_a_free_port
 from tests.integration._zmq import holds, send_until
 
 
@@ -110,10 +110,17 @@ class _Swarm:
         return agent
 
 
-def _bound_bus(lg: Any, ports: list[int]) -> tuple[ZMQCoordinatorBus, list[int]]:
-    bus = ZMQCoordinatorBus(lg, coordinator_config(ports))
+def _bound_bus(lg: Any, port: int) -> ZMQCoordinatorBus:
+    """The bus of a hub that takes every registration, bound to ``port``."""
+    bus = ZMQCoordinatorBus(lg, CoordinatorBusConfig(router_port=port))
+    bus.on_request(_register)
     bus.bind()
-    return bus, ports
+    return bus
+
+
+def _port(hub: ZMQCoordinatorBus) -> int:
+    """The port other programs reach ``hub`` at."""
+    return hub._config.router_port
 
 
 def _started_services(runtime: Runtime) -> Services:
@@ -122,9 +129,9 @@ def _started_services(runtime: Runtime) -> Services:
 
 @pytest.fixture
 def swarm(test_logger) -> Generator[_Swarm, None, None]:
-    hub, ports = start_on_free_ports(lambda p: _bound_bus(test_logger, p))
-    hub.on_request(_register)
-    programs = [ZMQWorkerBus(test_logger, worker_config(ports)) for _ in range(2)]
+    hub = bind_on_a_free_port(lambda port: _bound_bus(test_logger, port))
+    config = WorkerBusConfig(router_port=_port(hub))
+    programs = [ZMQWorkerBus(test_logger, config) for _ in range(2)]
     with Runtime(test_logger) as hubs, Runtime(test_logger) as first, Runtime(test_logger) as last:
         services = _started_services(hubs)
         services.spawn(hub).wait_ready()
@@ -197,10 +204,16 @@ class _Stranger:
     def __init__(self, socket: zmq.Socket) -> None:
         self._socket = socket
 
-    def send(self, message: Message, to: str | None, source: str = "stranger") -> None:
+    def send(
+        self,
+        message: Message,
+        to: str | None,
+        source: str = "stranger",
+        version: int = VERSION,
+    ) -> None:
         """Send ``message`` of ``source`` to agent ``to`` by way of the hub, or to the hub."""
         envelope = message.to_envelope()
-        envelope.source, envelope.target = source, to
+        envelope.source, envelope.target, envelope.version = source, to, version
         self._socket.send_multipart([b"", envelope.to_bytes()])
 
     def recv(self) -> Message:
@@ -209,12 +222,69 @@ class _Stranger:
         return Envelope.from_bytes(self._socket.recv_multipart()[-1]).unwrap(MESSAGE_REGISTRY)
 
 
-@pytest.fixture
-def stranger(swarm) -> Generator[_Stranger, None, None]:
+@contextlib.contextmanager
+def _connected_stranger(swarm: _Swarm, identity: bytes) -> Iterator[_Stranger]:
+    """A stranger with the ZMQ identity ``identity``, which connects to the swarm's hub once."""
     with zmq.Context() as context, context.socket(zmq.DEALER) as socket:
         socket.linger = 0
-        socket.connect(f"tcp://localhost:{swarm.hub._config.router_port}")
+        socket.reconnect_ivl = -1
+        socket.rcvhwm = 1  # what the test does not read soon stays with the hub
+        socket.identity = identity
+        socket.connect(f"tcp://localhost:{_port(swarm.hub)}")
         yield _Stranger(socket)
+
+
+@pytest.fixture
+def stranger(swarm) -> Generator[_Stranger, None, None]:
+    with _connected_stranger(swarm, b"stranger") as stranger:
+        yield stranger
+
+
+@pytest.fixture
+def contexts(monkeypatch) -> list[zmq.asyncio.Context]:
+    """The ZMQ contexts that are opened during the test."""
+    opened: list[zmq.asyncio.Context] = []
+    context = zmq.asyncio.Context
+
+    def open_one() -> zmq.asyncio.Context:
+        opened.append(context())
+        return opened[-1]
+
+    monkeypatch.setattr(zmq.asyncio, "Context", open_one)
+    return opened
+
+
+def _each_tcp_socket() -> Iterator[socket.socket]:
+    """Each TCP socket of this process, as a duplicate that is closed after its turn."""
+    for fd in os.listdir("/dev/fd"):
+        try:
+            duplicate = os.dup(int(fd))
+        except OSError:  # closed since
+            continue
+        if not stat.S_ISSOCK(os.fstat(duplicate).st_mode):
+            os.close(duplicate)
+            continue
+        with socket.socket(fileno=duplicate) as sock:
+            if sock.family in (socket.AF_INET, socket.AF_INET6) and sock.type == socket.SOCK_STREAM:
+                yield sock
+
+
+def _ends(sock: socket.socket) -> tuple[Any, Any]:
+    """The address of a TCP socket, and that of its peer: None for one that listens."""
+    try:
+        return sock.getsockname(), sock.getpeername()
+    except OSError:
+        return sock.getsockname(), None
+
+
+def _tcp_sockets() -> set[tuple[Any, Any]]:
+    """The two ends of each TCP socket of this process."""
+    return {_ends(sock) for sock in _each_tcp_socket()}
+
+
+def _connections(hub: ZMQCoordinatorBus) -> set[tuple[Any, Any]]:
+    """The connections other programs have to ``hub``, which is in this process."""
+    return {(here, there) for here, there in _tcp_sockets() if there and here[1] == _port(hub)}
 
 
 class _Vote(Request):
@@ -446,6 +516,16 @@ class TestRequests:
         response = here.client("asker").submit("a", AskRequest(question="hi"), LIMIT)
 
         assert (response.success, response.error) == (False, "unknown message type: voted")
+
+    @pytest.mark.parametrize("to", [HUB, None])
+    def test_a_program_of_another_version_is_refused(self, stranger, to):
+        """One of version 1 may not name the hub as its request's target."""
+        stranger.send(RegisterRequest(id="1", agent_id="a"), to, version=1)
+
+        response = stranger.recv()
+
+        assert (response.id, response.success) == ("1", False)
+        assert response.error == f"sent with version 1 of the bus's protocol, not {VERSION}"
 
     @pytest.mark.parametrize("asker", ["hub", "same program", "other program"])
     @pytest.mark.parametrize("home", ["hub", "program"])
@@ -767,7 +847,7 @@ class TestStop:
         with pytest.raises(RuntimeError, match="a bus runs once"):
             swarm.hub.bind()
 
-    def test_the_hub_s_bus_is_not_ready_without_its_ports(self, swarm, test_logger):
+    def test_the_hub_s_bus_is_not_ready_without_its_port(self, swarm, test_logger):
         bus = ZMQCoordinatorBus(test_logger)
 
         with pytest.raises(NotReadyError) as failed:
@@ -776,13 +856,10 @@ class TestStop:
         assert "bind()" in str(failed.value.__cause__)
 
     def test_a_program_s_bus_that_cannot_connect_leaves_nothing_open(
-        self, swarm, test_logger, monkeypatch
+        self, swarm, test_logger, contexts
     ):
         """Its address is none: what waits for the bus fails, and what comes later is refused."""
-        opened: list[zmq.asyncio.Context] = []
-        context = zmq.asyncio.Context
-        monkeypatch.setattr(zmq.asyncio, "Context", lambda: opened.append(context()) or opened[0])
-        bus = ZMQWorkerBus(test_logger, WorkerBusConfig(sub_port=-1))
+        bus = ZMQWorkerBus(test_logger, WorkerBusConfig(router_port=-1))
         client, ask = bus.client("asker"), AskRequest(question="hi")
         with ThreadPoolExecutor(1) as pool:
             waiting = pool.submit(client.submit, "a", ask, LIMIT)
@@ -790,8 +867,8 @@ class TestStop:
 
             with pytest.raises(NotReadyError):
                 swarm.services.spawn(bus).wait_ready(LIMIT)
-            closed = opened[0].closed
-            opened[0].destroy(linger=0)  # left open, it would block whoever collects it
+            closed = contexts[0].closed
+            contexts[0].destroy(linger=0)  # left open, it would block whoever collects it
 
             assert waiting.result(LIMIT).error == "the bus has stopped"
         assert closed
@@ -863,11 +940,6 @@ class TestPublish:
     def test_heartbeats_do_not_queue_with_the_requests(self, swarm):
         """An agent slower than the hub's heartbeat would never get to a request behind them."""
         agent = swarm.join(swarm.programs[0], "a")
-        connected: queue.Queue[Message] = queue.Queue()
-        swarm.programs[0].subscribe("news", connected.put)
-        send_until(
-            lambda: swarm.hub.publish("news", FeedbackRequest(message="hi")), _got(connected)
-        )
         for i in range(3):
             swarm.hub.broadcast(HeartbeatRequest(round_id=str(i)))
         with ThreadPoolExecutor(1) as pool:
@@ -891,15 +963,82 @@ class TestPublish:
 
         assert got.queue[0] == message
 
-    def test_the_hub_publishes_a_topic_to_the_other_programs(self, swarm):
+    def test_the_hub_publishes_a_topic_once_to_each_program_with_an_agent(self, swarm, stranger):
         got: list[queue.Queue[Message]] = [queue.Queue(), queue.Queue()]
-        for program, messages in zip(swarm.programs, got, strict=True):
-            program.subscribe("news", messages.put)
+        for i, program in enumerate(swarm.programs):
+            program.subscribe("news", got[i].put)
+            for name in ("a", "b"):
+                swarm.join(program, f"{name}{i}")
+        for request in (RegisterRequest(agent_id="c"), UnregisterRequest(agent_id="c")):
+            stranger.send(request, None)
+            assert stranger.recv().success
+
+        for text in ("one", "two"):
+            swarm.hub.publish("news", FeedbackRequest(message=text))
 
         for messages in got:
-            send_until(
-                lambda: swarm.hub.publish("news", FeedbackRequest(message="hi")), _got(messages)
-            )
+            assert [messages.get(timeout=LIMIT).message for _ in range(2)] == ["one", "two"]
+        stranger.send(RegisterRequest(id="next", agent_id="c"), None)
+        assert stranger.recv().id == "next"  # no topic came before it
+
+    def test_a_program_that_has_gone_keeps_no_topic_from_the_others(self, swarm):
+        for i, program in enumerate(swarm.programs):
+            swarm.join(program, str(i))
+        others = _connections(swarm.hub)
+        for name in ("a", "b", "c"):  # the order they are published to in is random
+            with _connected_stranger(swarm, name.encode()) as gone:
+                gone.send(RegisterRequest(agent_id=name), None)
+                assert gone.recv().success
+        send_until(lambda: None, holds(lambda: _connections(swarm.hub) == others))
+        got: queue.Queue[Message] = queue.Queue()
+        for program in swarm.programs:
+            program.subscribe("news", got.put)
+
+        swarm.hub.publish("news", FeedbackRequest(message="hi"))
+
+        assert [got.get(timeout=LIMIT).message for _ in range(2)] == ["hi", "hi"]
+
+    def test_a_program_gets_topics_again_after_its_connection_was_cut(self, swarm):
+        got: queue.Queue[Message] = queue.Queue()
+        swarm.programs[0].subscribe("news", got.put)
+        swarm.join(swarm.programs[0], "a")
+        for sock in _each_tcp_socket():
+            _, peer = _ends(sock)
+            if peer is not None and peer[1] == _port(swarm.hub):
+                sock.shutdown(socket.SHUT_RDWR)
+
+        send_until(lambda: swarm.hub.publish("news", FeedbackRequest(message="hi")), _got(got))
+
+    def test_a_program_that_connects_again_replaces_its_old_connection(self, swarm):
+        """Only its own end of that may have closed: to the hub, it is still open."""
+        with _connected_stranger(swarm, b"program") as before:
+            before.send(RegisterRequest(agent_id="a"), None)
+            assert isinstance(before.recv(), RegisterResponse)
+
+            with _connected_stranger(swarm, b"program") as now:
+                now.send(RegisterRequest(agent_id="b"), None)
+                assert isinstance(now.recv(), RegisterResponse)
+
+                swarm.hub.publish("news", FeedbackRequest(message="hi"))
+
+                assert now.recv().message == "hi"
+
+    def test_what_is_published_while_the_hub_is_away_waits_for_it(self, test_logger):
+        got: queue.Queue[Message] = queue.Queue()
+
+        def scenario(port: int) -> None:
+            program = ZMQWorkerBus(test_logger, WorkerBusConfig(router_port=port))
+            with Runtime(test_logger) as hubs, Runtime(test_logger) as others:
+                _started_services(others).spawn(program).wait_ready()
+                program.client("a").publish("status", FeedbackRequest(message="hi"))
+
+                hub = _bound_bus(test_logger, port)
+                hub.subscribe("status", got.put)
+                _started_services(hubs).spawn(hub).wait_ready()
+
+                assert got.get(timeout=LIMIT).message == "hi"
+
+        bind_on_a_free_port(scenario)
 
     def test_a_handler_that_raises_does_not_end_the_bus(self, swarm):
         def broken(_: Message) -> None:
@@ -915,23 +1054,24 @@ class TestPublish:
 _LOST_AFTER = 0.5
 
 
-def _program(ports: list[int] | None, asks: str | None, news: Any) -> None:
-    """Another program, until it is killed: the hub's if there are no ``ports`` to reach that at.
+def _program(port: int | None, asks: str | None, news: Any) -> None:
+    """Another program, until it is killed: the hub's if there is no ``port`` to reach that at.
 
     Agent "there" is on its bus. It asks agent ``asks``, or takes a request and never answers it.
-    ``news`` gets the hub's ports, then that the request was sent, or taken.
+    ``news`` gets the hub's port, then that the request was sent, or taken.
     """
     lg = make_test_logger()
-    if ports is None:
-        bus, ports = start_on_free_ports(lambda p: _bound_bus(lg, p))
-        bus.on_request(_register)
+    bus: ZMQCoordinatorBus | ZMQWorkerBus
+    if port is None:
+        bus = bind_on_a_free_port(lambda p: _bound_bus(lg, p))
+        port = _port(bus)
     else:
-        bus = ZMQWorkerBus(lg, worker_config(ports))
+        bus = ZMQWorkerBus(lg, WorkerBusConfig(router_port=port))
     bus._lost_after = _LOST_AFTER
     with Runtime(lg) as runtime:
         _started_services(runtime).spawn(bus).wait_ready()
         agent = BusAgent(bus, "there").join()
-        news.put(ports)
+        news.put(port)
         if asks is None:
             taken = agent.mailbox.recv(LIMIT)
             news.put("taken")
@@ -942,7 +1082,7 @@ def _program(ports: list[int] | None, asks: str | None, news: Any) -> None:
 
 
 class TestAKilledProgram:
-    """A program that dies while a request is under way: who asked, or was asked, is told."""
+    """A program that dies, or falls silent: who has to do with it takes it for gone."""
 
     @pytest.fixture
     def start(self):
@@ -950,9 +1090,9 @@ class TestAKilledProgram:
         spawn = multiprocessing.get_context("spawn")
         started = []
 
-        def start(ports: list[int] | None, asks: str | None = None) -> tuple[Any, Any]:
+        def start(port: int | None, asks: str | None = None) -> tuple[Any, Any]:
             news = spawn.Queue()
-            process = spawn.Process(target=_program, args=(ports, asks, news), daemon=True)
+            process = spawn.Process(target=_program, args=(port, asks, news), daemon=True)
             started.append(process)
             process.start()
             return process, news
@@ -970,11 +1110,6 @@ class TestAKilledProgram:
             monkeypatch.setattr(config, "__init__", init)
 
     @staticmethod
-    def _ports(hub: ZMQCoordinatorBus) -> list[int]:
-        config = hub._config
-        return [config.router_port, config.pub_port, config.sub_port]
-
-    @staticmethod
     def _fails_once_killed(client: Client, process: Any, news: Any) -> None:
         """Ask agent "there", and kill ``process`` once it has the request: the ask fails by then."""
         with ThreadPoolExecutor(1) as pool:
@@ -990,7 +1125,7 @@ class TestAKilledProgram:
 
     @pytest.mark.parametrize("asker", ["hub", "other program"])
     def test_an_ask_of_its_agent_fails(self, lost_after, swarm, start, asker):
-        process, news = start(self._ports(swarm.hub))
+        process, news = start(_port(swarm.hub))
         news.get(timeout=LIMIT)
         bus = swarm.hub if asker == "hub" else swarm.programs[1]
 
@@ -998,7 +1133,8 @@ class TestAKilledProgram:
 
     def test_an_ask_over_the_hub_fails_if_it_is_the_hubs(self, lost_after, start, test_logger):
         process, news = start(None)
-        bus = ZMQWorkerBus(test_logger, worker_config(news.get(timeout=LIMIT)))
+        config = WorkerBusConfig(router_port=news.get(timeout=LIMIT))
+        bus = ZMQWorkerBus(test_logger, config)
         with Runtime(test_logger) as runtime:
             _started_services(runtime).spawn(bus).wait_ready()
 
@@ -1006,12 +1142,58 @@ class TestAKilledProgram:
 
     def test_the_request_of_its_agent_is_dropped(self, lost_after, swarm, start):
         agent = swarm.join(swarm.hub, "a")
-        process, _ = start(self._ports(swarm.hub), asks="a")
+        process, _ = start(_port(swarm.hub), asks="a")
         letter, _ = agent.mailbox.recv(LIMIT)
 
         process.kill()
 
         assert agent.mailbox.has_left(letter)
+
+    @pytest.fixture
+    def others(self, lost_after, swarm) -> set[tuple[Any, Any]]:
+        """The connections to the hub before a test starts a program."""
+        for i, program in enumerate(swarm.programs):
+            swarm.join(program, str(i))
+        return _connections(swarm.hub)
+
+    def test_the_hub_gives_up_its_connection_to_a_silent_one(self, others, swarm, start):
+        """As after a network failure that nobody was told of."""
+        process, news = start(_port(swarm.hub))
+        news.get(timeout=LIMIT)
+        assert len(_connections(swarm.hub) - others) == 1
+
+        os.kill(process.pid, signal.SIGSTOP)
+
+        send_until(lambda: None, holds(lambda: _connections(swarm.hub) == others))
+
+    def test_the_hub_gives_up_its_connection_to_one_that_reads_nothing(self, others, swarm):
+        """What it does not read would pile up in the hub's program."""
+        with _connected_stranger(swarm, b"stuck") as stuck:
+            stuck.send(RegisterRequest(agent_id="there"), None)
+            assert stuck.recv().success
+            assert len(_connections(swarm.hub) - others) == 1
+
+            send_until(
+                lambda: swarm.hub.publish("news", FeedbackRequest(message="hi")),
+                holds(lambda: _connections(swarm.hub) == others),
+            )
+
+    def test_a_program_gives_up_its_connection_to_a_silent_hub(
+        self, lost_after, start, test_logger
+    ):
+        """It connects again, which is how it gets through once the hub, or the network, is back."""
+        process, news = start(None)
+        port = news.get(timeout=LIMIT)
+        with Runtime(test_logger) as runtime:
+            bus = ZMQWorkerBus(test_logger, WorkerBusConfig(router_port=port))
+            _started_services(runtime).spawn(bus).wait_ready()
+            agent = BusAgent(bus, "a").join()
+            (connection,) = (ends for ends in _tcp_sockets() if ends[1] and ends[1][1] == port)
+
+            os.kill(process.pid, signal.SIGSTOP)
+
+            send_until(lambda: None, holds(lambda: connection not in _tcp_sockets()))
+            agent.leave()
 
 
 @pytest.mark.parametrize(
@@ -1190,7 +1372,7 @@ class TestStalledProgram:
         there, here = swarm.hub, swarm.programs[0]
         if stalled == "program":
             there, here = here, there
-        agent = swarm.join(here, "a")
+        agent, asker = swarm.join(here, "a"), swarm.join(there, "asker")
         ask = AskRequest(question="hi", stream=True)
 
         def chunks() -> Iterator[Response]:
@@ -1199,7 +1381,7 @@ class TestStalledProgram:
             yield AskResponse(id=ask.id, response="done")
 
         with ThreadPoolExecutor(1) as pool:
-            asked = pool.submit(lambda: list(there.client("asker").stream("a", ask, LIMIT)))
+            asked = pool.submit(lambda: list(asker.client.stream("a", ask, LIMIT)))
             letter, _ = agent.mailbox.recv(LIMIT)
             publish = here.publish if here is swarm.hub else agent.client.publish
             release = self._stall(there, publish)
@@ -1241,70 +1423,104 @@ class TestManyThreads:
         self._ask(swarm.join(swarm.programs[0], "asker").client, "echo")
 
 
+class TestNetworkSockets:
+    """The programs share one port of the hub's, and their agents need no socket of their own."""
+
+    @pytest.fixture
+    def connected(self, swarm) -> _Swarm:
+        """The swarm, once its programs are connected."""
+        for i, program in enumerate(swarm.programs):
+            swarm.join(program, f"first-{i}")
+        return swarm
+
+    def test_a_program_takes_one_connection(self, connected, test_logger):
+        before, port = _tcp_sockets(), _port(connected.hub)
+        with Runtime(test_logger) as runtime:
+            bus = ZMQWorkerBus(test_logger, WorkerBusConfig(router_port=port))
+            _started_services(runtime).spawn(bus).wait_ready()
+            agent = BusAgent(bus, "a").join()
+
+            added = _tcp_sockets() - before
+            agent.leave()
+
+        ends = {frozenset(end[1] for end in sock if end is not None) for sock in added}
+        assert len(added) == 2, "its end, and the hub's"
+        assert len(ends) == 1 and port in ends.pop()
+
+    @pytest.mark.parametrize("home", ["hub", "program"])
+    def test_a_thousand_agents_take_none(self, connected, serve, home):
+        bus = connected.hub if home == "hub" else connected.programs[0]
+        before = _tcp_sockets()
+
+        agents = [connected.join(bus, f"agent-{i}") for i in range(1000)]
+
+        assert _tcp_sockets() <= before
+        serve(agents[-1], _echo)
+        answer = (
+            connected.programs[1]
+            .client("asker")
+            .submit("agent-999", AskRequest(question="hi"), LIMIT)
+        )
+        assert answer.response == "hi"
+
+
+def test_a_bus_may_wait_for_a_silent_program_without_a_limit(test_logger, contexts):
+    def bind(port: int) -> None:
+        config = CoordinatorBusConfig(router_port=port, lost_after=math.inf)
+        ZMQCoordinatorBus(test_logger, config).bind()
+
+    bind_on_a_free_port(bind)
+
+    contexts[-1].destroy(linger=0)
+
+
 class TestFailedBind:
-    """A hub's bus whose bind fails leaves no port bound."""
+    """A hub's bus whose bind fails leaves nothing open."""
 
-    def test_ports_bound_before_the_failure_are_released(self, test_logger):
-        """Router and pub bind, sub finds its port taken: all three are free afterwards."""
-        # Hold all 3 ports to minimize the race window.
-        holders = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(3)]
-        for s in holders:
-            s.bind(("", 0))
-        ports = [s.getsockname()[1] for s in holders]
-
-        # Release ports 0/1 just before bind(); keep port 2 so SUB fails.
-        holders[0].close()
-        holders[1].close()
-        try:
+    def test_its_context_is_closed(self, test_logger, contexts):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as holder:
+            holder.bind(("", 0))
             with pytest.raises(zmq.ZMQError) as raised:
-                ZMQCoordinatorBus(test_logger, coordinator_config(ports)).bind()
-            assert raised.value.errno == errno.EADDRINUSE
-        finally:
-            holders[2].close()
+                _bound_bus(test_logger, holder.getsockname()[1])
 
-        # Verify all 3 ports are free: the bus released the ones it bound.
-        for port in ports:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            try:
-                s.bind(("", port))
-            finally:
-                s.close()
+        assert raised.value.errno == errno.EADDRINUSE
+        assert [context.closed for context in contexts] == [True]
 
 
-class TestStartOnFreePorts:
-    """Starting retries with fresh ports while a port is in use."""
+class TestBindOnAFreePort:
+    """Binding is retried with a fresh port while one is in use."""
 
-    def test_a_port_in_use_is_retried_with_fresh_ports(self):
-        calls: list[list[int]] = []
+    def test_a_port_in_use_is_retried_with_a_fresh_one(self):
+        calls: list[int] = []
 
-        def start(ports: list[int]) -> str:
-            calls.append(ports)
+        def bind(port: int) -> str:
+            calls.append(port)
             if len(calls) == 1:
                 raise zmq.ZMQError(errno.EADDRINUSE)
-            return "started"
+            return "bound"
 
-        assert start_on_free_ports(start) == "started"
+        assert bind_on_a_free_port(bind) == "bound"
         assert len(calls) == 2
 
     def test_another_error_is_not_retried(self):
-        calls: list[list[int]] = []
+        calls: list[int] = []
 
-        def start(ports: list[int]) -> str:
-            calls.append(ports)
+        def bind(port: int) -> str:
+            calls.append(port)
             raise zmq.ZMQError(errno.EACCES)
 
         with pytest.raises(zmq.ZMQError) as raised:
-            start_on_free_ports(start)
+            bind_on_a_free_port(bind)
         assert raised.value.errno == errno.EACCES
         assert len(calls) == 1
 
     def test_the_last_attempt_raises(self):
-        calls: list[list[int]] = []
+        calls: list[int] = []
 
-        def start(ports: list[int]) -> str:
-            calls.append(ports)
+        def bind(port: int) -> str:
+            calls.append(port)
             raise zmq.ZMQError(errno.EADDRINUSE)
 
         with pytest.raises(zmq.ZMQError):
-            start_on_free_ports(start, attempts=3)
+            bind_on_a_free_port(bind, attempts=3)
         assert len(calls) == 3

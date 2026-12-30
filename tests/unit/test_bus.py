@@ -13,6 +13,7 @@ from appinfra.runtime import Chan, StopSignal
 from llm_gent.bus.client import HUB, Client
 from llm_gent.bus.protocol import (
     MESSAGE_REGISTRY,
+    VERSION,
     AgentBusy,
     AgentStats,
     Envelope,
@@ -52,7 +53,7 @@ class TestEnvelope:
 
         assert restored.msg_type == "test"
         assert restored.payload == {"key": "value"}
-        assert restored.version == 1
+        assert restored.version == VERSION
 
     def test_source_and_target(self):
         """Envelope preserves source and target fields."""
@@ -92,9 +93,17 @@ class TestEnvelope:
         with pytest.raises(ValueError, match="unknown message type"):
             env.unwrap(MESSAGE_REGISTRY)
 
+    def test_unwrap_of_another_version_raises(self):
+        """Also of a type that is known: it may mean something else there."""
+        env = RegisterRequest(agent_id="a").to_envelope()
+        env.version = VERSION + 1
+
+        with pytest.raises(ValueError, match=f"version {VERSION + 1} .* not {VERSION}"):
+            env.unwrap(MESSAGE_REGISTRY)
+
 
 class TestMessages:
-    """Tests for v1 protocol messages."""
+    """Tests for the protocol's messages."""
 
     def test_request_has_id(self):
         """Requests get auto-generated IDs."""
@@ -299,21 +308,21 @@ class TestDiscover:
     def test_the_bus_gets_the_hubs_config(self, urlopen, url):
         """Fields it does not know are left out."""
         urlopen.body.return_value = (
-            b'{"coordinator_host": "10.0.1.5", "router_port": 1, "pub_port": 2, "sub_port": 3,'
+            b'{"coordinator_host": "10.0.1.5", "router_port": 1, "lost_after": 2.0,'
             b' "unknown_field": "ignored"}'
         )
 
         bus = ZMQWorkerBus.discover(MagicMock(), url)
 
         urlopen.assert_called_once_with("http://hub:8080/bus/config", timeout=5)
-        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2.0)
 
     def test_a_hub_that_names_no_host_is_the_one_asked(self, urlopen):
-        urlopen.body.return_value = b'{"router_port": 1, "pub_port": 2, "sub_port": 3}'
+        urlopen.body.return_value = b'{"router_port": 1, "lost_after": 2.0}'
 
         bus = ZMQWorkerBus.discover(MagicMock(), "http://10.0.1.5:8080")
 
-        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2.0)
 
     def test_an_unreachable_hub_is_a_connection_error(self, urlopen):
         urlopen.side_effect = OSError("refused")

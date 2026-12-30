@@ -17,7 +17,7 @@ from fastapi import APIRouter
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.traits.builtin.http import HTTPConfig, HTTPTrait
 
-from ._ports import serve_on_a_free_port, start_on_free_ports
+from ._ports import bind_on_a_free_port, serve_on_a_free_port
 from ._zmq import holds, send_until
 from .test_hub import _echo_config, _start_hub, _start_server
 
@@ -95,10 +95,10 @@ class TestServe:
         """A client of the server, whose hub has one agent, "a", which completes three cycles."""
         monkeypatch.setattr(ServeTool, "lg", test_logger)
         with contextlib.ExitStack() as started:  # stops what has started, also when a step fails
-            hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
+            hub, bus_port = bind_on_a_free_port(lambda p: _start_hub(test_logger, p))
             started.callback(hub.stop)
             hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"own_cycles": True}))
-            server, url = _start_server(ports)
+            server, url = _start_server(bus_port)
             started.callback(server.stop)
             stopped = threading.Event()
             with ThreadPoolExecutor(1) as pool, httpx.Client(base_url=url, timeout=10.0) as client:

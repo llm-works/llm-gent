@@ -193,6 +193,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `RelayResponse` are removed.
 - Breaking: join and leave notices go out on the topic `membership`, for other programs, no longer
   to every agent.
+- Breaking: the bus takes one port, `router_port`; `pub_port` and `sub_port` are removed from the
+  bus configs, `hub:` and `/bus/config`. The hub's topics go only to programs with an agent on the
+  bus.
+- Breaking: an agent cannot join a hub with another version of the bus's protocol, and
+  `to_envelope()` takes no `version`.
 - Breaking: `BusError`, `BusTimeoutError` and `BusConnectionError` are removed; nothing raised them.
 - Breaking: `HTTPServer` has an appinfra `inbox` in place of `request_queue` and `response_queue`:
   each request is answered by its key. The server's subprocess calls the `router_factory`, which

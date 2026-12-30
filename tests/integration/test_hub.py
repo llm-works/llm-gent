@@ -43,11 +43,15 @@ from llm_gent.bus.protocol import (
     AskRequest,
     AskResponse,
     HeartbeatResponse,
-    ShutdownNotice,
     ShutdownRequest,
     ShutdownResponse,
 )
-from llm_gent.bus.transport import HEARTBEAT, ZMQWorkerBus
+from llm_gent.bus.transport import (
+    HEARTBEAT,
+    CoordinatorBusConfig,
+    WorkerBusConfig,
+    ZMQWorkerBus,
+)
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.agent import AskStep, ChatAnswer, ExecutionResult, OnAskStep
 from llm_gent.core.platform import Factory as PlatformFactory
@@ -58,12 +62,7 @@ from llm_gent.runtime.link import RunStarted
 from llm_gent.runtime.server import AgentServerConfig
 from llm_gent.runtime.service import spawn_agent, stop_agent
 from tests.integration._agents import BusAgent, HandMailbox
-from tests.integration._ports import (
-    coordinator_config,
-    serve_on_a_free_port,
-    start_on_free_ports,
-    worker_config,
-)
+from tests.integration._ports import bind_on_a_free_port, serve_on_a_free_port
 from tests.integration._zmq import holds, send_until
 from tests.unit.test_runner import MockHandler
 
@@ -72,24 +71,24 @@ from tests.unit.test_runner import MockHandler
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
 
 
-def _start_hub(lg: Any, ports: list[int]) -> tuple[Hub, list[int]]:
-    """A started Hub bound to ``ports``; no shutdown grace (these tests run no agents)."""
+def _start_hub(lg: Any, bus_port: int) -> tuple[Hub, int]:
+    """A started Hub bound to ``bus_port``; no shutdown grace (these tests run no agents)."""
     hub_config = HubConfig(
-        bus=coordinator_config(ports),
+        bus=CoordinatorBusConfig(router_port=bus_port),
         health_check_interval=60.0,
         shutdown_grace_secs=0.0,
     )
     hub = Hub(lg, hub_config)
     hub.start()
-    return hub, ports
+    return hub, bus_port
 
 
-def _start_server(ports: list[int]) -> tuple[Server, str]:
-    """The server of ``llm-gent serve`` for a hub on ``ports``, serving at the URL returned."""
-    bus = dict(zip(("router_port", "pub_port", "sub_port"), ports, strict=True))
+def _start_server(bus_port: int) -> tuple[Server, str]:
+    """The server of ``llm-gent serve`` for a hub on ``bus_port``, serving at the URL returned."""
 
     def serve(port: int) -> tuple[Server, str]:
-        raw = {"server": {"host": "127.0.0.1", "port": port}, "hub": bus}
+        server_config = {"host": "127.0.0.1", "port": port}
+        raw = {"server": server_config, "hub": {"router_port": bus_port}}
         server = ServeTool()._build_server(AgentServerConfig.from_dict(raw))
         server.start_subprocess()
         return server, f"http://127.0.0.1:{port}"
@@ -98,15 +97,16 @@ def _start_server(ports: list[int]) -> tuple[Server, str]:
 
 
 @pytest.fixture
-def hub_on_ports(test_logger):
-    hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
-    yield hub, ports
+def hub_on_port(test_logger):
+    """A started hub, and its bus's port."""
+    hub, port = bind_on_a_free_port(lambda p: _start_hub(test_logger, p))
+    yield hub, port
     hub.stop()
 
 
 @pytest.fixture
-def hub(hub_on_ports):
-    return hub_on_ports[0]
+def hub(hub_on_port):
+    return hub_on_port[0]
 
 
 @pytest.fixture
@@ -117,21 +117,22 @@ def program_services(test_logger):
 
 
 @pytest.fixture
-def program(hub_on_ports, program_services, test_logger):
+def program(hub_on_port, program_services, test_logger):
     """That program's bus."""
-    bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
+    bus = ZMQWorkerBus(test_logger, WorkerBusConfig(router_port=hub_on_port[1]))
     program_services.spawn(bus).wait_ready()
     return bus
 
 
 @pytest.fixture
 def notices(hub, program):
-    """What the program is told of who joins and leaves, from now on."""
-    connected, got = threading.Event(), queue.Queue[Any]()
-    program.subscribe("connected", lambda _: connected.set())
+    """What the program is told of who joins and leaves, after an agent of its own has joined."""
+    got = queue.Queue[Any]()
     program.subscribe("membership", got.put)
-    send_until(lambda: hub.publish("connected", ShutdownNotice()), connected.wait)
-    return got
+    listener = BusAgent(program, "listener").join()
+    assert got.get(timeout=5.0).agent_id == "listener"
+    yield got
+    listener.leave()
 
 
 class TestAgentsOfAnotherProgram:
@@ -181,10 +182,10 @@ class TestAgentsOfAnotherProgram:
         send_until(lambda: agent.client.publish(HEARTBEAT, heartbeat), holds(updated))
 
     @pytest.fixture
-    def served_url(self, hub_on_ports, test_logger, monkeypatch):
+    def served_url(self, hub_on_port, test_logger, monkeypatch):
         """The URL of the HTTP server ``llm-gent serve`` runs for the hub."""
         monkeypatch.setattr(ServeTool, "lg", test_logger)
-        server, url = _start_server(hub_on_ports[1])
+        server, url = _start_server(hub_on_port[1])
         yield url
         server.stop()
 

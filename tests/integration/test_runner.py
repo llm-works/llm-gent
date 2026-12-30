@@ -27,7 +27,7 @@ from llm_saia import VerbResult
 
 from llm_gent.bus.delivery import Delivery, new_reply
 from llm_gent.bus.protocol import AskRequest, FeedbackRequest
-from llm_gent.bus.transport import ZMQWorkerBus
+from llm_gent.bus.transport import WorkerBusConfig, ZMQWorkerBus
 from llm_gent.core.traits.builtin.saia import OnIteration
 from llm_gent.mailbox import Client as MailboxClient
 from llm_gent.mailbox import Config as MailboxConfig
@@ -37,7 +37,7 @@ from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner
 
 from ..unit.test_runner import MockHandler, StubService, _managed
 from ..unit.test_sessions import _agent
-from ._ports import start_on_free_ports, worker_config
+from ._ports import bind_on_a_free_port
 from .test_hub import _start_hub
 
 
@@ -427,14 +427,15 @@ class TestAgentRunnerService:
     """External agents' runners, spawned on their program's Services, join and leave a real hub."""
 
     @pytest.fixture
-    def hub_on_ports(self, test_logger):
-        hub, ports = start_on_free_ports(lambda p: _start_hub(test_logger, p))
-        yield hub, ports
+    def hub_on_port(self, test_logger):
+        """A started hub, and its bus's port."""
+        hub, port = bind_on_a_free_port(lambda p: _start_hub(test_logger, p))
+        yield hub, port
         hub.stop()
 
     @pytest.fixture
-    def hub(self, hub_on_ports):
-        return hub_on_ports[0]
+    def hub(self, hub_on_port):
+        return hub_on_port[0]
 
     @pytest.fixture
     def services(self, test_logger):
@@ -442,9 +443,9 @@ class TestAgentRunnerService:
             yield Services.start(rt)
 
     @pytest.fixture
-    def bus(self, hub_on_ports, services, test_logger):
+    def bus(self, hub_on_port, services, test_logger):
         """The program's bus, on its Services."""
-        bus = ZMQWorkerBus(test_logger, worker_config(hub_on_ports[1]))
+        bus = ZMQWorkerBus(test_logger, WorkerBusConfig(router_port=hub_on_port[1]))
         services.spawn(bus)
         return bus
 

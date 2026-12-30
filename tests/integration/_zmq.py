@@ -3,10 +3,8 @@
 
 """Waiting for a ZMQ message to arrive.
 
-ZMQ signals neither a finished connect nor a subscription in place, and drops what is sent
-before: a PUB socket what no subscriber has joined for yet, a ROUTER what it routes to a peer
-that has not connected. A test sends until the message arrives; the deadline is the failure
-path, never the expected one.
+ZMQ signals neither a finished connect nor a lost connection. A test sends until the message
+arrives; the deadline is the failure path, never the expected one.
 """
 
 import time

@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Free TCP ports for tests that bind a coordinator bus.
+"""Free TCP ports for tests that bind a coordinator bus or start a web server.
 
 A port is found by binding port 0 and closing the socket, and the bus
 binds it afterwards. The port comes from the ephemeral range, so in
 between any outgoing connection on the machine can take it (under
 parallel test runs, often enough to fail a run). Starting retries with
-fresh ports when a bind finds its port in use.
+a fresh port when a bind finds its port in use.
 """
 
 import contextlib
@@ -19,32 +19,15 @@ from typing import TypeVar
 import zmq
 from appinfra.app.fastapi import StartError
 
-from llm_gent.bus.transport import CoordinatorBusConfig, WorkerBusConfig
-
 
 T = TypeVar("T")
 
 
-def worker_config(ports: list[int]) -> WorkerBusConfig:
-    """A :class:`WorkerBusConfig` connecting to a coordinator on ``ports``."""
-    return WorkerBusConfig(router_port=ports[0], pub_port=ports[1], sub_port=ports[2])
-
-
-def coordinator_config(ports: list[int]) -> CoordinatorBusConfig:
-    """A :class:`CoordinatorBusConfig` binding ``ports``."""
-    return CoordinatorBusConfig(router_port=ports[0], pub_port=ports[1], sub_port=ports[2])
-
-
-def free_ports(n: int) -> list[int]:
-    """``n`` distinct ports that were free a moment ago."""
-    socks = [socket.socket(socket.AF_INET, socket.SOCK_STREAM) for _ in range(n)]
-    try:
-        for s in socks:
-            s.bind(("", 0))
-        return [s.getsockname()[1] for s in socks]
-    finally:
-        for s in socks:
-            s.close()
+def free_port() -> int:
+    """A port that was free a moment ago."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        return s.getsockname()[1]
 
 
 def serve_on_a_free_port(serve: Callable[[int], T], attempts: int = 5) -> T:
@@ -55,23 +38,22 @@ def serve_on_a_free_port(serve: Callable[[int], T], attempts: int = 5) -> T:
     """
     for _ in range(attempts - 1):
         with contextlib.suppress(StartError):  # another program may have taken the port meanwhile
-            return serve(free_ports(1)[0])
-    return serve(free_ports(1)[0])
+            return serve(free_port())
+    return serve(free_port())
 
 
-def start_on_free_ports(start: Callable[[list[int]], T], attempts: int = 5) -> T:
-    """``start(ports)`` with three free ports, again with fresh ones while a port is taken.
+def bind_on_a_free_port(bind: Callable[[int], T], attempts: int = 5) -> T:
+    """``bind(port)``, which builds and starts a bus, again with a fresh port while one is taken.
 
-    ``start`` builds and starts what binds the ports; one whose bind fails
-    must leave nothing bound (as ``ZMQCoordinatorBus.bind`` does).
+    One whose bind fails must leave nothing bound (as ``ZMQCoordinatorBus.bind`` does).
 
     Raises:
-        zmq.ZMQError: Every attempt found a port in use (the last error),
-            or ``start`` failed otherwise.
+        zmq.ZMQError: Every attempt found its port in use (the last error),
+            or ``bind`` failed otherwise.
     """
     for attempt in range(attempts):
         try:
-            return start(free_ports(3))
+            return bind(free_port())
         except zmq.ZMQError as e:
             if e.errno != errno.EADDRINUSE or attempt == attempts - 1:
                 raise

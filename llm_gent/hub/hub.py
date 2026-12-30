@@ -561,14 +561,7 @@ class Hub(Asker):
         return ErrorResponse(id=req.id, acknowledged=True)
 
     def _handle_heartbeat_response(self, message: Message) -> None:
-        """Handle heartbeat response on pub/sub topic (agent responding to broadcast)."""
-        if isinstance(message, HeartbeatRequest):
-            self._lg.warning(
-                "received HeartbeatRequest on pub/sub (old protocol); "
-                "agent should send HeartbeatResponse instead",
-                extra={"agent_id": message.agent_id},
-            )
-            return
+        """Handle a heartbeat response on the heartbeat topic (agent responding to broadcast)."""
         if not isinstance(message, HeartbeatResponse):
             return
         self._registry.heartbeat(message.agent_id, message.stats)

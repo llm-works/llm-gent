@@ -148,8 +148,10 @@ gone. An agent that hangs is neither: who waits for it is told once it is stoppe
 
 A program shows that it is there by saying again and again that it has the request. After
 `lost_after` seconds without a word, who asked takes it for gone, or the hub between them. The hub
-drops the request of a program that it cannot reach for as long. Each program may have its own
-limit, 15 unless its bus config, or `hub.lost_after` for `llm-gent serve`, sets another.
+drops the request of a program that it cannot reach for as long. A connection that is silent for as
+long is given up, and the program connects again; a message that takes longer to transfer is lost.
+Each program may have its own limit, 15 unless its bus config, or `hub.lost_after` for
+`llm-gent serve`, sets another.
 
 A program outside the hub has a bus of its own, which its platform is given. There the `AgentRunner`
 puts an agent on the bus, so others can ask it, with a `BusTrait` or without; the trait is what lets
@@ -230,9 +232,8 @@ it back and returns the count of steps it produced.
 
 ```python
 from typing import Any
-from llm_gent import verb, Context
 from llm_gent.core import Role
-from llm_gent.flow import Factory, FlowRunner
+from llm_gent.flow import Context, Factory, FlowRunner, verb
 
 planner = Role(name="planner", backend="anthropic", model="claude-sonnet-4-20250514")
 worker = Role(name="worker", backend="anthropic", model="claude-sonnet-4-20250514")

@@ -10,7 +10,7 @@
 Usage:
     python -m llm_gent.examples.external_agent
 
-Requires a hub running (llm-gent serve) on the default bus ports. The program's
+Requires a hub running (llm-gent serve) on the default bus port. The program's
 one bus and each agent's runner are appinfra services on its own Services. A
 runner is ready once registered with the hub; it dispatches requests to
 EchoHandler, and unregisters once stopped, on Ctrl+C, SIGTERM or the hub's
