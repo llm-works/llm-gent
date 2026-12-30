@@ -160,6 +160,7 @@ class _Asked:
     reply: Callable[[Response, bool], Awaitable[bool]]
     gone: StopSignal
     lost_after: float
+    last: Response | None = None  # its last chunk, once that is on its way
     task: asyncio.Task[None] | None = None  # the one at work on it
 
 
@@ -327,10 +328,9 @@ class _Bus(AsyncService):
         After ``lost_after`` seconds its caller is taken for gone.
         """
         waited, backoff = 0.0, Backoff(self._lg, max_delay=asked.lost_after / _WORDS)
-        final = is_final(chunk)
+        if final := is_final(chunk):
+            asked.last = chunk
         while not await asked.reply(chunk, final):
-            if final:  # it is answered: the agent may leave now
-                self._done_with(asked)
             waited += (delay := backoff.next_delay())
             # The hub answers its own in turn: the others would wait, too
             if asked.call.to == HUB or waited > asked.lost_after:
@@ -377,19 +377,28 @@ class _Bus(AsyncService):
         return True  # one that has left does not miss it
 
     async def _fail(self, name: str, error: str) -> None:
-        """End each call to agent ``name`` with a failure."""
-        for asked in self._asked.pop(name, ()):
+        """End each call to agent ``name`` with a failure, or with its last chunk if it has one.
+
+        While the bus runs, one that has it is left alone: that chunk is on its way.
+        """
+        for asked in list(self._asked.get(name, ())):
+            if asked.last is not None and not self._ended.is_set():
+                continue
+            self._done_with(asked)
             if asked.task is not None:
                 asked.task.cancel()
-            await self._guarded(self._end(asked, asked.call.failure(error)))
+            await self._guarded(self._end(asked, asked.last or asked.call.failure(error)))
 
-    async def _end(self, asked: _Asked, failure: Response) -> None:
-        """Send a caller ``failure``; if its program is not connected, go on beside the others."""
-        if not await asked.reply(failure, True) and not self._ended.is_set():
-            self._start(asked, partial(self._reach, chunk=failure))
+    async def _end(self, asked: _Asked, last: Response) -> None:
+        """Send a caller its last chunk; if its program is not connected, go on beside the others.
+
+        Once the bus has ended, there is one attempt only.
+        """
+        if not await asked.reply(last, True) and not self._ended.is_set():
+            self._start(asked, partial(self._reach, chunk=last))
 
     def _done_with(self, asked: _Asked) -> None:
-        """Keep a call no longer: that its agent leaves does not end it any more."""
+        """Keep a call no longer; nothing if :meth:`_fail` has ended it."""
         to = asked.call.to
         if (calls := self._asked.get(to)) is not None:
             calls.discard(asked)

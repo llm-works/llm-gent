@@ -1096,6 +1096,16 @@ class TestACallerNotConnected:
             assert asked.result(LIMIT).error == "agent a has left the bus"
         assert misses.qsize() == 2
 
+    def test_it_is_told_why_its_request_was_not_passed_on(self, swarm, asker, cut_off, monkeypatch):
+        misses = cut_off(Response, lambda count: count < 2)
+        swarm.join(swarm.hub, "a")
+        monkeypatch.setattr(swarm.hub, "_chunks", MagicMock(side_effect=ValueError("oops")))
+
+        failed = asker.submit("a", AskRequest(question="hi"), LIMIT)
+
+        assert failed.error == "request to a failed: oops"
+        assert misses.qsize() == 2
+
     def test_it_gets_the_answer_of_an_agent_that_has_left_since(self, swarm, asker, cut_off):
         """The answer was there first: that the agent leaves does not take it back."""
         left = threading.Event()
@@ -1111,6 +1121,33 @@ class TestACallerNotConnected:
             left.set()
 
             assert asked.result(LIMIT) == AskResponse(id=ask.id, response="hi")
+
+    def test_it_gets_its_answer_as_the_hubs_bus_stops(self, swarm, asker, cut_off):
+        """The bus makes a last attempt then."""
+        misses = cut_off(AskResponse, lambda _: not swarm.hub._ended.is_set())
+        agent, ask = swarm.join(swarm.hub, "a"), AskRequest(question="hi")
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(asker.submit, "a", ask, LIMIT)
+            letter, request = agent.mailbox.recv(LIMIT)
+            _answer(agent, letter, _echo(request))
+            misses.get(timeout=LIMIT)
+
+            swarm.services.remove(swarm.hub.name).join()
+
+            assert asked.result(LIMIT) == AskResponse(id=ask.id, response="hi")
+
+    def test_it_is_told_that_the_agent_had_left_as_the_hubs_bus_stops(self, swarm, asker, cut_off):
+        misses = cut_off(Response, lambda _: not swarm.hub._ended.is_set())
+        agent = swarm.join(swarm.hub, "a")
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(asker.submit, "a", AskRequest(question="hi"), LIMIT)
+            agent.mailbox.recv(LIMIT)
+            agent.leave()
+            misses.get(timeout=LIMIT)
+
+            swarm.services.remove(swarm.hub.name).join()
+
+            assert asked.result(LIMIT).error == "agent a has left the bus"
 
 
 class TestStalledProgram:
