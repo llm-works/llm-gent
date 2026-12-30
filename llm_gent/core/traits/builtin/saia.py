@@ -274,16 +274,13 @@ class SAIATrait(BaseTrait):
         )
 
     def to_execution_result(self, saia_result: TaskResult) -> ExecutionResult:
-        """Convert SAIA TaskResult to ExecutionResult.
-
-        Args:
-            saia_result: Result from SAIA execution.
-
-        Returns:
-            ExecutionResult with converted fields.
-        """
+        """The result of a task SAIA ran; no success if its last reply was cut off."""
+        cut_off = any(
+            not step.tools and step.llm_call.finish_reason in _CUT_OFF
+            for step in saia_result.trace.steps[-1:]
+        )
         return ExecutionResult(
-            success=saia_result.completed,
+            success=saia_result.completed and not cut_off,
             content=saia_result.output,
             iterations=saia_result.iterations,
             tokens_used=saia_result.score.total_tokens if saia_result.score else 0,

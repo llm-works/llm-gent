@@ -54,13 +54,13 @@ class FunctionTool(BaseTool):
 
 def _schema(name: str, function: Callable[..., Any]) -> dict[str, Any]:
     """The JSON schema of the function's arguments, an object with their names."""
-    kinds = {p.kind for p in inspect.signature(function).parameters.values()}
-    if not kinds <= {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}:
-        raise ValueError(
-            f"{name} cannot be a tool: a model names its arguments, so it cannot give "
-            "*args, **kwargs or positional-only ones"
-        )
     try:
+        kinds = {p.kind for p in inspect.signature(function).parameters.values()}
+        if not kinds <= {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}:
+            raise ValueError(
+                f"{name} cannot be a tool: a model names its arguments, so it cannot give "
+                "*args, **kwargs or positional-only ones"
+            )
         # pydantic takes functions here, which its type hints do not say
         return TypeAdapter(function).json_schema()  # type: ignore[arg-type]
     except (PydanticUserError, NameError) as e:  # the latter for a type hint that is not found

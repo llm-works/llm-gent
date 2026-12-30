@@ -201,6 +201,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A task whose last reply was cut off at the model's output limit is no success; before, a second
+  model call could take the partial text for finished.
 - Several threads asking over the bus at once could lose replies or crash the process in libzmq
   ("Assertion failed").
 - `Hub.ask`, `ask_stream` and `feedback` reach agents of programs outside the hub; before, they

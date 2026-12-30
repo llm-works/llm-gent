@@ -3,6 +3,7 @@
 
 """A plain function as a tool: what its model is told about it, and what a call returns."""
 
+import sys
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal
@@ -85,6 +86,15 @@ class TestDescription:
 
     def test_one_with_a_type_hint_that_is_not_found_is_refused(self) -> None:
         def pay(amount: "Amount") -> str:  # type: ignore[name-defined]  # noqa: F821
+            """Pay an amount."""
+            return "paid"
+
+        with pytest.raises(ValueError, match="pay .*'Amount'"):
+            FunctionTool(pay)
+
+    @pytest.mark.skipif(sys.version_info < (3, 14), reason="Python refuses the def before 3.14")
+    def test_one_with_an_unquoted_type_hint_that_is_not_found_is_refused(self) -> None:
+        def pay(amount: Amount) -> str:  # type: ignore[name-defined]  # noqa: F821
             """Pay an amount."""
             return "paid"
 

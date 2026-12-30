@@ -143,6 +143,17 @@ class TestAnswers:
 
         assert (answer.success, answer.content, len(model.requests)) == (False, "It is", 1)
 
+    def test_a_task_cut_off_at_the_models_output_limit_is_no_success(self) -> None:
+        """Not even when SAIA's second model call takes the text for finished."""
+        finished = {"category": "completed", "confidence": 1.0, "reason": "an answer"}
+        cut_off = ChatResponse(content="It is", finish_reason="length")
+        model = _Model(cut_off, _says(json.dumps(finished)))
+
+        with _agent(model, look_up, default_prompt="What is it?") as agent:
+            result = agent.run_once()
+
+        assert (result.success, result.content, len(model.requests)) == (False, "It is", 2)
+
     def test_after_an_ask_without_an_answer_the_session_holds_the_question_alone(self) -> None:
         model = _Model(*[_says("")] * 4, _says("It is 42."))
 
