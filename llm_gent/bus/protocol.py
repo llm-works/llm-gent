@@ -374,9 +374,10 @@ class AgentLeft(Message):
 
 
 class RequestReceived(Response):
-    """The agent has the request, waiting or worked on; its program goes on to say so.
+    """The agent's program has the request; it goes on to say so until the agent answers.
 
-    That program is there, then: who hears nothing for ``lost_after`` seconds gives the request up.
+    The agent may still turn it down as busy. Who hears nothing for ``lost_after`` seconds takes
+    that program for gone, and gives the request up.
     """
 
     message_type: ClassVar[str] = "request_received"

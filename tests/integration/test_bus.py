@@ -1045,27 +1045,72 @@ def test_an_answer_may_take_longer_than_a_lost_program_is_waited_for(
         assert asked.result(LIMIT) == AskResponse(id=ask.id, response="hi")
 
 
-@pytest.mark.parametrize("missed", [RequestReceived, AskResponse])
-def test_a_caller_not_connected_for_a_moment_gets_its_answer(swarm, serve, missed, monkeypatch):
-    """What could not be sent to its program is sent again."""
-    hub, asker, misses = swarm.hub, swarm.programs[0], []
-    monkeypatch.setattr(asker, "_lost_after", 1.0)
-    sent = hub._sent
+class TestACallerNotConnected:
+    """What could not be sent to a caller's program for a moment is sent again."""
 
-    async def not_at_first(peer: bytes, envelope: Envelope) -> bool:
-        if envelope.msg_type == missed.message_type and len(misses) < 2:
-            misses.append(envelope)
-            return False
-        return await sent(peer, envelope)
+    @pytest.fixture
+    def asker(self, swarm, monkeypatch) -> Client:
+        """An agent of another program than the hub's, which takes one for gone after a second."""
+        monkeypatch.setattr(swarm.programs[0], "_lost_after", 1.0)
+        return swarm.programs[0].client("asker")
 
-    monkeypatch.setattr(hub, "_sent", not_at_first)
-    serve(swarm.join(hub, "a"), _echo)
+    @pytest.fixture
+    def cut_off(self, swarm, monkeypatch):
+        """Keeps the hub from sending messages of a type while it is told so; those it missed."""
+        sent = swarm.hub._sent
 
-    ask = AskRequest(question="hi")
-    answer = asker.client("asker").submit("a", ask, LIMIT)
+        def cut_off(missed: type[Message], away: Callable[[int], bool]) -> queue.Queue[Envelope]:
+            misses: queue.Queue[Envelope] = queue.Queue()
 
-    assert answer == AskResponse(id=ask.id, response="hi")
-    assert len(misses) == 2
+            async def _sent(peer: bytes, envelope: Envelope) -> bool:
+                if envelope.msg_type == missed.message_type and away(misses.qsize()):
+                    misses.put(envelope)
+                    return False
+                return await sent(peer, envelope)
+
+            monkeypatch.setattr(swarm.hub, "_sent", _sent)
+            return misses
+
+        return cut_off
+
+    @pytest.mark.parametrize("missed", [RequestReceived, AskResponse])
+    def test_it_gets_its_answer(self, swarm, serve, asker, cut_off, missed):
+        misses = cut_off(missed, lambda count: count < 2)
+        serve(swarm.join(swarm.hub, "a"), _echo)
+
+        ask = AskRequest(question="hi")
+        answer = asker.submit("a", ask, LIMIT)
+
+        assert answer == AskResponse(id=ask.id, response="hi")
+        assert misses.qsize() == 2
+
+    def test_it_is_told_that_the_agent_has_left(self, swarm, asker, cut_off):
+        misses = cut_off(Response, lambda count: count < 2)
+        agent = swarm.join(swarm.hub, "a")
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(asker.submit, "a", AskRequest(question="hi"), LIMIT)
+            agent.mailbox.recv(LIMIT)
+
+            agent.leave()
+
+            assert asked.result(LIMIT).error == "agent a has left the bus"
+        assert misses.qsize() == 2
+
+    def test_it_gets_the_answer_of_an_agent_that_has_left_since(self, swarm, asker, cut_off):
+        """The answer was there first: that the agent leaves does not take it back."""
+        left = threading.Event()
+        misses = cut_off(AskResponse, lambda _: not left.is_set())
+        agent, ask = swarm.join(swarm.hub, "a"), AskRequest(question="hi")
+        with ThreadPoolExecutor(1) as pool:
+            asked = pool.submit(asker.submit, "a", ask, LIMIT)
+            letter, request = agent.mailbox.recv(LIMIT)
+            _answer(agent, letter, _echo(request))
+            misses.get(timeout=LIMIT)
+
+            agent.leave()
+            left.set()
+
+            assert asked.result(LIMIT) == AskResponse(id=ask.id, response="hi")
 
 
 class TestStalledProgram:

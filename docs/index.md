@@ -110,7 +110,7 @@ in the mailbox. Two agents that ask each other at the same time wait for each ot
 `timeout` for good. The wait ends with a `RuntimeError` once the agent has stopped or its program is
 gone. An agent that hangs is neither: who waits for it is told once it is stopped.
 
-A program shows that it is there by saying again and again that its agent has the request. After
+A program shows that it is there by saying again and again that it has the request. After
 `lost_after` seconds without a word, who asked takes it for gone, or the hub between them. The hub
 drops the request of a program that it cannot reach for as long. Each program may have its own
 limit, 15 unless its bus config, or `hub.lost_after` for `llm-gent serve`, sets another.

@@ -299,7 +299,7 @@ class _Bus(AsyncService):
         except Exception as e:
             self._lg.warning("request not passed on", extra={"to": to, "exception": e})
             failure = asked.call.failure(f"request to {to} failed: {e}")
-            await self._guarded(asked.reply(failure, True))
+            await self._guarded(self._reach(asked, failure))
 
     async def _pass_on(self, asked: _Asked) -> None:
         """Have the agent a call is for answer it."""
@@ -327,7 +327,10 @@ class _Bus(AsyncService):
         After ``lost_after`` seconds its caller is taken for gone.
         """
         waited, backoff = 0.0, Backoff(self._lg, max_delay=asked.lost_after / _WORDS)
-        while not await asked.reply(chunk, is_final(chunk)):
+        final = is_final(chunk)
+        while not await asked.reply(chunk, final):
+            if final:  # it is answered: the agent may leave now
+                self._done_with(asked)
             waited += (delay := backoff.next_delay())
             # The hub answers its own in turn: the others would wait, too
             if asked.call.to == HUB or waited > asked.lost_after:
@@ -378,10 +381,15 @@ class _Bus(AsyncService):
         for asked in self._asked.pop(name, ()):
             if asked.task is not None:
                 asked.task.cancel()
-            await self._guarded(asked.reply(asked.call.failure(error), True))
+            await self._guarded(self._end(asked, asked.call.failure(error)))
+
+    async def _end(self, asked: _Asked, failure: Response) -> None:
+        """Send a caller ``failure``; if its program is not connected, go on beside the others."""
+        if not await asked.reply(failure, True) and not self._ended.is_set():
+            self._start(asked, partial(self._reach, chunk=failure))
 
     def _done_with(self, asked: _Asked) -> None:
-        """Keep a call no longer; nothing if :meth:`_fail` has ended it."""
+        """Keep a call no longer: that its agent leaves does not end it any more."""
         to = asked.call.to
         if (calls := self._asked.get(to)) is not None:
             calls.discard(asked)
@@ -577,8 +585,8 @@ def _envelope(call: Call, message: Message, asked_with: str) -> Envelope:
 async def _from_agent(agent: Join, asked: _Asked) -> AsyncGenerator[Response]:
     """The reply of an agent of this program, a failure if it cannot be asked, or is busy.
 
-    It says once that the agent has the request, and is never silent for so long that its caller
-    would give it up.
+    It says that the request is here once the agent has accepted it, and whenever its caller would
+    otherwise hear nothing for so long as to give it up.
     """
     call, reply, final = asked.call, new_reply(), False
     interval = asked.lost_after / _WORDS
