@@ -5,6 +5,7 @@
 
 import contextlib
 import errno
+import math
 import multiprocessing
 import queue
 import socket
@@ -1095,6 +1096,21 @@ class TestACallerNotConnected:
 
             assert asked.result(LIMIT).error == "agent a has left the bus"
         assert misses.qsize() == 2
+
+    def test_it_is_not_given_up_before_its_time(self, swarm, stranger, cut_off, monkeypatch):
+        """A delay that would go past that ends with it, and one more attempt follows."""
+        monkeypatch.setattr(swarm.hub, "_lost_after", 0.2)
+        monkeypatch.setattr(Backoff, "next_delay", lambda _: math.inf)
+        misses = cut_off(AskResponse, lambda count: count < 1)
+        agent = swarm.join(swarm.hub, "a")
+        stranger.send(AskRequest(id="1", question="hi"), "a")
+        letter, request = agent.mailbox.recv(LIMIT)
+
+        _answer(agent, letter, _echo(request))
+
+        replies = iter(stranger.recv, None)
+        assert next(r for r in replies if isinstance(r, AskResponse)).response == "hi"
+        assert misses.qsize() == 1
 
     def test_it_is_told_why_its_request_was_not_passed_on(self, swarm, asker, cut_off, monkeypatch):
         misses = cut_off(Response, lambda count: count < 2)

@@ -327,15 +327,17 @@ class _Bus(AsyncService):
 
         After ``lost_after`` seconds its caller is taken for gone.
         """
-        waited, backoff = 0.0, Backoff(self._lg, max_delay=asked.lost_after / _WORDS)
+        now = asyncio.get_running_loop().time
+        lost_at = now() + asked.lost_after
+        backoff = Backoff(self._lg, max_delay=asked.lost_after / _WORDS)
         if final := is_final(chunk):
             asked.last = chunk
         while not await asked.reply(chunk, final):
-            waited += (delay := backoff.next_delay())
+            left = lost_at - now()
             # The hub answers its own in turn: the others would wait, too
-            if asked.call.to == HUB or waited > asked.lost_after:
+            if asked.call.to == HUB or left <= 0:
                 asked.gone.set()
-            if await asked.gone.stopped(delay):
+            if await asked.gone.stopped(min(backoff.next_delay(), left)):
                 return
 
     def _chunks(self, asked: _Asked) -> AsyncGenerator[Response]:
