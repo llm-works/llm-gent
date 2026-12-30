@@ -101,6 +101,7 @@ class Agent:
         self._started = False
         self._cycles = Latest(0)
         self._cycle_listeners: list[Callable[[int], None]] = []
+        self._stop_listeners: list[Callable[[], None]] = []
 
     @property
     def name(self) -> str:
@@ -125,6 +126,10 @@ class Agent:
     def on_cycle(self, listener: Callable[[int], None]) -> None:
         """Call ``listener`` with the count as each cycle is completed, on the cycle's thread."""
         self._cycle_listeners.append(listener)
+
+    def on_stop(self, listener: Callable[[], None]) -> None:
+        """Call ``listener`` each time the agent has stopped, on the thread that stopped it."""
+        self._stop_listeners.append(listener)
 
     def _count_cycle(self) -> None:
         """Count a completed cycle: a runnable subclass calls it as it completes one."""
@@ -458,6 +463,7 @@ class Agent:
 
         Its own traits stop last-added first, then its bindings: a trait that
         used a binding when it started stops while that binding still runs.
+        The stop listeners are called last.
         """
         for held in reversed(self._held()):
             try:
@@ -472,6 +478,8 @@ class Agent:
                     extra={"trait": type(held).__name__, "exception": e},
                 )
         self._started = False
+        for listener in self._stop_listeners:
+            listener()
 
     # =========================================================================
     # Configuration Helpers

@@ -43,10 +43,12 @@ with AgentFactory(llm="http://localhost:8000/v1") as factory:
 ```
 
 The factory owns what its agents run on. At the end of the `with` block, or on `close()`, it stops
-the agents `create()` made and closes the connection to the model. `llm` is the address of an
+the agents `create()` made and closes the connection to the model. An agent no longer needed can be
+stopped before, with `agent.stop()`; the factory then lets go of it. `llm` is the address of an
 OpenAI-compatible server or llm-infer's settings for one (`base_url`, `model`, `api_key`, ...).
 `tools` takes tools and plain functions, whose docstring and type hints tell the model how to use
-them.
+them. An ask may take 50 model calls, or `max_iterations`; one that is cut short has `success`
+False.
 
 Agents that need more than a model share a platform, which holds the model router, memory and the
 bus, and stays with the program that made it. There an agent can also be built from a config, as

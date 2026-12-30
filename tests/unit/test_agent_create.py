@@ -3,7 +3,10 @@
 
 """AgentFactory(llm=...) and create(): a ready agent in one call, closed with its factory."""
 
-from collections.abc import Iterator
+import gc
+import weakref
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -11,6 +14,7 @@ import pytest
 from appinfra import DotDict
 from llm_infer.client import ChatRequest, ChatResponse
 from llm_infer.client import Factory as LLMInferFactory
+from llm_infer.schemas.openai import FunctionCall, ToolCall
 
 from llm_gent import AgentFactory, FileReadTool, MemoryTrait, PlatformFactory
 from llm_gent.core.errors import ConfigError
@@ -40,15 +44,35 @@ def requests() -> list[ChatRequest]:
 @pytest.fixture
 def platform(requests: list[ChatRequest]) -> Iterator[Platform]:
     """A platform on a scripted model that says hello."""
+    with _platform(requests, calls=0) as platform:
+        yield platform
 
-    def hello(request: ChatRequest) -> ChatResponse:
+
+@contextmanager
+def _platform(requests: list[ChatRequest], *, calls: int) -> Iterator[Platform]:
+    """A platform on a scripted model that calls ``try_again`` so many times, then says hello."""
+
+    def reply(request: ChatRequest) -> ChatResponse:
         requests.append(request)
-        return ChatResponse(content="Hello!")
+        if len(requests) > calls:
+            return ChatResponse(content="Hello!")
+        call = ToolCall(id="call", function=FunctionCall(name="try_again", arguments="{}"))
+        return ChatResponse(content="", tool_calls=[call])
 
     lg = make_test_logger()
-    client = LLMInferFactory(lg).scripted(hello)
+    client = LLMInferFactory(lg).scripted(reply)
     with PlatformFactory(lg).with_llm(client).from_config({}) as platform:
         yield platform
+
+
+async def try_again() -> str:
+    """Try again."""
+    return "not yet"
+
+
+async def _inline(function: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """``asyncio.to_thread`` without the thread."""
+    return function(*args, **kwargs)
 
 
 class TestCreate:
@@ -94,7 +118,49 @@ class TestCreate:
         ):
             factory.create()
 
-        assert factory._agents == []
+        assert not factory._agents
+
+    @pytest.mark.parametrize(
+        ("limit", "model_calls", "answered"),
+        [({}, 50, False), ({"max_iterations": 3}, 3, False), ({"max_iterations": 0}, 61, True)],
+        ids=["default", "given", "none"],
+    )
+    def test_an_ask_ends_at_its_limit_of_model_calls(
+        self, requests: list[ChatRequest], limit: dict[str, int], model_calls: int, answered: bool
+    ) -> None:
+        with (
+            patch("asyncio.to_thread", _inline),
+            _platform(requests, calls=60) as platform,
+            AgentFactory(platform) as factory,
+        ):
+            answer = factory.create(tools=[try_again], **limit).ask("Go.")
+
+        assert (len(requests), answer.success) == (model_calls, answered)
+
+
+class TestStop:
+    """A stopped agent is let go of, so a program can make them as it needs them."""
+
+    def test_the_factory_does_not_hold_it(self, platform: Platform) -> None:
+        with AgentFactory(platform) as factory:
+            agent = factory.create()
+            agent.ask("Say hello.")
+            held = weakref.ref(agent)
+
+            agent.stop()
+            del agent
+            gc.collect()
+
+            assert held() is None
+
+    def test_the_others_run_on(self, platform: Platform) -> None:
+        with AgentFactory(platform) as factory:
+            first, second = factory.create(name="a"), factory.create(name="b")
+
+            first.stop()
+
+            assert second.ask("Say hello.").content == "Hello!"
+            assert list(factory._agents) == [second]
 
 
 class TestClose:

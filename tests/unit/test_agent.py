@@ -714,6 +714,22 @@ class TestAgentExecution:
 
         assert told == [("first", 1), ("second", 1), ("first", 2), ("second", 2)]
 
+    def test_each_listener_is_told_once_the_agent_has_stopped(self, mock_logger):
+        from llm_gent.agents.default import ChatAgent
+
+        config = DotDict(identity={"name": "test"})
+        agent = ChatAgent(mock_logger, make_platform(mock_logger), config, session_storage=None)
+        told = []
+        agent.on_stop(lambda: told.append(("first", agent._started)))
+        agent.on_stop(lambda: told.append(("second", agent._started)))
+        agent.start()
+        assert told == []
+
+        agent.stop()
+        agent.stop()
+
+        assert told == [("first", False), ("second", False)]
+
     def test_run_once_returns_result(self, agent_with_saia, mock_saia_trait):
         from llm_saia import TaskResult
 

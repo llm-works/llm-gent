@@ -85,7 +85,7 @@ class Factory(BaseFactory):
         super().__init__(platform)
         self._backend: Backend | None = None
         self._session_storage = _session_storage(platform)
-        self._agents: list[ChatAgent] = []
+        self._agents: dict[ChatAgent, None] = {}  # those create() made that run, oldest first
 
     def __enter__(self) -> Self:
         """The factory, closed at the end of the block."""
@@ -97,12 +97,12 @@ class Factory(BaseFactory):
 
     def close(self) -> None:
         """Stop the agents :meth:`create` made, last first, then close what the factory opened."""
-        agents, self._agents = self._agents[::-1], []
-        for agent in agents:
+        for agent in list(self._agents)[::-1]:
             try:
                 agent.stop()
             except Exception as e:
                 self._lg.warning("agent stop failed", extra={"agent": agent.name, "exception": e})
+            self._agents.pop(agent, None)  # it is still there if its stop failed
         opened, self._opened = self._opened, []
         close_resources(self._lg, opened)
 
@@ -112,14 +112,17 @@ class Factory(BaseFactory):
         *,
         name: str = "",
         tools: Sequence[Tool | Callable[..., Any]] = (),
+        max_iterations: int = 50,
     ) -> ChatAgent:
-        """An agent ready to ask, which runs until the factory closes.
+        """An agent ready to ask, which runs until it is stopped or the factory closes.
 
         Args:
             prompt: What the agent is and does: its system prompt.
             name: Its name; on a platform with memory, what its memory and sessions are kept under.
             tools: What it can use, next to the factory's ``default_tools``: tools, or functions
                 with a docstring and type hints (:class:`~llm_gent.FunctionTool`).
+            max_iterations: The model calls one ask may take; 0 for no limit. An answer cut short
+                by it has ``success`` False.
 
         Raises:
             ConfigError: No name on a platform with memory.
@@ -128,11 +131,17 @@ class Factory(BaseFactory):
             raise ConfigError(
                 "an agent on a platform with memory needs a name: it is kept under it"
             )
-        config = {"identity": {"name": name or "agent"}, "directive": prompt, "chat": {}}
+        config = {
+            "identity": {"name": name or "agent"},
+            "directive": prompt,
+            "chat": {},
+            "max_iterations": max_iterations,
+        }
         agent = cast(ChatAgent, self.from_config(config))  # the chat section makes it one
         _add_tools(agent, tools)
         agent.start()
-        self._agents.append(agent)
+        self._agents[agent] = None
+        agent.on_stop(functools.partial(self._agents.pop, agent, None))
         return agent
 
     def _new_agent(self, agent_class: type[CoreAgent], config: DotDict) -> CoreAgent:

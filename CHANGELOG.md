@@ -32,7 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   one by one; `announce()` writes to many.
 - `AgentFactory(llm="http://localhost:8000/v1")` needs no platform: it opens its own, and closes it
   with its agents at the end of a `with` block. `create(prompt, name=, tools=[...])` returns an
-  agent that is ready to ask.
+  agent that is ready to ask, for at most `max_iterations` (50) model calls each time.
+- `Agent.on_stop()` has a function called each time the agent has stopped.
 - `FunctionTool`: a function with a docstring and type hints as a tool; `create(tools=)` takes
   functions as they are.
 - `agent.session()` opens a conversation to ask in, `agent.session(id)` reopens a saved one.
