@@ -53,8 +53,8 @@ An agent is not a level of the tree: it supplies a run's identity and platform.
 
 Factories build; the platform they produce is passed around and builds nothing but one SAIA per
 role. A class is named without its package's name inside the package (`platform.Factory`,
-`agent.Factory`, `traits.Factory`); flat namespaces such as the top-level package export it with
-the prefix (`PlatformFactory`, `AgentFactory`, `TraitFactory`). `Platform` is exported by
+`agents.default.Factory`, `traits.Factory`); flat namespaces such as the top-level package export
+it with the prefix (`PlatformFactory`, `AgentFactory`, `TraitFactory`). `Platform` is exported by
 `llm_gent.core` and `llm_gent`.
 
 | Object | Role |
@@ -62,16 +62,17 @@ the prefix (`PlatformFactory`, `AgentFactory`, `TraitFactory`). `Platform` is ex
 | platform `Factory(lg).from_config(config)` | Builds the shared clients, the trait factory (through `TraitFactory`) and the tool factory, and injects them into a `Platform` with ownership, with an empty trait registry and the `SAIAFactory` given by `with_saia_factory()`. Reads the platform `Config`. |
 | `Platform` | Passed to agents and runners. Holds references, builds one SAIA per role on first use, and closes what it owns on `close()` or at the end of a `with` or `async with` block. Its constructor takes every part, so code with parts of its own builds one without the factory. |
 | `TraitFactory` | Builds traits from injected clients; holds no reference to the platform. |
-| `AgentFactory(platform)` | Builds agents that reference the platform. Subclassed per agent type (`agent_class`, `required_traits`, `default_tools`). |
+| `AgentFactory(platform)` | Builds agents that reference the platform: `create(prompt, name=, tools=)` one that is ready to ask, `from_config(config)` one its caller starts and stops. Stops the agents it created on `close()` or at the end of a `with` block. Subclassed per agent type (`agent_class`, `required_traits`, `default_tools`). The top-level export of `agents.default.Factory`; `agent.Factory` is its base, for agents without a model of their own. |
 | flow `Factory(lg)` | Builds flows: structure only (state factory, flow class, declared resources). |
 | `FlowRunner(lg, platform=, store=)` | Executes flows. Holds what its runs share: the platform and the checkpoint store. `start()` takes one run's inputs and returns the run. |
 
 A platform requires its factories, not instances: its trait registry may be empty, and a SAIA
 factory builds nothing until a step asks for a role.
 
-`AgentFactory` does not build the platform: several agent types share one worker, and the
+`AgentFactory(platform)` does not own the platform: several agent types share one worker, and the
 platform's lifecycle belongs to the worker. Factories build clients and inject them; a receiver
-closes only what it is told it owns.
+closes only what it is told it owns. A program that needs nothing but a model has no platform to
+share: `AgentFactory(llm=url)` opens one of its own and closes it with its agents.
 
 Models are wired in two ways:
 
@@ -131,8 +132,9 @@ the run's snapshot at the call's path and continued from there on resume. A conv
 continues across steps is kept in the run's state, so it is checkpointed with the run.
 
 An agent's own chats are its sessions. A session is one conversation under an id the agent
-issues: `agent.ask(question)` opens one, and `agent.ask(question, session=id)` continues it; an
-id the agent did not issue is refused. An agent holds any number of sessions, none of them
+issues: `answer = agent.ask(question)` opens one, `answer.session.ask(question)` continues it, and
+`agent.session(id)` reopens it; an id the agent did not issue is refused. Over the bus and HTTP
+only the id travels. An agent holds any number of sessions, none of them
 special; asks in one session run one at a time, asks in different sessions side by side. With a
 memory database, sessions persist in kelt's session storage under the agent's `context_key`,
 name and the session id, so an id is valid only at the agent that issued it, and an idle session
@@ -366,9 +368,9 @@ running one worker process per core.
 Without Flow:
 
 ```python
-async with PlatformFactory(lg).from_config({}) as platform:
-    agent = AgentFactory(platform).create("hello", directive="You are a concise assistant.")
-    print(await agent.ask("Say hello."))
+with AgentFactory(llm="http://localhost:8000/v1") as factory:
+    agent = factory.create("You are a concise assistant.")
+    print(agent.ask("Say hello.").content)
 ```
 
 With Flow:

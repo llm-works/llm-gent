@@ -8,8 +8,8 @@ from .chat import AskStep, Chat, OnAskStep
 from .factory import Factory
 from .identity import Identity
 from .runnable import RunnableAgent
-from .session import Session, SessionConfig, Sessions
-from .types import ExecutionResult
+from .session import LiveSession, SessionConfig, Sessions
+from .types import ExecutionResult, Session
 
 
 __all__ = [
@@ -20,6 +20,7 @@ __all__ = [
     "OnAskStep",
     "ExecutionResult",
     "Identity",
+    "LiveSession",
     "RunnableAgent",
     "Session",
     "SessionConfig",

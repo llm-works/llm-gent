@@ -3,7 +3,7 @@
 
 """Agent factory base class and configuration utilities.
 
-Config schema (agent-config dict passed to ``create`` / ``from_config``):
+Config schema (agent-config dict passed to ``from_config``):
 
     {
         "identity":  {"name": str, "context_key": str | None},   # required
@@ -70,26 +70,18 @@ class Factory:
 
     Usage::
 
-        from llm_gent import AgentFactory, PlatformFactory
+        from llm_gent import PlatformFactory
+        from llm_gent.core.agent import Factory
 
-        with PlatformFactory(lg).from_config({}) as platform:
-            agent = AgentFactory(platform).from_config({
-                "identity": {"name": "hello"},
-                "directive": "You are a helpful assistant.",
-                "traits": {"required": ["directive"]},
-            })
-
-    A prompt agent that answers (``agent.ask(...)``) comes from
-    :class:`llm_gent.agents.default.Factory`, which adds SAIA over the
-    platform's router and wires traits from the config's sections.
-
-    Custom agent types::
-
-        class CustomFactory(AgentFactory):
+        class CustomFactory(Factory):
             agent_class = MyAgent
             required_traits = [TraitName.MEMORY]
 
-        agent = CustomFactory(platform).create(config)
+        with PlatformFactory(lg).from_config({"memory": memory_config}) as platform:
+            agent = CustomFactory(platform).from_config({"identity": {"name": "hello"}})
+
+    An agent that answers (``agent.ask(...)``) comes from :class:`llm_gent.AgentFactory`, which
+    adds SAIA over the platform's router and wires traits from the config's sections.
     """
 
     # Default agent class; subclasses override to instantiate custom Agent subclasses.
@@ -115,36 +107,12 @@ class Factory:
         self._platform = platform
         self._lg = platform.logger
 
-    def from_config(self, config: dict[str, Any]) -> Agent:
-        """Build and wire an agent from a plain dict config.
-
-        Convenience wrapper over :meth:`create`: accepts a raw dict (the
-        tutorial-shape entry point) and returns the un-started agent. The
-        caller is expected to call ``agent.start()`` / ``agent.stop()``
-        (or use ``async with agent``).
+    def from_config(self, config: dict[str, Any], variables: dict[str, str] | None = None) -> Agent:
+        """Build an agent from a config, its traits attached; the caller starts and stops it.
 
         Args:
             config: Agent config (see module docstring for the schema).
-
-        Returns:
-            Configured agent, traits attached, not yet started.
-        """
-        dotdict = config if isinstance(config, DotDict) else DotDict(config)
-        return self.create(dotdict)
-
-    def create(
-        self,
-        config: DotDict,
-        variables: dict[str, str] | None = None,
-    ) -> Agent:
-        """Create agent instance with standard initialization.
-
-        Args:
-            config: Full config dict from manifest.
-            variables: Optional environment variable substitutions.
-
-        Returns:
-            Configured agent instance.
+            variables: What the config's ``{{VAR}}`` patterns stand for.
 
         Raises:
             ConfigError: If agent_class not set, or the agent refuses the
@@ -153,16 +121,11 @@ class Factory:
         """
         if self.agent_class is None:
             raise ConfigError(f"{self.__class__.__name__} must set agent_class class variable")
-
-        # Apply variable substitutions to config if provided
+        settings = config if isinstance(config, DotDict) else DotDict(config)
         if variables:
-            config = _substitute_in_dict(config, variables)
-
-        agent = self._new_agent(self.agent_class, config)
-
-        # Create and attach traits (all handled uniformly)
-        self._attach_traits(agent, config)
-
+            settings = _substitute_in_dict(settings, variables)
+        agent = self._new_agent(self.agent_class, settings)
+        self._attach_traits(agent, settings)
         return agent
 
     def _new_agent(self, agent_class: type[Agent], config: DotDict) -> Agent:

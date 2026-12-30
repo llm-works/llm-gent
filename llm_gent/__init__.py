@@ -10,8 +10,8 @@ from importlib.metadata import PackageNotFoundError, version
 from llm_kelt.core.types import ScoredEntity
 from llm_kelt.memory.atomic import Fact
 
+from .agents.default import Factory as AgentFactory
 from .core.agent import Agent, Identity
-from .core.agent import Factory as AgentFactory
 from .core.cost import CostCallback
 from .core.cost import Tracker as CostTracker
 from .core.errors import AgentError, ConfigError
@@ -33,6 +33,7 @@ from .core.tools import (
     FetchResult,
     FileReadTool,
     FileWriteTool,
+    FunctionTool,
     HTTPFetchTool,
     RecallTool,
     Registry,
@@ -113,6 +114,7 @@ __all__ = [
     "FetchResult",
     "FileReadTool",
     "FileWriteTool",
+    "FunctionTool",
     "HTTPFetchTool",
     "RecallTool",
     "RememberTool",

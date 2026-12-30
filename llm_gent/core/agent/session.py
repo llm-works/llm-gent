@@ -51,8 +51,8 @@ class SessionConfig:
     max_live: int = 1000
 
 
-class Session:
-    """One conversation with an agent. Callers know it only by ``id``.
+class LiveSession:
+    """One conversation with an agent, in memory. Callers know it only by ``id``.
 
     ``lock`` serializes the asks in the session: a conversation is a sequence.
     ``users`` counts the asks holding the session, waiting for its lock
@@ -104,11 +104,11 @@ class Sessions:
             preserve_system=config.preserve_system,
             min_recent_messages=config.min_recent_messages,
         )
-        self._live: OrderedDict[str, Session] = OrderedDict()
+        self._live: OrderedDict[str, LiveSession] = OrderedDict()
         self._lock = threading.Lock()
 
     @contextmanager
-    def use(self, session_id: str | None) -> Iterator[Session]:
+    def use(self, session_id: str | None) -> Iterator[LiveSession]:
         """The session to ask in, held for the ask: its lock, and kept in memory.
 
         ``None`` opens a new session under a fresh id; an id continues that
@@ -129,12 +129,12 @@ class Sessions:
                 session.users -= 1
                 self._evict()
 
-    def save(self, session: Session) -> None:
+    def save(self, session: LiveSession) -> None:
         """Write the session's conversation to storage; nothing without storage."""
         if self._storage is not None:
             self._storage.save(self._prefix + session.id, session.conversation)
 
-    def _acquire(self, session_id: str | None) -> Session:
+    def _acquire(self, session_id: str | None) -> LiveSession:
         """The session ``session_id`` (``None``: a new one), counted as in use, most recent."""
         if session_id is not None:
             _check_id(session_id)
@@ -146,13 +146,13 @@ class Sessions:
             self._evict()
         return session
 
-    def _find(self, session_id: str | None) -> Session:
+    def _find(self, session_id: str | None) -> LiveSession:
         """A new session for ``None``; else the session in memory, else the stored one."""
         if session_id is None:
-            return Session(str(uuid.uuid4()), self._conversation())
+            return LiveSession(str(uuid.uuid4()), self._conversation())
         return self._live.get(session_id) or self._load(session_id)
 
-    def _load(self, session_id: str) -> Session:
+    def _load(self, session_id: str) -> LiveSession:
         """The stored session ``session_id``."""
         if self._storage is None:
             raise SessionNotFoundError(f"no session {session_id}")
@@ -166,7 +166,7 @@ class Sessions:
             config=self._kelt_config,
             compactor=SlidingWindowCompactor(),
         )
-        return Session(session_id, conversation)
+        return LiveSession(session_id, conversation)
 
     def _conversation(self) -> Conversation:
         """An empty conversation on the configured limits."""

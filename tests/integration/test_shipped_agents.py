@@ -42,7 +42,7 @@ def _build(path: Path) -> Any:
     name = path.stem
     config = AgentServerConfig.from_dict({"agents": {name: _raw(path)}}).agents[name]
     factory = Factory(platform=make_platform(MagicMock()))
-    return factory.create(config.factory_config(name), variables={"CODEBASE_PATH": "/srv/code"})
+    return factory.from_config(config.factory_config(name), {"CODEBASE_PATH": "/srv/code"})
 
 
 @pytest.mark.parametrize("path", SHIPPED, ids=lambda p: p.stem)
@@ -62,7 +62,7 @@ def test_memory_tools_attach_memory_on_a_platform_with_memory() -> None:
     config = AgentServerConfig.from_dict({"agents": {"jokester": _raw(path)}}).agents["jokester"]
     platform = make_platform(MagicMock(), memory_config={"db": {}}, memory=_memory(_database()))
 
-    agent = Factory(platform=platform).create(config.factory_config("jokester"))
+    agent = Factory(platform=platform).from_config(config.factory_config("jokester"))
 
     assert agent.require(MemoryTrait).context_key == agent.identity.context_key
     names = {tool.name for tool in agent.require(ToolsTrait).registry.list_tools()}
@@ -80,7 +80,7 @@ def test_agents_on_one_platform_prepare_the_memory_schema_once() -> None:
     for name in ("jokester", "jokester-2"):
         agent_raw = {**raw, "identity": {"name": name}}
         config = AgentServerConfig.from_dict({"agents": {name: agent_raw}}).agents[name]
-        agents.append(factory.create(config.factory_config(name)))
+        agents.append(factory.from_config(config.factory_config(name)))
 
     database.ensure_schema.assert_called_once()
     keys = {agent.require(MemoryTrait).kelt.context_key for agent in agents}

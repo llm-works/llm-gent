@@ -31,7 +31,7 @@ def _build(path: Path, codebase: Path) -> Any:
     raw = yaml.safe_load(path.read_text())
     agent_config = AgentServerConfig.from_dict({"agents": {name: raw}}).agents[name]
     config = agent_config.factory_config(name)
-    return Factory(platform=make_platform(MagicMock())).create(
+    return Factory(platform=make_platform(MagicMock())).from_config(
         config, variables={"CODEBASE_PATH": str(codebase)}
     )
 

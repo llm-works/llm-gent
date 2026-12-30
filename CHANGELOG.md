@@ -30,6 +30,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llm_gent.mailbox`: a task spawns helpers, on its event loop or in processes of their own, and
   gives them work through their mailboxes, without a hub or a bus. Requests are queued and answered
   one by one; `announce()` writes to many.
+- `AgentFactory(llm="http://localhost:8000/v1")` needs no platform: it opens its own, and closes it
+  with its agents at the end of a `with` block. `create(prompt, name=, tools=[...])` returns an
+  agent that is ready to ask.
+- `FunctionTool`: a function with a docstring and type hints as a tool; `create(tools=)` takes
+  functions as they are.
+- `agent.session()` opens a conversation to ask in, `agent.session(id)` reopens a saved one.
 
 ### Changed
 
@@ -80,9 +86,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `with_*` swaps, `TraitFactory.create_memory_trait`, `MemoryResources`. `AgentStorage` takes
   `(lg, database, context)`.
 - Breaking: an agent's asks run in sessions. `ask(question, session=None)` returns the
-  `ExecutionResult`, whose `session` id continues the conversation; ids are issued by the agent,
-  and an unknown one raises `SessionNotFoundError`. The serve API and `Hub.ask` carry the session.
-  `ConversationTrait` is removed.
+  `ExecutionResult`, whose `session` continues the conversation (`answer.session.ask(...)`); ids
+  are issued by the agent, and an unknown one raises `SessionNotFoundError`. The serve API and
+  `Hub.ask` carry `session.id`. `ConversationTrait` is removed.
+- Breaking: `llm_gent.AgentFactory` is the factory of agents that answer with a model
+  (`llm_gent.agents.default.Factory`); the one of plain agents is `llm_gent.core.agent.Factory`.
+  Building from a config is `from_config(config, variables)` on both, before also `create()`.
+- An ask of an agent without the `complete_task` tool returns the model's first reply that calls no
+  tool; before, it raised `ValueError` unless the agent had tools.
 - Breaking: chat is opt-in. `ask` moves from `Runnable` to the `Chat` mixin; a prompt agent with a
   `chat` section (the sessions' settings, replacing `conversation`) is a `ChatAgent`, and the
   runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub` ask pass the

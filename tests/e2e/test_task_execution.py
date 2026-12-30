@@ -87,7 +87,7 @@ class TestAgentExecutionE2E:
             "task": {"description": "Respond briefly."},
             "chat": {},
         }
-        agent = Factory(platform).create(config)
+        agent = Factory(platform).from_config(config)
         agent.start()
         yield agent
         agent.stop()
@@ -103,7 +103,7 @@ class TestAgentExecutionE2E:
             "task": {"description": "Help with tasks using available tools."},
             "chat": {},
         }
-        agent = Factory(platform).create(config)
+        agent = Factory(platform).from_config(config)
         agent.start()
         yield agent
         agent.stop()

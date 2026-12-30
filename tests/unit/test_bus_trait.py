@@ -143,7 +143,7 @@ class TestConfig:
     def _agent(platform, **sections):
         from llm_gent.agents.default import Factory
 
-        return Factory(platform).create({"identity": {"name": "a"}, **sections})
+        return Factory(platform).from_config({"identity": {"name": "a"}, **sections})
 
     @pytest.mark.parametrize(
         ("sections", "used"),

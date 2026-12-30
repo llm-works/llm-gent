@@ -730,13 +730,9 @@ class TestAgentExecution:
         assert result.iterations == 3
 
     def test_ask_returns_response(self, agent_with_saia, mock_saia_trait):
-        from llm_saia import TaskResult
+        from llm_saia import VerbResult
 
-        mock_saia_trait.saia.complete = AsyncMock(
-            return_value=TaskResult(
-                completed=True, output="The answer is 42", iterations=1, history=[]
-            )
-        )
+        mock_saia_trait.saia.instruct = AsyncMock(return_value=VerbResult("The answer is 42"))
 
         result = agent_with_saia.ask("What is the answer?")
 
@@ -990,8 +986,8 @@ class TestFactorySystemPrompt:
 
         assert system_prompt is None
 
-    def test_factory_create_passes_system_prompt_to_saia(self, mock_logger):
-        """Factory.create() passes system prompt to SAIATrait."""
+    def test_factory_passes_system_prompt_to_saia(self, mock_logger):
+        """Factory.from_config() passes system prompt to SAIATrait."""
         from llm_gent.core.traits.builtin.saia import SAIATrait
 
         factory = self._create_factory(mock_logger)
@@ -1003,7 +999,7 @@ class TestFactorySystemPrompt:
             "traits": {"required": ["directive", "method"]},
         }
 
-        agent = factory.create(config)
+        agent = factory.from_config(config)
         saia_trait = agent.get(SAIATrait)
 
         assert saia_trait is not None

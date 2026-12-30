@@ -11,7 +11,6 @@ questions.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 from appinfra import DotDict
@@ -22,13 +21,14 @@ from llm_saia.core.backend import ChatResponse
 
 from ...core.agent import AskStep, Chat, OnAskStep
 from ...core.agent import RunnableAgent as BaseAgent
-from ...core.agent.session import Session, SessionConfig, Sessions
+from ...core.agent.session import LiveSession, SessionConfig, Sessions
 from ...core.dispatcher import Dispatcher
 from ...core.errors import ConfigError
 from ...core.platform import Platform
 from ...core.runnable import ExecutionResult
 from ...core.traits.builtin.memory import MemoryBinding, MemoryTrait
-from ...core.traits.builtin.saia import SAIATrait
+from ...core.traits.builtin.saia import OnIteration, SAIATrait
+from ...core.traits.builtin.tools import ToolsTrait
 
 
 @dataclass
@@ -110,7 +110,7 @@ class Agent(BaseAgent):
         task: str,
         recall_strategy: str = "chronological",
         recall_limit: int = 5,
-        session: Session | None = None,
+        session: LiveSession | None = None,
         on_iteration: OnIteration | None = None,
     ) -> ExecutionResult:
         """Handle task execution with configurable memory recall.
@@ -121,8 +121,8 @@ class Agent(BaseAgent):
             task: The task or question to execute.
             recall_strategy: "chronological" or "semantic" recall.
             recall_limit: Maximum number of past solutions to recall.
-            session: The session whose conversation is the context. ``None``:
-                no conversation; the context is recalled from memory.
+            session: The session ``task`` is a question in; its conversation is the
+                context. ``None``: a task on its own, its context recalled from memory.
             on_iteration: Called by SAIA after each model call.
 
         Returns:
@@ -139,14 +139,22 @@ class Agent(BaseAgent):
 
         # Execute task
         prompt = saia_trait.saia.compose(context, task)
-        saia_result = await saia_trait.saia.complete(prompt, on_iteration=on_iteration)
-        result = saia_trait.to_execution_result(saia_result)
+        if session is None or self._reports_completion(saia_trait):
+            saia_result = await saia_trait.saia.complete(prompt, on_iteration=on_iteration)
+            result = saia_trait.to_execution_result(saia_result)
+        else:
+            result = await saia_trait.reply(prompt, on_iteration)
 
         # Persist successful outcomes
         if result.success and memory_trait is not None:
             await self._persist_outcome(memory_trait, saia_trait, task, result)
 
         return result
+
+    def _reports_completion(self, saia_trait: SAIATrait) -> bool:
+        """Whether the agent has the tool with which its model reports a task as completed."""
+        tools = self.get(ToolsTrait)
+        return tools is not None and saia_trait.config.terminal_tool in tools.registry
 
     def _recall_context(
         self,
@@ -180,7 +188,7 @@ class Agent(BaseAgent):
         task: str,
         recall_strategy: str,
         recall_limit: int,
-        session: Session | None,
+        session: LiveSession | None,
     ) -> str:
         """Get context for task execution.
 
@@ -309,18 +317,14 @@ class Agent(BaseAgent):
 class ChatAgent(Agent, Chat):
     """Default agent that also answers questions, each in a session.
 
-    Every ask runs in a session: one conversation, under an id the agent
-    issues. Asking without a session opens one; the result's ``session``
-    continues it. Asks in one session run one at a time; asks in different
-    sessions run side by side. Each model call answering the question is a
-    ``model_call`` step: its iteration, the tools it called, the tokens it spent.
+    Every ask runs in a session: one conversation, under an id the agent issues. Asking without
+    one opens it. Asks in one session run one at a time, those in different sessions side by
+    side. Each model call answering the question is a ``model_call`` step: its iteration, the
+    tools it called, the tokens it spent.
 
     Example:
-        agent = ChatAgent(
-            lg, platform, config={"identity": {"name": "explorer"}}, session_storage=None
-        )
-        first = agent.ask("What files are in src/?")
-        agent.ask("Which of them are tests?", session=first.session)
+        answer = agent.ask("What files are in src/?")
+        answer.session.ask("Which of them are tests?")
     """
 
     def __init__(
@@ -355,13 +359,9 @@ class ChatAgent(Agent, Chat):
             current.conversation.add(question)
             current.conversation.add(result.content, Role.ASSISTANT)
             self._sessions.save(current)
-        result.session = current.id
+        result.session = self.session(current.id)
         self._store_result(result)
         return result
-
-
-OnIteration = Callable[[int, ChatResponse], Awaitable[None]]
-"""SAIA's callback after each model call: the iteration and the model's response."""
 
 
 def _model_calls(on_step: OnAskStep) -> OnIteration:
@@ -385,7 +385,7 @@ def _session_config(config: DotDict) -> SessionConfig:
         raise ConfigError(f"invalid chat section: {e}") from e
 
 
-def _format_conversation(session: Session) -> str:
+def _format_conversation(session: LiveSession) -> str:
     """The session's conversation as context text; empty when it has none.
 
     System messages are left out: the system prompt is SAIA's.

@@ -36,34 +36,42 @@ push. `requires-python = ">=3.11"`.
 ## Quick Start
 
 ```python
-from appinfra.log import create_lg
+from llm_gent import AgentFactory
 
-from llm_gent import PlatformFactory
-from llm_gent.agents.default import Factory as PromptAgentFactory
-
-lg = create_lg("my-agent", "info")
-
-llm = {"backends": {"local": {"base_url": "http://localhost:8000/v1", "model": "default"}}}
-with PlatformFactory(lg).from_config({"llm": llm}) as platform:
-    agent = PromptAgentFactory(platform).from_config(
-        {
-            "identity": {"name": "my-agent"},
-            "directive": "You are a helpful assistant.",
-            "tools": {"complete_task": {}},
-            "chat": {},
-        }
-    )
-    agent.start()
-    print(agent.ask("Hello!").content)
-    agent.stop()
+with AgentFactory(llm="http://localhost:8000/v1") as factory:
+    agent = factory.create()
+    print(agent.ask("Say hello world.").content)
 ```
 
-The platform builds the model router once from the packaged `etc/llm.yaml`, with the `llm`
-settings merged on top, and every agent built on it shares that router. The agent's directive is
-the system prompt of its SAIA, which answers by calling `complete_task`. The `chat` section
-makes the agent answer questions; without it the agent has no `ask`. A runnable version of
-this example lives at `llm_gent/examples/quickstart.py`. Pass `--smoke` to run it on llm-infer's
-scripted model (no real backend contacted).
+`llm` is the address of a server with an OpenAI-compatible API. The agent uses the first model the
+server lists; `llm={"base_url": ..., "model": ..., "api_key": ...}` names another. At the end of
+the `with` block the factory stops its agents and closes the connection.
+
+Give the agent a job and tools, and go on in the same conversation:
+
+```python
+import os
+
+from llm_gent import AgentFactory, FileReadTool
+
+
+def list_files(folder: str) -> list[str]:
+    """List the files in a folder."""
+    return sorted(os.listdir(folder))
+
+
+with AgentFactory(llm="http://localhost:8000/v1") as factory:
+    agent = factory.create(
+        "You explain this project to newcomers.", tools=[list_files, FileReadTool()]
+    )
+    answer = agent.ask("What is in the docs folder?")
+    print(answer.content)
+    print(answer.session.ask("Which file should I read first?").content)
+```
+
+A function becomes a tool by its docstring and type hints. A runnable Hello World lives at
+`llm_gent/examples/quickstart.py`. Pass `--smoke` to run it on llm-infer's scripted model (no
+server contacted).
 
 ## Core Concepts
 

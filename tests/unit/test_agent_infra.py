@@ -7,7 +7,6 @@ import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from appinfra import DotDict
 
 from llm_gent.core.agent.factory import Factory as AgentFactory
 from llm_gent.core.agent.helpers import _substitute_in_dict
@@ -323,7 +322,7 @@ class TestCoreAgentFactory:
 
         f = BadFactory(platform=platform)
         with pytest.raises(Exception, match="agent_class"):
-            f.create(DotDict({"identity": {"name": "test"}}))
+            f.from_config({"identity": {"name": "test"}})
 
     def test_variable_substitution(self):
         config = {"directive": "Hello {{NAME}}", "method": "Step {{NUM}}"}

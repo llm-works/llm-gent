@@ -12,11 +12,12 @@ Plain model calls go through the platform's router (``platform.llm``, or
 
 from __future__ import annotations
 
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Self
 
 from appinfra.log import Logger
-from llm_saia import SAIA, Backend, TaskResult, ToolDef
+from llm_saia import SAIA, Backend, ChatResponse, TaskResult, ToolDef
 
 from ...runnable import ExecutionResult
 from ..base import BaseTrait
@@ -25,6 +26,10 @@ from ..base import BaseTrait
 if TYPE_CHECKING:
     from ...agent import Agent
     from ...tools.registry import Registry
+
+
+OnIteration = Callable[[int, ChatResponse], Awaitable[None]]
+"""SAIA's callback after each model call: the iteration and the model's response."""
 
 
 @dataclass
@@ -201,6 +206,28 @@ class SAIATrait(BaseTrait):
         if self._saia is None:
             raise RuntimeError("SAIATrait not started - ensure agent.start() was called")
         return self._saia
+
+    async def reply(self, prompt: str, on_iteration: OnIteration | None) -> ExecutionResult:
+        """What the model says to ``prompt`` once it has called the tools it needs.
+
+        Not a success if it was still calling tools at the limit of iterations or time.
+        """
+        replied = False
+
+        async def seen(iteration: int, response: ChatResponse) -> None:
+            nonlocal replied
+            replied = not response.tool_calls  # SAIA does not say why its loop ended
+            if on_iteration is not None:
+                await on_iteration(iteration, response)
+
+        result = await self.saia.instruct(prompt, on_iteration=seen)
+        return ExecutionResult(
+            success=replied,
+            content=result.value,
+            iterations=result.trace.total_llm_calls,
+            tokens_used=result.trace.total_tokens,
+            trace_id=result.trace.trace_id,
+        )
 
     def to_execution_result(self, saia_result: TaskResult) -> ExecutionResult:
         """Convert SAIA TaskResult to ExecutionResult.
