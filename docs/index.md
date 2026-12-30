@@ -43,7 +43,8 @@ with AgentFactory(llm="http://localhost:8000/v1") as factory:
 ```
 
 The factory owns what its agents run on. At the end of the `with` block, or on `close()`, it stops
-the agents `create()` made and closes its model client, once no call is running on it. An agent no
+the agents `create()` made and closes its model client. Let asks on other threads finish first:
+closing waits only for a model call under way, and an ask that needs another one fails. An agent no
 longer needed can be stopped before, with `agent.stop()`; the factory then lets go of it, and does
 not stop it if it is started again. `llm` is the address of an OpenAI-compatible server or
 llm-infer's settings for one (`base_url`, `model`, `api_key`, ...).
