@@ -22,12 +22,13 @@ import contextlib
 import threading
 from abc import ABC
 from collections.abc import Callable
+from datetime import UTC, datetime
 from functools import partial
-from operator import ne
 from typing import TYPE_CHECKING, Any
 
 from appinfra.runtime import (
     Chan,
+    ChanClosedError,
     ChanReply,
     Scope,
     StoppedError,
@@ -64,7 +65,7 @@ from ..mailbox import Config as MailboxConfig
 from ..mailbox import Request as MailboxRequest
 from .answer import Answer
 from .handler import Handler
-from .link import RunStarted
+from .link import Activity, RunStarted
 
 
 if TYPE_CHECKING:
@@ -236,6 +237,8 @@ class ManagedAgentRunner(BaseAgentRunner):
     cancelled.
     """
 
+    _loop: asyncio.AbstractEventLoop  # the one that serve() runs on
+
     def __init__(
         self,
         lg: Logger,
@@ -248,7 +251,10 @@ class ManagedAgentRunner(BaseAgentRunner):
         super().__init__(lg, agent.name, AgentHandler(agent), mailbox_config)
         self._agent = agent
         self._runs = runs
-        self._stats: Chan[AgentStats] = Chan(None)  # the hub takes its close for the run's end
+        self._activity: Chan[Activity] = Chan(None)  # the hub takes its close for the run's end
+        self._newest: Activity | None = None
+        self._due = True  # _tell() is to be called: first by serve(), which has the event loop
+        agent.on_cycle(self._report)
         self._service = service
         self._turn = threading.Lock()  # a request and a scheduled cycle take turns
         self._schedule_interval = schedule_interval
@@ -274,7 +280,7 @@ class ManagedAgentRunner(BaseAgentRunner):
             raise StoppedError(f"agent {self._agent_id} was stopped as it started")
 
         def started(accepted: ChanReply[None]) -> RunStarted:
-            return RunStarted(self._agent_id, self.client(), self._stats, accepted)
+            return RunStarted(self._agent_id, self.client(), self._activity, accepted)
 
         self._runs.call(started, stop=self._stop)
 
@@ -287,8 +293,9 @@ class ManagedAgentRunner(BaseAgentRunner):
 
         Exceptions propagate to the caller so restart policies can trigger.
         """
+        self._loop = asyncio.get_running_loop()
+        self._tell()
         async with Scope(this_task()) as scope:
-            scope.spawn(self._report, name=f"report-{self._agent_id}", target=Target.LOCAL)
             await self._run_loop(scope)
 
     def finish(self) -> None:
@@ -298,20 +305,26 @@ class ManagedAgentRunner(BaseAgentRunner):
     def disconnect(self) -> None:
         """Fail the requests that came too late, and stop the agent: the service's finalize."""
         self._mailbox.close()
-        self._send_stats()
-        self._stats.close()
+        self._activity.close()
         self._on_stopped()
 
-    async def _report(self) -> None:
-        """Send the hub the agent's stats each time it has completed a cycle."""
-        cycles = 0
-        while True:
-            cycles = await self._agent.cycles.awaited(partial(ne, cycles))
-            self._send_stats()
+    def _report(self, cycles: int) -> None:
+        """Tell the hub that the agent has completed a cycle, its ``cycles``-th; waits for nothing.
 
-    def _send_stats(self) -> None:
-        """Send the hub the agent's stats."""
-        self._stats.post(AgentStats(ticks=self._agent.cycle_count))
+        Of the cycles completed before the event loop's next turn, it hears of the last only.
+        """
+        self._newest = Activity(AgentStats(ticks=cycles), last_run=datetime.now(UTC))
+        if not self._due:  # looked at after the above, and _tell() clears it before it reads that
+            self._due = True
+            with contextlib.suppress(RuntimeError):  # a thread left running outlives the loop
+                self._loop.call_soon_threadsafe(self._tell)
+
+    def _tell(self) -> None:
+        """Send the hub the newest activity, if there is any yet; on the event loop."""
+        self._due = False
+        if self._newest is not None:
+            with contextlib.suppress(ChanClosedError):  # the run has ended
+                self._activity.post(self._newest)
 
     def _on_stopped(self) -> None:
         """Stop the agent on runner shutdown."""
@@ -449,8 +462,8 @@ class AgentRunner(BaseAgentRunner, AsyncService):
         services.spawn(AgentRunner(lg, MyHandler(), "my-agent", bus)).wait_ready()
 
     ``mailbox_config`` limits what the agent takes on: with ``capacity`` requests waiting it is
-    busy, and one more fails. The handler works on one request at a time, each on a thread of its
-    own. Broadcasts are handled on the runtime's event loop, also while the agent is busy.
+    busy, and who asks tries again later. The handler works on one request at a time, each on a
+    thread of its own. Broadcasts are handled on the runtime's event loop, also while it works.
     """
 
     default_target = Target.LOCAL  # the handler lives in this process
@@ -526,11 +539,11 @@ class AgentRunner(BaseAgentRunner, AsyncService):
             raise
         self._lg.info("registered on bus", extra={"agent": self._agent_id})
 
-    def relay(self, to_agent: str, message: Request, timeout: float = 30.0) -> Response:
+    def relay(self, to_agent: str, message: Request, timeout: float | None = None) -> Response:
         """Send a request to agent ``to_agent``; its response, also a failed one.
 
         Raises:
-            TimeoutError: No response came within ``timeout`` seconds.
+            TimeoutError: No response came within ``timeout`` seconds; without one, there is no limit.
             StoppedError: The caller's task was stopped meanwhile; in a handler, also as the one
                 who asked has left.
             ChanClosedError: The bus has stopped.

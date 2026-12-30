@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
+from functools import partial
 from typing import Any
 
 from appinfra.rate_limit import Backoff
@@ -29,6 +30,11 @@ class Client:
         self._letters = letters
         self._opened = opened
         self._config = config
+
+    @property
+    def config(self) -> Config:
+        """The mailbox's limits."""
+        return self._config
 
     async def ask(self, content: Any) -> Any:
         """Have a request answered; while the mailbox is full, back off and try again.
@@ -63,6 +69,15 @@ class Client:
             FailedError: The request failed; the message says why.
             TimeoutError: It was neither accepted nor refused in time.
         """
+        async with self.asking(content) as answer:
+            return await answer()
+
+    @contextlib.asynccontextmanager
+    async def asking(self, content: Any) -> AsyncIterator[Callable[[], Awaitable[Any]]]:
+        """As :meth:`try_ask`, in two steps: entered once the request is accepted.
+
+        What it gives waits for the answer. Leaving the context drops an unanswered request.
+        """
         asked = Asked(content, Chan(None), Chan(None))
         # One wait for both: the answer sets it, the end of either Chan closes it
         outcome: Latest[Any] = Latest(None)
@@ -73,9 +88,7 @@ class Client:
             raise GoneError("the mailbox's process has ended") from e
         try:
             await self._put(asked)
-            return _result(await outcome.awaited(_is_there))
-        except ChanClosedError as e:
-            raise GoneError("the mailbox is closed") from e
+            yield partial(_answered, outcome)
         finally:
             unfollow()
             asked.asker.close()
@@ -89,10 +102,7 @@ class Client:
             GoneError: The mailbox is closed, or its process has ended.
             TimeoutError: It was neither accepted nor refused in time, and may still arrive.
         """
-        try:
-            await self._put(Announcement(content))
-        except ChanClosedError as e:
-            raise GoneError("the mailbox is closed") from e
+        await self._put(Announcement(content))
 
     async def _put(self, letter: Asked | Announcement) -> None:
         """Put ``letter`` in the mailbox: its process accepts it, whatever its owner is doing."""
@@ -100,6 +110,8 @@ class Client:
         try:
             async with limit:
                 await self._letters.asend(letter, timeout=0)
+        except ChanClosedError as e:
+            raise GoneError("the mailbox is closed") from e
         except TimeoutError as e:
             if limit.expired():
                 raise TimeoutError(f"not accepted in {self._config.accept_timeout} s") from e
@@ -119,6 +131,14 @@ async def announce(clients: Iterable[Client], content: Any) -> list[Client]:
         if error is not None and not isinstance(error, FullError | GoneError | TimeoutError):
             raise error
     return [client for client, error in zip(to, told, strict=True) if error is not None]
+
+
+async def _answered(outcome: Latest[Any]) -> Any:
+    """The answer to a request, once ``outcome`` is there."""
+    try:
+        return _result(await outcome.awaited(_is_there))
+    except ChanClosedError as e:
+        raise GoneError("the mailbox is closed") from e
 
 
 def _is_there(outcome: Outcome | None) -> bool:

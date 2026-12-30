@@ -42,7 +42,6 @@ APPINFRA_PYTEST_BOUND_SUITES := e2e security performance
 
 # PostgreSQL configuration (drives Makefile.pg targets and alembic CLI)
 APPINFRA_PG_CONFIG_FILE := pg.yaml
-APPINFRA_PG_DATABASES := main unittest
 
 # Point the alembic CLI at etc/pg.yaml so `make migrate` works without
 # additional env setup. env.py reads dbs.<LLM_GENT_DB_KEY>.url (default main).

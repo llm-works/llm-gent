@@ -14,12 +14,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 from appinfra import DotDict
+from appinfra.runtime import Chan, ChanClosedError, Latest, Task
 
 from ..bus.health import AgentHealth as AgentHealth
 from ..bus.health import AgentRecord, HeartbeatRegistry
 from ..bus.health import AgentType as AgentType
 from ..bus.protocol import AgentStats
-from ..runtime.link import Run
+from ..runtime.link import Activity, Run
 
 
 @dataclass
@@ -39,16 +40,53 @@ class AgentEntry(AgentRecord):
     # Health tracking
     registered_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     last_heartbeat: datetime = field(default_factory=lambda: datetime.now(UTC))
-    last_run: datetime | None = None
-    stats: AgentStats = field(default_factory=lambda: AgentStats())
+    # What it has done; an injected agent's closes as its run ends
+    activity: Latest[Activity] = field(default_factory=lambda: Latest(Activity()))
 
     # Lifecycle
     restart_count: int = 0
-    error: str | None = None  # how an injected agent ended that is not restarted any more
-    run: Run | None = None  # an injected agent's, while it can be asked
+    task: Task | None = None  # an injected agent's latest run's
+    _run: Run | None = field(default=None, init=False, repr=False)
 
     # Timeout for health derivation (seconds without heartbeat before dead).
     dead_timeout: float = 90.0
+
+    @property
+    def stats(self) -> AgentStats:
+        """The agent's stats, as it last sent them."""
+        return self.activity.get().stats
+
+    @property
+    def last_run(self) -> datetime | None:
+        """When the agent completed its last cycle; None before its first."""
+        return self.activity.get().last_run
+
+    @property
+    def run(self) -> Run | None:
+        """What an injected agent is asked through, while it can be."""
+        return None if self.activity.is_closed() else self._run
+
+    @property
+    def error(self) -> str | None:
+        """How an injected agent's latest run has ended; None while it runs or if it was stopped."""
+        if self.task is None:
+            return None
+        with self.task.ended() as end:
+            done = end.wait(0) if end.is_settled() else None
+        if done is None or done.cancelled:
+            return None
+        if done.error is None:
+            return "the agent's run() has returned"
+        return f"{type(done.error).__name__}: {done.error}"
+
+    def run_started(self, run: Run, activity: Chan[Activity]) -> None:
+        """An injected agent can be asked through ``run``, until ``activity`` closes."""
+        self._run = run  # first: the last run's activity is closed, and hides it
+        self.activity = Latest(Activity(last_run=self.last_run))  # its stats count anew
+        try:
+            self.activity.follow(activity)
+        except ChanClosedError:  # its process has ended meanwhile
+            self.activity.close()
 
     def is_alive(self, timeout_secs: float | None = None) -> bool:
         """An injected agent: if it can be asked now. An external one: by its heartbeats."""
@@ -104,7 +142,7 @@ class Registry(HeartbeatRegistry[AgentEntry]):
                 metadata=metadata or {},
                 registered_at=now,
                 last_heartbeat=now,
-                stats=existing.stats if existing else AgentStats(),
+                activity=Latest(existing.activity.get() if existing else Activity()),
                 restart_count=existing.restart_count if existing else 0,
                 dead_timeout=self._dead_timeout,
             )
@@ -129,29 +167,21 @@ class Registry(HeartbeatRegistry[AgentEntry]):
                 return None
             return self.register(agent_id, agent_type, config, capabilities, metadata)
 
-    def run_started(self, agent_id: str, run: Run) -> bool:
-        """An injected agent can be asked through ``run``; False if it is not registered."""
+    def run_spawned(self, agent_id: str, task: Task) -> None:
+        """``task`` is a run of an injected agent, its first or a restart; ignored for any other."""
+        with self._lock:
+            entry = self._agents.get(agent_id)
+            if entry is not None and entry.agent_type is AgentType.INJECTED:
+                entry.task = task
+
+    def run_started(self, agent_id: str, run: Run, activity: Chan[Activity]) -> bool:
+        """As :meth:`AgentEntry.run_started`; False if no injected agent of that name is there."""
         with self._lock:
             entry = self._agents.get(agent_id)
             if entry is None or entry.agent_type is not AgentType.INJECTED:
                 return False
-            entry.run = run
-            entry.stats = AgentStats()  # it counts anew
+            entry.run_started(run, activity)
             return True
-
-    def run_reported(self, agent_id: str, run: Run, stats: AgentStats) -> None:
-        """``run`` of an injected agent has sent its stats."""
-        with self._lock:
-            entry = self._agents.get(agent_id)
-            if entry is not None and entry.run is run:
-                self._keep_stats(entry, stats)
-
-    def run_ended(self, agent_id: str, run: Run) -> None:
-        """An injected agent can be asked through ``run`` no more."""
-        with self._lock:
-            entry = self._agents.get(agent_id)
-            if entry is not None and entry.run is run:  # else its next run has started
-                entry.run = None
 
     def get(self, agent_id: str) -> AgentEntry | None:
         """Get an agent's entry."""
@@ -166,14 +196,9 @@ class Registry(HeartbeatRegistry[AgentEntry]):
                 return False
             entry.last_heartbeat = datetime.now(UTC)
             if stats is not None:
-                self._keep_stats(entry, stats)
+                ran = stats.ticks > entry.stats.ticks
+                entry.activity.set(Activity(stats, datetime.now(UTC) if ran else entry.last_run))
             return True
-
-    def _keep_stats(self, entry: AgentEntry, stats: AgentStats) -> None:
-        """Take over an agent's ``stats``; the caller holds the lock."""
-        if stats.ticks > entry.stats.ticks:
-            entry.last_run = datetime.now(UTC)
-        entry.stats = stats
 
     def list_agents(self) -> list[AgentEntry]:
         """Get all registered agents."""

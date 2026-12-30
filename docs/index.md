@@ -97,14 +97,23 @@ class Editor(ChatAgent):
 
 `ask` and `ask_stream` are those of the `Hub`. Asking an agent that is not on the bus raises
 `RuntimeError` at once; the `Hub` raises `KeyError` for one it does not know. An agent that is
-stopped while it waits for an answer gets a `StoppedError`, and one whose request cannot be answered
-any more, because the other has stopped, a `RuntimeError`. Without the trait, only its hub can ask
+stopped while it waits for an answer gets a `StoppedError`. Without the trait, only its hub can ask
 an agent.
 
-An agent answers one request at a time, in the order they came. The others wait in its mailbox, and
-their `timeout` runs meanwhile, so two agents that ask each other at the same time both wait until
-it is over. A mailbox has room for 100 (`HubConfig.mailbox`). While it is full, the hub tries again
-until the `timeout` is over; an ask over the bus raises `RuntimeError` at once.
+An agent answers one request at a time, in the order they came. The others wait in its mailbox,
+which has room for 100: `HubConfig.mailbox` sets another number for all of a hub's agents, a
+`mailbox: {capacity: N}` section in an agent's config for that one, and `mailbox_config` for an
+`AgentRunner`. While it is full, the request is sent again later.
+
+An answer is waited for as long as it takes, unless the ask has a `timeout`, which includes the wait
+in the mailbox. Two agents that ask each other at the same time wait for each other, and without a
+`timeout` for good. The wait ends with a `RuntimeError` once the agent has stopped or its program is
+gone. An agent that hangs is neither: who waits for it is told once it is stopped.
+
+A program shows that it is there by saying again and again that it has the request. After
+`lost_after` seconds without a word, who asked takes it for gone, or the hub between them. The hub
+drops the request of a program that it cannot reach for as long. Each program may have its own
+limit, 15 unless its bus config, or `hub.lost_after` for `llm-gent serve`, sets another.
 
 A program outside the hub has a bus of its own, which its platform is given. There the `AgentRunner`
 puts an agent on the bus, so others can ask it, with a `BusTrait` or without; the trait is what lets

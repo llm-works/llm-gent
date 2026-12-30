@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
 from typing import Any
@@ -117,22 +118,26 @@ class Client:
             raise RuntimeError(f"registration refused: {response.error}")
         return Membership(reply, notices)
 
-    def submit(self, to: str, request: Request, timeout: float) -> Response:
+    def submit(self, to: str, request: Request, timeout: float | None) -> Response:
         """Send ``request`` to agent ``to``, or the ``HUB``; its response, also a failed one.
 
+        While the agent is busy it is sent again later. It fails once the agent, or its program, is
+        gone.
+
         Raises:
-            TimeoutError: No response came within ``timeout`` seconds.
+            TimeoutError: No response came within ``timeout`` seconds, None for no limit.
             StoppedError: The caller's task was stopped meanwhile.
             ChanClosedError: The bus has stopped.
         """
         *_, response = self.stream(to, request, timeout)
         return response
 
-    def stream(self, to: str, request: Request, timeout: float) -> Iterator[Response]:
+    def stream(self, to: str, request: Request, timeout: float | None) -> Iterator[Response]:
         """As :meth:`submit`, yielding each chunk of the reply; ``timeout`` bounds each wait."""
         if isinstance(request, RegisterRequest | UnregisterRequest):
             raise ValueError("an agent registers with join(), and unregisters as it leaves")
-        return self._reply(Call(self.name, to, request), timeout, callers_stop())
+        limit = math.inf if timeout is None else timeout  # to the Inbox, None is its own default
+        return self._reply(Call(self.name, to, request), limit, callers_stop())
 
     def _reply(self, call: Call, timeout: float, stop: StopSignal | None) -> Generator[Response]:
         """Send ``call`` to the bus, and yield its reply; the bus knows once this is closed."""

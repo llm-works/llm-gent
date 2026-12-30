@@ -53,7 +53,6 @@ from llm_gent.core.agent import AskStep, ExecutionResult, OnAskStep
 from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.core.traits import BusTrait
 from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
-from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.runtime import AgentHandler, AgentRunner, Answer
 from llm_gent.runtime.link import RunStarted
 from llm_gent.runtime.server import AgentServerConfig
@@ -381,7 +380,7 @@ class TestABusyAgent:
 
         The rest of the reply to that request.
         """
-        return self._hold(hub, MailboxConfig(capacity=0))
+        return self._hold(hub, mailbox={"capacity": 0})
 
     @pytest.fixture(autouse=True)
     def released_at_the_end(self, hub):
@@ -391,16 +390,15 @@ class TestABusyAgent:
         _Echo.release.set()
 
     @staticmethod
-    def _hold(hub: Hub, config: MailboxConfig) -> Iterator[AskStep | Answer]:
-        hub._config.mailbox = config
-        hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"bus": {}}))
+    def _hold(hub: Hub, **config: Any) -> Iterator[AskStep | Answer]:
+        hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"bus": {}} | config))
         chunks = hub.ask_stream("a", "hold", timeout=20.0)
         assert next(chunks) == AskStep("thinking", {"about": "hold"})
         return chunks
 
     def test_requests_wait_and_are_answered_in_order(self, hub, monkeypatch):
         monkeypatch.setattr(_Echo, "questions", questions := [])
-        held = self._hold(hub, MailboxConfig())
+        held = self._hold(hub)
         letters = hub.registry.get("a").run._client._letters
         with ThreadPoolExecutor(3) as pool:
             asked = []
@@ -431,10 +429,22 @@ class TestABusyAgent:
 
         assert asked.result(20.0).response == "a: hi"
 
-    def test_the_hubs_requests_and_those_over_the_bus_share_its_room(self, hub, program, held):
-        response = program.client("b").submit("a", AskRequest(question="hi"), 20.0)
+    def test_the_hubs_requests_and_those_over_the_bus_share_its_room(
+        self, threads, hub, program, held, monkeypatch
+    ):
+        refused = threading.Event()
 
-        assert (response.error or "").startswith("agent a is busy: ")
+        def next_delay(_: Backoff) -> float:
+            refused.set()
+            return 0.01
+
+        monkeypatch.setattr(Backoff, "next_delay", next_delay)
+        asked = threads.submit(program.client("b").submit, "a", AskRequest(question="hi"), 20.0)
+        assert refused.wait(10.0)
+
+        _Echo.release.set()
+
+        assert asked.result(20.0).response == "a: hi"
 
     def test_who_asked_is_told_as_soon_as_it_is_stopped(self, threads, hub, held):
         """Not once it is done with the request, which may take long."""
@@ -556,6 +566,24 @@ def test_the_cycles_of_an_agent_show_in_the_registry(hub, execution, loop):
     assert hub.get_insights("a")[0]["ticks"] >= 3
 
 
+@pytest.mark.parametrize(("execution", "coroutines"), [("thread", 3), ("process", 0)])
+def test_an_idle_agent_is_one_coroutine_where_it_runs(hub, execution, coroutines):
+    async def count() -> int:
+        return len(asyncio.all_tasks())
+
+    def running() -> int:
+        return hub._runtime.spawn(count, target=Target.LOCAL).wait(10.0)
+
+    for service in ("hub-agents", "hub-heartbeat"):
+        hub._services.wait_ready(service, 10.0)
+    before = running()
+
+    for name in ("a", "b", "c"):
+        hub.start_agent(name, _echo_config(name, execution))
+
+    assert running() - before == coroutines
+
+
 @pytest.mark.parametrize("execution", ["thread", "process"])
 def test_threads_asking_at_once_each_get_their_own_answer(hub, execution):
     hub.start_agent("a", _echo_config("a", execution))
@@ -640,6 +668,21 @@ def test_an_ask_of_a_frozen_agent_ends_at_its_timeout(threads, hub):
         assert isinstance(asked.exception(10.0), TimeoutError)
     finally:
         os.kill(pid, signal.SIGCONT)  # frozen, it would hold the hub's stop up to its limit
+
+
+def test_who_waits_for_an_agent_that_froze_is_told_once_it_is_stopped(threads, hub, monkeypatch):
+    """It has the request, and its process is there: without a timeout nothing else ends the ask."""
+    monkeypatch.setattr(hub._config, "stop_timeout", 0.1)
+    hub.start_agent("a", _echo_config("a", "process"))
+    asked = hub.ask_stream("a", "hang")
+    assert next(asked) == AskStep("thinking", {"about": "hang"})
+    os.kill(hub._services.current("a", timeout=5.0).process.detail().pid, signal.SIGSTOP)
+    waiting = threads.submit(next, asked)
+
+    hub.stop_agent("a")
+
+    with pytest.raises(RuntimeError, match="agent a has stopped"):
+        waiting.result(10.0)
 
 
 def test_the_entry_of_an_agent_that_ended_by_itself_says_so(hub):

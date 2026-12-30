@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, call, patch
 
 import pytest
 import zmq
-from appinfra.runtime import FlatTimeout, Runtime, Target
+from appinfra.runtime import Chan, FlatTimeout, Runtime, Target
 from appinfra.service import RestartPolicy
 
 from llm_gent.bus.protocol import (
@@ -33,6 +33,7 @@ from llm_gent.core.agent import AskStep
 from llm_gent.hub import Hub, HubConfig
 from llm_gent.hub.heartbeat import HeartbeatService
 from llm_gent.hub.registry import AgentHealth, AgentType
+from llm_gent.hub.runs import RunSpawner
 from llm_gent.runtime import Answer
 
 
@@ -424,11 +425,16 @@ class TestHubAskOfItsOwnAgent:
     """An agent the hub has started is asked through its run, not over the bus."""
 
     @pytest.fixture
-    def run(self, hub):
+    def activity(self):
+        """What the run of agent-1 has done; closed, it is over."""
+        return Chan(None)
+
+    @pytest.fixture
+    def run(self, hub, activity):
         """The run of agent-1, as the hub asks it."""
         run = MagicMock()
         hub.registry.register("agent-1", AgentType.INJECTED)
-        assert hub.registry.run_started("agent-1", run)
+        assert hub.registry.run_started("agent-1", run, activity)
         return run
 
     def test_ask_goes_to_its_run(self, hub, run):
@@ -442,8 +448,8 @@ class TestHubAskOfItsOwnAgent:
         assert timeout == 5.0
         assert hub._client.mock_calls == []
 
-    def test_between_two_runs_an_ask_and_a_feedback_fail_at_once(self, hub, run):
-        hub.registry.run_ended("agent-1", run)
+    def test_between_two_runs_an_ask_and_a_feedback_fail_at_once(self, hub, run, activity):
+        activity.close()
 
         with pytest.raises(RuntimeError, match="agent agent-1 is not running"):
             hub.ask("agent-1", "question")
@@ -565,12 +571,28 @@ class TestHubBusProperty:
 class TestHubStart:
     """Tests for Hub.start()."""
 
-    def test_start_runs_the_bus_with_its_handlers_on_the_hubs_services(self, hub):
+    @pytest.fixture
+    def scope(self):
+        """The Scope the hub makes for its services, which needs a real runtime."""
+        with patch("llm_gent.hub.hub.Scope") as scope_cls:
+            yield scope_cls
+
+    @pytest.fixture
+    def services_cls(self, scope):
+        """What the hub starts its services with."""
         with patch("llm_gent.hub.hub.Services") as services_cls:
-            hub.start()
+            yield services_cls
+
+    def test_start_runs_the_bus_with_its_handlers_on_the_hubs_services(
+        self, hub, services_cls, scope
+    ):
+        hub.start()
 
         hub._runtime.start.assert_called_once_with()
-        services_cls.start.assert_called_once_with(hub._runtime)
+        (spawner,) = services_cls.start.call_args.args
+        assert isinstance(spawner, RunSpawner)
+        assert services_cls.start.call_args.kwargs == {"scope": scope.return_value}
+        scope.assert_called_once_with(hub._runtime)
         services = services_cls.start.return_value
         assert hub._services is services
         hub._bus.on_request.assert_called_once_with(hub._handle_bus_request)
@@ -585,11 +607,11 @@ class TestHubStart:
 
         hub._runtime.start.assert_not_called()
 
-    def test_heartbeat_is_a_service_on_the_bus_at_the_configured_interval(self, hub):
+    def test_heartbeat_is_a_service_on_the_bus_at_the_configured_interval(self, hub, services_cls):
         """The heartbeat runs as a HeartbeatService on the hub's Services."""
         hub._config.health_check_interval = 7.0
-        with patch("llm_gent.hub.hub.Services") as services_cls:
-            hub.start()
+
+        hub.start()
 
         (heartbeat,) = services_cls.start.return_value.spawn.call_args.args
         assert isinstance(heartbeat, HeartbeatService)
@@ -890,6 +912,18 @@ class TestHubSpawnService:
         assert given["agent_name"] == "agent-1"
         assert (given["runs"], given["mailbox_config"]) == (hub._runs.chan, hub._config.mailbox)
 
+    def test_an_agent_may_set_the_size_of_its_own_mailbox(self, hub):
+        from appinfra import DotDict
+
+        hub._spawn_service("agent-1", DotDict({"mailbox": {"capacity": 3}}), None, None)
+        make = hub._services.spawn.call_args.args[0]
+
+        with patch("llm_gent.hub.hub.AgentService") as mock_svc:
+            make()
+
+        assert mock_svc.call_args.kwargs["mailbox_config"].capacity == 3
+        assert hub._config.mailbox.capacity == 100
+
     def test_each_run_after_the_first_counts_as_a_restart(self, hub):
         from appinfra import DotDict
 
@@ -943,7 +977,7 @@ class TestHubStopAgent:
         """Also if the hub has not seen its run end: a thread may run on past its stop."""
         entry, run = hub.registry.register("agent-1", AgentType.INJECTED), MagicMock()
         hub._injected["agent-1"] = object()
-        assert hub.registry.run_started("agent-1", run)
+        assert hub.registry.run_started("agent-1", run, Chan(None))
 
         hub.stop_agent("agent-1")
 

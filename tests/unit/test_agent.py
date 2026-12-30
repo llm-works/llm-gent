@@ -704,6 +704,16 @@ class TestAgentExecution:
         agent_with_saia.run_once()
         assert agent_with_saia.cycle_count == 2
 
+    def test_each_listener_is_told_of_a_cycle_as_it_is_completed(self, agent_with_saia):
+        told = []
+        agent_with_saia.on_cycle(lambda cycles: told.append(("first", cycles)))
+        agent_with_saia.on_cycle(lambda cycles: told.append(("second", cycles)))
+
+        agent_with_saia.run_once()
+        agent_with_saia.run_once()
+
+        assert told == [("first", 1), ("second", 1), ("first", 2), ("second", 2)]
+
     def test_run_once_returns_result(self, agent_with_saia, mock_saia_trait):
         from llm_saia import TaskResult
 

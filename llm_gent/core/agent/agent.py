@@ -12,6 +12,7 @@ and never see the runner abstracts.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from appinfra import DotDict
@@ -99,6 +100,7 @@ class Agent:
         self._bindings: dict[type[ScopedTrait[Any]], TraitBinding] = {}
         self._started = False
         self._cycles = Latest(0)
+        self._cycle_listeners: list[Callable[[int], None]] = []
 
     @property
     def name(self) -> str:
@@ -120,9 +122,15 @@ class Agent:
         """The number of execution cycles completed, to wait on as it changes."""
         return self._cycles
 
+    def on_cycle(self, listener: Callable[[int], None]) -> None:
+        """Call ``listener`` with the count as each cycle is completed, on the cycle's thread."""
+        self._cycle_listeners.append(listener)
+
     def _count_cycle(self) -> None:
         """Count a completed cycle: a runnable subclass calls it as it completes one."""
         self._cycles.set(self._cycles.get() + 1)
+        for listener in self._cycle_listeners:
+            listener(self._cycles.get())
 
     @property
     def lg(self) -> Logger:

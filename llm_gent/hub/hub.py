@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import FlatTimeout, Runtime, Target
+from appinfra.runtime import FlatTimeout, Runtime, Scope
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -46,10 +46,17 @@ from ..bus.protocol import (
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
 from ..mailbox import Config as MailboxConfig
 from ..runtime.asker import Asker
-from ..runtime.service import AgentService, end_agent, spawn_agent, stop_agent, target_of
+from ..runtime.service import (
+    AgentService,
+    end_agent,
+    mailbox_config_of,
+    spawn_agent,
+    stop_agent,
+    target_of,
+)
 from .heartbeat import HeartbeatService
 from .registry import AgentEntry, AgentType, Registry
-from .runs import RunsService, follow
+from .runs import RunSpawner, RunsService
 
 
 if TYPE_CHECKING:
@@ -65,8 +72,8 @@ class HubConfig:
     """Configuration for the swarm hub."""
 
     bus: CoordinatorBusConfig = field(default_factory=CoordinatorBusConfig)
-    # Limits of each injected agent's mailbox: with capacity requests waiting, by default 100, it
-    # is busy. The hub's own requests are then sent again later, one over the bus fails
+    # Limits of an injected agent's mailbox, unless its config has a "mailbox" section: with
+    # capacity requests waiting, by default 100, it is busy, and who asks tries again later
     mailbox: MailboxConfig = field(default_factory=MailboxConfig)
     dead_timeout: float = 90.0
     health_check_interval: float = 30.0
@@ -144,7 +151,8 @@ class Hub(Asker):
         self._bus.on_request(self._handle_bus_request)
         self._bus.subscribe(HEARTBEAT, self._handle_heartbeat_response)
         self._runtime.start()
-        self._services = Services.start(self._runtime)
+        spawner = RunSpawner(self._runtime, self._registry)
+        self._services = Services.start(spawner, scope=Scope(self._runtime))
         self._services.spawn(self._bus).wait_ready()
         self._services.spawn(self._runs)
         heartbeat = HeartbeatService(self._lg, self._bus, self._config.health_check_interval)
@@ -287,15 +295,12 @@ class Hub(Asker):
 
         self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
-            task = self._spawn_service(name, config, llm_config, learn_config)
+            self._spawn_service(name, config, llm_config, learn_config)
         except Exception:
             if self._injected.get(name) is start:  # else a signal's stop() here gave it up
                 self._registry.unregister(name)
                 del self._injected[name]  # last: the name is another program's to take from here
             raise
-        # It ends by itself, once the agent is stopped or not restarted any more
-        followed = (task, entry, self._registry, self._started_services())
-        self._runtime.spawn(follow, *followed, name=f"follow-{name}", target=Target.LOCAL)
         return entry
 
     def _turn(self, name: str) -> threading.RLock:
@@ -331,7 +336,7 @@ class Hub(Asker):
                 config=config,
                 llm_config=llm_config or self._llm_config,
                 runs=self._runs.chan,
-                mailbox_config=self._config.mailbox,
+                mailbox_config=mailbox_config_of(config, self._config.mailbox),
                 bus=self._bus.link(),
                 learn_config=learn_config or self._learn_config,
                 variables=self._variables,
@@ -403,7 +408,7 @@ class Hub(Asker):
         entry = self._registry.get(name)
         self._registry.unregister(name)
         if entry is not None:  # not before: a restart's run could still come
-            entry.run = None  # here, as a thread left running does not end it
+            entry.activity.close()  # here, as a thread left running does not close it
         holder = self._bus.holder(name)
         if self._tell_left(name):  # it has not left by itself: killed, or a thread left running
             self._bus.forget(holder)
@@ -424,10 +429,10 @@ class Hub(Asker):
     # Agent communication
     # =========================================================================
 
-    def forward(self, name: str, request: Request, timeout: float = 60.0) -> Iterator[Response]:
+    def forward(
+        self, name: str, request: Request, timeout: float | None = None
+    ) -> Iterator[Response]:
         """As :meth:`Asker.forward`: through the agent's mailbox if it is the hub's own, else the bus.
-
-        While an agent of the hub's own is busy, the request is sent again later, until ``timeout``.
 
         Raises:
             KeyError: No agent of that name is registered.
@@ -441,13 +446,13 @@ class Hub(Asker):
             return iter([Response(id=request.id, success=False, error=error)])
         return run.stream(request, timeout)
 
-    def feedback(self, name: str, message: str, timeout: float = 30.0) -> None:
-        """Send feedback to an agent.
+    def feedback(self, name: str, message: str, timeout: float | None = None) -> None:
+        """Send feedback to an agent, which takes it in turn with its other requests.
 
         Raises:
             KeyError: No agent of that name is registered.
             RuntimeError: As :meth:`ask` raises it.
-            TimeoutError: No response came within ``timeout`` seconds.
+            TimeoutError: As :meth:`ask` raises it.
             StoppedError: As :meth:`forward` raises it.
             ChanClosedError: The bus an external agent is on has stopped.
         """

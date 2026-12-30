@@ -100,10 +100,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   its start fails.
 - Breaking: `Hub.broadcast()` reaches the agents of other programs only, not the hub's own.
 - An injected agent is healthy while it can be asked, not by heartbeats (`Hub.get_insights()` has
-  None as its `last_heartbeat`); one that is not restarted any more stays listed, unhealthy, until
-  it is stopped, and its `error` says how it ended.
+  None as its `last_heartbeat`); one whose run has ended stays listed, unhealthy, until it is
+  restarted or stopped, and its `error` says how it ended.
+- Breaking: `AgentEntry.stats`, `last_run` and `error` cannot be set any more, nor given to its
+  constructor: they are what the agent has reported, and how its run has ended.
 - Breaking: an agent with its own `run_once()` calls `_count_cycle()` for each cycle it completes,
-  in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on.
+  in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on, and
+  `Agent.on_cycle()` has a function called with it at each.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
 - A stopped agent has the new hub setting `stop_timeout` (default 30 s) to end; then its process is
@@ -143,8 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `subscribe()` adds a handler to a topic; before, it replaced the one there.
 - Breaking: an ask raises `KeyError` for an unknown agent, `RuntimeError` for a failed response (at
   once if the agent is not running, or stops, restarts or is killed before it answers),
-  `TimeoutError` when none comes in time, as when an external agent's program is killed, and
-  `ChanClosedError` if the bus an external agent is on has stopped.
+  `TimeoutError` when none comes within its `timeout`, and `ChanClosedError` if the bus an external
+  agent is on has stopped.
 - Breaking: `Hub.stop_agent` raises `KeyError` for an unknown agent, also for one already stopped;
   `POST /agents/{name}/stop` answers 404 for it, before 200.
 - Breaking: an agent's name is its own until it unregisters or its program has gone: another
@@ -161,9 +164,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: an agent joins with its client's `join()`, giving the bus a client of its mailbox and a
   Chan for the broadcasts, and sends with `submit()`, `stream()`, `publish()`. Removed from
   `ZMQWorkerBus`: `agent_id`, `transport`, `publish()`, `send_to_agent()`, `publish_heartbeat()`.
-- An agent is busy while 100 requests wait for it, the hub's and those over the bus together. The
-  hub tries again until the ask's `timeout` is over; a request over the bus fails at once and says
-  so. `HubConfig.mailbox` and, for an `AgentRunner`, its `mailbox_config` set the limit.
+- An agent is busy while 100 requests wait for it, the hub's and those over the bus together; one
+  more is sent again later. `HubConfig.mailbox`, an agent's own `mailbox` section and, for an
+  `AgentRunner`, its `mailbox_config` set the limit.
+- Breaking: `ask()`, `ask_stream()`, `forward()`, `feedback()` and `relay()` wait without a limit
+  unless given a `timeout`; before, 60 or 30 s. An ask of an agent in another program fails once
+  nothing was heard of it for `lost_after` seconds (15; new in the bus configs and `hub:`).
 - An agent does not start on a request whose caller has given up, also one in another program. If it
   is at work on it, `this_task().stop` is set.
 - Breaking: `AgentRunner.relay()` returns the other agent's own response; `RelayRequest` and
@@ -199,7 +205,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   instead of taking down the agent that holds it.
 - `llm-gent stop` waits for the gateway's reply instead of reporting a failed connection after 30 s.
 - `llm-gent serve` applies `server.response_timeout` to a route's wait for the hub, before always
-  60 s; an agent still has 60 s to answer an ask.
+  60 s, and gives an agent as long to answer an ask or take feedback.
 
 ## [0.4.1] - 2026-11-01
 
