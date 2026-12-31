@@ -52,6 +52,7 @@ from .protocol import (
     RequestAbandoned,
     RequestReceived,
     Response,
+    ShutdownNotice,
     UnregisterRequest,
 )
 
@@ -82,6 +83,12 @@ _WORDS = 5
 # =============================================================================
 
 
+def _check_lost_after(seconds: Any) -> None:
+    """ValueError unless it is a number over 0; infinity is no limit."""
+    if not (isinstance(seconds, (int, float)) and seconds > 0):
+        raise ValueError(f"lost_after must be over 0, not {seconds!r}")
+
+
 @dataclass
 class CoordinatorBusConfig:
     """Configuration for the coordinator (hub) side of the bus."""
@@ -89,6 +96,9 @@ class CoordinatorBusConfig:
     router_port: int = 5555
     bind_host: str = "*"
     lost_after: float = 15.0  # as WorkerBusConfig's
+
+    def __post_init__(self) -> None:
+        _check_lost_after(self.lost_after)
 
 
 @dataclass
@@ -101,6 +111,9 @@ class WorkerBusConfig:
     # is taken for gone and the request fails. It goes with the request: who has it says so in time.
     # Also how long the connection may be silent, or take for one message, before it is given up
     lost_after: float = 15.0
+
+    def __post_init__(self) -> None:
+        _check_lost_after(self.lost_after)
 
     @property
     def router_addr(self) -> str:
@@ -181,7 +194,8 @@ class _Bus(AsyncService):
     def subscribe(self, topic: str, handler: MessageHandler) -> None:
         """Call ``handler`` with what comes in on ``topic``; "" takes the topics without a handler.
 
-        The hub's bus gets what agents publish, another program's what the hub publishes.
+        The hub's bus gets what agents publish. Another program's gets what the hub publishes, but
+        only while an agent of that program is on the bus.
         """
         self._handlers.setdefault(topic, []).append(handler)
 
@@ -228,6 +242,7 @@ class _Bus(AsyncService):
         lost_after = int(min(self._lost_after * 1000, _MAX_MS))
         sock.setsockopt(zmq.HEARTBEAT_IVL, lost_after // _WORDS)
         sock.setsockopt(zmq.HEARTBEAT_TIMEOUT, lost_after)
+        sock.setsockopt(zmq.TCP_MAXRT, lost_after)  # ZMQ asks nothing while half a message waits
         return sock
 
     def _check_not_ended(self) -> None:
@@ -261,7 +276,12 @@ class _Bus(AsyncService):
             await self._publish(note)
         # `is`, as two runs of an agent in another program are equal: both are that program's id
         elif self._agents.get(note.name) is note.agent:
-            await self._drop(note.name, f"agent {note.name} was removed from the bus")
+            removed = f"agent {note.name} was removed from the bus"
+            await self._drop(note.name, removed)
+            if isinstance(note.agent, bytes):  # its program does not know
+                notice = ShutdownNotice(reason=removed).to_envelope()
+                notice.target = note.name
+                await self._sent(note.agent, notice)
 
     # -------------------------------------------------------------------------
     # Requests
@@ -496,7 +516,7 @@ class _Bus(AsyncService):
             await asyncio.sleep(0)  # receiving does not yield while messages wait
 
     async def _from_peer(self, frames: list[bytes]) -> None:
-        """Take what another program publishes, its request, that it gives one up, or its reply."""
+        """Take what another program publishes, asks, replies or gives up, or its notice."""
         envelope = Envelope.from_bytes(frames[-1])
         if envelope.topic is not None:
             self._dispatch(envelope.topic, envelope.unwrap(MESSAGE_REGISTRY))
@@ -513,6 +533,15 @@ class _Bus(AsyncService):
                 await self._disown(frames[0], envelope.source, message.id)
         elif isinstance(message, RequestAbandoned):
             self._abandoned(frames[0], envelope.target or HUB, message.id)
+        elif isinstance(message, ShutdownNotice) and envelope.target is not None:
+            self._notify(self._agents.get(envelope.target), message)
+
+    @staticmethod
+    def _notify(agent: Join | bytes | None, message: Message) -> None:
+        """Post a notice of the hub to an agent, if it is here."""
+        if isinstance(agent, Join):
+            with contextlib.suppress(ChanClosedError):  # it is leaving
+                agent.notices.post(message)
 
     async def _asked_by(self, peer: bytes, envelope: Envelope, request: Request) -> None:
         """Answer another program's request."""
@@ -659,7 +688,8 @@ class ZMQCoordinatorBus(_Bus):
 
         For an agent that has ended, or is taken for dead, without
         unregistering; its name is free again. If another holds the name
-        by now, that one stays.
+        by now, that one stays. An agent of another program gets a
+        shutdown notice.
         """
         with contextlib.suppress(ChanClosedError):  # stopped: it knows no agent any more
             self._notes.post(holder)
@@ -755,11 +785,11 @@ class ZMQWorkerBus(_Bus):
     async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
         """Connect to the hub; what is sent before it is there waits for it."""
         self._check_not_ended()
-        self._socket = self._new_socket(zmq.DEALER)  # messages pile up while the hub is away
-        self._socket.setsockopt_string(zmq.IDENTITY, uuid4().hex)  # the same after a reconnect
         try:
+            self._socket = self._new_socket(zmq.DEALER)  # messages pile up while the hub is away
+            self._socket.setsockopt_string(zmq.IDENTITY, uuid4().hex)  # the same after a reconnect
             self._socket.connect(self._config.router_addr)
-        except zmq.ZMQError:  # not an address
+        except zmq.ZMQError:  # not an address, or the program has too many files open
             await self.finalize()  # the runtime calls it only after a setup that succeeded
             raise
 
@@ -784,9 +814,7 @@ class ZMQWorkerBus(_Bus):
     def _tell_agents(self, message: Message) -> None:
         """Post a broadcast of the hub to every agent here."""
         for agent in self._agents.values():
-            if isinstance(agent, Join):
-                with contextlib.suppress(ChanClosedError):  # it is leaving
-                    agent.notices.post(message)
+            self._notify(agent, message)
 
 
 def _fetch_config(url: str) -> WorkerBusConfig:
@@ -803,6 +831,8 @@ def _fetch_config(url: str) -> WorkerBusConfig:
     fields = {f.name for f in dataclasses.fields(WorkerBusConfig)}
     known = {k: v for k, v in data.items() if k in fields}
     known.setdefault("coordinator_host", urllib.parse.urlsplit(url).hostname)
+    if "lost_after" in known and known["lost_after"] is None:
+        known["lost_after"] = math.inf  # JSON has no infinity
     try:
         return WorkerBusConfig(**known)
     except (TypeError, ValueError) as e:

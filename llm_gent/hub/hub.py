@@ -145,7 +145,7 @@ class Hub(Asker):
         """Start the hub: bind the bus, start its services, begin accepting connections.
 
         Raises:
-            zmq.ZMQError: A bus port is in use; nothing was started.
+            zmq.ZMQError: The bus's port is in use; nothing was started.
         """
         self._bus.bind()
         self._bus.on_request(self._handle_bus_request)

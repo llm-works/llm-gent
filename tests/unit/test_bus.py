@@ -3,12 +3,16 @@
 
 """Tests for the bus module: protocol, discovery and registry (unit tests only)."""
 
+import asyncio
 import math
 import threading
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from appinfra.runtime import Chan, StopSignal
+from fastapi import FastAPI
 
 from llm_gent.bus.client import HUB, Client
 from llm_gent.bus.protocol import (
@@ -31,7 +35,8 @@ from llm_gent.bus.registry import (
     AgentRegistry,
     AgentType,
 )
-from llm_gent.bus.transport import WorkerBusConfig, ZMQWorkerBus
+from llm_gent.bus.transport import CoordinatorBusConfig, WorkerBusConfig, ZMQWorkerBus
+from llm_gent.runtime.server.management import create_bus_routes
 
 
 pytestmark = pytest.mark.unit
@@ -335,6 +340,41 @@ class TestDiscover:
 
         with pytest.raises(ConnectionError, match="expected object, got str"):
             ZMQWorkerBus.discover(MagicMock(), "http://hub")
+
+    @staticmethod
+    def _served(config: dict[str, Any]) -> bytes:
+        """What the hub's HTTP API answers for ``config``."""
+        app = FastAPI()
+        app.include_router(create_bus_routes(config))
+
+        async def get() -> bytes:
+            transport = httpx.ASGITransport(app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://hub") as client:
+                return (await client.get("/bus/config")).content
+
+        return asyncio.run(get())
+
+    def test_the_programs_of_a_hub_without_a_limit_have_none(self, urlopen):
+        """It arrives as null: JSON has no infinity."""
+        urlopen.body.return_value = self._served({"router_port": 1, "lost_after": math.inf})
+
+        bus = ZMQWorkerBus.discover(MagicMock(), "http://hub")
+
+        assert bus._config == WorkerBusConfig("hub", 1, math.inf)
+
+    @pytest.mark.parametrize("lost_after", ["0", "-1", '"soon"'])
+    def test_an_answer_with_no_valid_limit_is_a_connection_error(self, urlopen, lost_after):
+        urlopen.body.return_value = f'{{"router_port": 1, "lost_after": {lost_after}}}'.encode()
+
+        with pytest.raises(ConnectionError, match="lost_after must be over 0"):
+            ZMQWorkerBus.discover(MagicMock(), "http://hub")
+
+
+@pytest.mark.parametrize("config", [CoordinatorBusConfig, WorkerBusConfig])
+@pytest.mark.parametrize("lost_after", [0, -1.0, math.nan, None])
+def test_a_bus_config_takes_no_limit_that_is_not_over_0(config, lost_after):
+    with pytest.raises(ValueError, match="lost_after must be over 0"):
+        config(lost_after=lost_after)
 
 
 # =============================================================================

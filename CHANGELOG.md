@@ -212,6 +212,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ("Assertion failed").
 - `Hub.ask`, `ask_stream` and `feedback` reach agents of programs outside the hub; before, they
   raised `KeyError`.
+- `Hub.stop_agent` ends the runner of an agent in another program; before, only the hub's shutdown
+  did.
 - `llm-gent serve` answers `GET /bus/config`, which a program outside the hub asks for how to join;
   a bus it discovers connects to the host of the hub's URL, not to `localhost`.
 - `llm-gent serve` no longer logs a failed shutdown notice when it stops: a second `Hub.stop()` does

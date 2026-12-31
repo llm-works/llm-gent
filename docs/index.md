@@ -163,9 +163,13 @@ with PlatformFactory(lg).with_bus(bus.link()).from_config({"llm": llm_config}) a
     agent = AgentFactory(platform).from_config(config)  # with "chat" and "bus" sections
     agent.start()
     runner = AgentRunner(lg, AgentHandler(agent), agent.name, bus)
-    services.spawn(runner).join()  # until the hub stops, or runner.request_shutdown()
+    services.spawn(runner).join()  # until the hub stops it, or runner.request_shutdown()
     agent.stop()
 ```
+
+The runner ends when the hub stops, or stops its agent. It is not told of a crash of the hub: it
+runs until it is stopped, and its agent is on the bus of the next hub once its runner is started
+again.
 
 ### A lead and its helpers
 

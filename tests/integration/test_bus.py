@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from functools import partialmethod
 from typing import Any, ClassVar
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import zmq
@@ -875,6 +875,20 @@ class TestStop:
         with pytest.raises(ChanClosedError):
             client.submit("a", ask, LIMIT)
 
+    def test_a_program_s_bus_without_a_socket_fails_what_waits_for_it(self, swarm, test_logger):
+        bus = ZMQWorkerBus(test_logger, WorkerBusConfig())
+        client, full = bus.client("asker"), zmq.ZMQError(errno.EMFILE)
+        with ThreadPoolExecutor(1) as pool:
+            waiting = pool.submit(client.submit, "a", AskRequest(question="hi"), LIMIT)
+            send_until(lambda: None, holds(lambda: client._bus.pending_count == 1))
+
+            no_socket = patch("zmq.asyncio.Context.socket", side_effect=full)
+            with no_socket, pytest.raises(NotReadyError) as failed:
+                swarm.services.spawn(bus).wait_ready(LIMIT)
+
+            assert waiting.result(LIMIT).error == "the bus has stopped"
+        assert "Too many open files" in str(failed.value.__cause__)
+
 
 class _Blocked:
     """A Handler whose ask lasts until ``release``."""
@@ -1156,13 +1170,15 @@ class TestAKilledProgram:
             swarm.join(program, str(i))
         return _connections(swarm.hub)
 
-    def test_the_hub_gives_up_its_connection_to_a_silent_one(self, others, swarm, start):
-        """As after a network failure that nobody was told of."""
+    @pytest.mark.parametrize("size", [2, 20_000_000], ids=["small", "large"])
+    def test_the_hub_gives_up_its_connection_to_a_silent_one(self, others, swarm, start, size):
+        """As after a network failure that nobody was told of, also with half a message sent."""
         process, news = start(_port(swarm.hub))
         news.get(timeout=LIMIT)
         assert len(_connections(swarm.hub) - others) == 1
 
         os.kill(process.pid, signal.SIGSTOP)
+        swarm.hub.publish("news", FeedbackRequest(message="x" * size))
 
         send_until(lambda: None, holds(lambda: _connections(swarm.hub) == others))
 

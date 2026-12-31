@@ -333,11 +333,11 @@ class ShutdownResponse(Response):
 
 
 class ShutdownNotice(Message):
-    """Hub broadcasts impending shutdown to all agents.
+    """Hub broadcasts impending shutdown to all agents, or tells one that it was stopped.
 
-    System-tier broadcast — not a request, no response expected.
-    Agents should clean up within the grace period before the hub
-    tears down the bus.
+    System-tier — not a request, no response expected. After a
+    broadcast, agents should clean up within the grace period before
+    the hub tears down the bus.
     """
 
     message_type: ClassVar[str] = "shutdown_notice"

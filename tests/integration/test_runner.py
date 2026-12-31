@@ -462,6 +462,20 @@ class TestAgentRunnerService:
         assert answers == [Answer(f"from {name}", "s-new") for name in names]
         assert handlers["two"].feedback_calls == ["well done"]
 
+    def test_the_runner_of_an_agent_that_the_hub_stops_ends(self, hub, services, bus, test_logger):
+        """In order, and only that one: the program's other agent works on."""
+        tasks = {}
+        for name in ("stopped", "other"):
+            tasks[name] = services.spawn(AgentRunner(test_logger, MockHandler(), name, bus))
+            tasks[name].wait_ready()
+
+        hub.stop_agent("stopped")
+
+        assert tasks["stopped"].join(10.0)
+        assert tasks["stopped"].state is TaskState.SUCCEEDED
+        assert hub.ask("other", "hi", timeout=10.0).response
+        assert tasks["other"].state is TaskState.RUNNING
+
     def test_the_runners_unregister_before_the_bus_stops(self, hub, services, bus, test_logger):
         """Stopping the Services at once: a runner still needs the bus as it ends."""
         services.spawn(AgentRunner(test_logger, MockHandler(), "ext-agent", bus)).wait_ready()
