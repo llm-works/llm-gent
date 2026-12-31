@@ -6,6 +6,7 @@
 The Hub is the single coordinator for a swarm. It owns:
 - Unified agent registry (membership, health, config, state)
 - appinfra Services on a runtime of its own (injected agents as services, with restart policies)
+- the platform that its agents on a thread share; one in a process of its own opens one there
 - the bus of its process, one of those services: the hub asks agents of other programs over it,
   its own (injected) ones through a mailbox each. One of those with a BusTrait is on the bus too,
   to ask other agents and be asked by them
@@ -22,7 +23,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import FlatTimeout, Runtime, Scope
+from appinfra.runtime import FlatTimeout, Runtime, Scope, Target
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -44,10 +45,13 @@ from ..bus.protocol import (
     UnregisterResponse,
 )
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
+from ..core.platform import Config as PlatformConfig
+from ..core.platform import Platform
 from ..mailbox import Config as MailboxConfig
 from ..runtime.asker import Asker
 from ..runtime.service import (
     AgentService,
+    OwnPlatform,
     end_agent,
     mailbox_config_of,
     spawn_agent,
@@ -94,7 +98,7 @@ class Hub(Asker):
 
         hub = Hub(lg, config)
         hub.start()
-        hub.start_agent("my-agent", agent_config, llm_config)
+        hub.start_agent("my-agent", agent_config)
         answer = hub.ask("my-agent", "hello")
         hub.ask("my-agent", "and again", session=answer.session)
         hub.stop()
@@ -111,8 +115,8 @@ class Hub(Asker):
     ) -> None:
         self._lg = lg
         self._config = config
-        self._llm_config = llm_config
-        self._learn_config = learn_config
+        self._platform_config = PlatformConfig(llm=llm_config or {}, memory=learn_config)
+        self._platform: Platform | None = None  # what agents on a thread share; start() opens it
         self._variables = variables or {}
         self._factory_module = factory_module
 
@@ -142,12 +146,18 @@ class Hub(Asker):
     # =========================================================================
 
     def start(self) -> None:
-        """Start the hub: bind the bus, start its services, begin accepting connections.
+        """Start the hub: open the platform, bind the bus, start its services, accept connections.
 
         Raises:
             zmq.ZMQError: The bus's port is in use; nothing was started.
         """
-        self._bus.bind()
+        platform = self._own_platform().open(self._lg)  # first: it fails without its database
+        try:
+            self._bus.bind()
+        except Exception:
+            platform.close()
+            raise
+        self._platform = platform
         self._bus.on_request(self._handle_bus_request)
         self._bus.subscribe(HEARTBEAT, self._handle_heartbeat_response)
         self._runtime.start()
@@ -167,7 +177,7 @@ class Hub(Asker):
         2. Broadcast ShutdownNotice so the agents of other programs can clean up.
         3. Stop the injected agents, all at once, and clean up after each.
         4. Wait the grace period, or until every other agent has unregistered.
-        5. Stop the other services, the bus among them, then their runtime.
+        5. Stop the other services, the bus among them, then close the platform and stop the runtime.
 
         Takes at most ``stop_timeout``, the grace period and a few seconds. Does nothing on a hub
         that is not running.
@@ -181,6 +191,8 @@ class Hub(Asker):
         self._await_agents_leaving()
 
         self._services.cancel(self._config.stop_timeout).join()
+        if self._platform is not None:
+            self._platform.close()  # its agents have ended, but for a thread left running
         self._runtime.cancel().join()
         self._services = None  # last: a stop that was interrupted can be repeated
         self._lg.info("hub stopped")
@@ -259,13 +271,7 @@ class Hub(Asker):
     # Agent lifecycle (injected agents)
     # =========================================================================
 
-    def start_agent(
-        self,
-        name: str,
-        config: DotDict,
-        llm_config: Any | None = None,
-        learn_config: Any | None = None,
-    ) -> AgentEntry:
+    def start_agent(self, name: str, config: DotDict) -> AgentEntry:
         """Start an injected agent as a service on the hub's runtime.
 
         Registers the agent and spawns an AgentService with restart policy, returning once it
@@ -277,13 +283,11 @@ class Hub(Asker):
         self._require_free(name)  # at once: a start or stop of it under way may take long
         with self._turn(name):
             self._require_free(name)
-            entry = self._start_injected(name, config, llm_config, learn_config)
+            entry = self._start_injected(name, config)
         self._lg.info("agent started", extra={"agent": name})
         return entry
 
-    def _start_injected(
-        self, name: str, config: DotDict, llm_config: Any | None, learn_config: Any | None
-    ) -> AgentEntry:
+    def _start_injected(self, name: str, config: DotDict) -> AgentEntry:
         """Take the name and start the agent's service; if that fails, give the name up."""
         config["name"] = name
         start = object()
@@ -295,7 +299,7 @@ class Hub(Asker):
 
         self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
-            self._spawn_service(name, config, llm_config, learn_config)
+            self._spawn_service(name, config)
         except Exception:
             if self._injected.get(name) is start:  # else a signal's stop() here gave it up
                 self._registry.unregister(name)
@@ -316,15 +320,25 @@ class Hub(Asker):
         ):
             raise ValueError(f"agent name {name} is taken")
 
-    def _spawn_service(
-        self, name: str, config: DotDict, llm_config: Any | None, learn_config: Any | None
-    ) -> ServiceTask:
+    def _own_platform(self) -> OwnPlatform:
+        """A platform on the hub's settings and its bus, yet to be opened."""
+        return OwnPlatform(self._platform_config, self._bus.link())
+
+    def _platform_for(self, target: Target) -> Platform | OwnPlatform:
+        """What an agent is built on: the hub's platform, or one of its own in its own process."""
+        if target is Target.ISOLATED:
+            return self._own_platform()
+        assert self._platform is not None, "start() opens it"
+        return self._platform
+
+    def _spawn_service(self, name: str, config: DotDict) -> ServiceTask:
         """Spawn the agent's AgentService with restart policy; return once it runs.
 
-        Respects the ``execution`` config field: ``"thread"`` runs it on a thread,
-        ``"process"`` (default) in a process of its own. Each run, restarts
-        included, gets an AgentService of its own.
+        Respects the ``execution`` config field: ``"thread"`` runs it on a thread, on the platform
+        it shares with the others there, ``"process"`` (default) in a process of its own, on one of
+        its own. Each run, restarts included, gets an AgentService of its own.
         """
+        target = target_of(config)
         runs = itertools.count()
 
         def make() -> AgentService:
@@ -334,11 +348,9 @@ class Hub(Asker):
                 lg=self._lg,
                 agent_name=name,
                 config=config,
-                llm_config=llm_config or self._llm_config,
+                platform=self._platform_for(target),
                 runs=self._runs.chan,
                 mailbox_config=mailbox_config_of(config, self._config.mailbox),
-                bus=self._bus.link(),
-                learn_config=learn_config or self._learn_config,
                 variables=self._variables,
                 factory_module=config.get("module", self._factory_module),
             )
@@ -351,7 +363,7 @@ class Hub(Asker):
         return spawn_agent(
             self._started_services(),
             make,
-            target=target_of(config),
+            target=target,
             restart=policy,
             stop_timeout=self._config.stop_timeout,
         )

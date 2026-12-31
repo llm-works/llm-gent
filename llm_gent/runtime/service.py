@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
@@ -28,6 +28,7 @@ from appinfra.service import (
 
 from ..bus.client import Link
 from ..core.errors import ConfigError
+from ..core.platform import Config as PlatformConfig
 from ..core.platform import Factory as PlatformFactory
 from ..core.platform import Platform
 from ..core.traits.builtin.bus import BusTrait
@@ -108,17 +109,33 @@ def end_agent(services: Services, name: str, timeout: float) -> ServiceTask | No
     return task
 
 
+@dataclass(frozen=True)
+class OwnPlatform:
+    """The platform an agent in a process of its own opens there: a built one cannot be sent to it.
+
+    Its agent can use the bus that ``bus`` leads to.
+    """
+
+    config: PlatformConfig
+    bus: Link
+
+    def open(self, lg: Logger) -> Platform:
+        """Build the platform, which is the caller's to close."""
+        return PlatformFactory(lg).with_bus(self.bus).from_config(self.config)
+
+
 class AgentService(AsyncService):
     """Wraps agent creation and execution as an appinfra AsyncService.
 
-    ``runs`` is where a run tells the hub that it can be asked, through a mailbox with the limits
-    of ``mailbox_config``. An agent with a ``BusTrait`` joins the bus that ``bus`` leads to.
+    The agent is built on ``platform``, which stays its owner's to close; an :class:`OwnPlatform` is
+    opened and closed here. ``runs`` is where a run tells the hub that it can be asked, through a
+    mailbox with the limits of ``mailbox_config``.
 
     Lifecycle:
-    - setup(): Create platform, factory, agent, start agent, tell the hub, then join the bus if the
+    - setup(): Create factory, agent, start agent, tell the hub, then join the platform's bus if the
       agent has a BusTrait (ready after both)
     - run(): Serve the agent through its runner until the service is cancelled or retired
-    - finalize(): Close the mailbox, stop the agent, close the platform
+    - finalize(): Close the mailbox, stop the agent
     """
 
     def __init__(
@@ -126,34 +143,30 @@ class AgentService(AsyncService):
         lg: Logger,
         agent_name: str,
         config: DotDict,
-        llm_config: Any,
+        platform: Platform | OwnPlatform,
         runs: Chan[RunStarted],
         mailbox_config: MailboxConfig,
-        bus: Link,
-        learn_config: Any | None = None,
         variables: dict[str, str] | None = None,
         factory_module: str = "llm_gent.agents.default",
     ) -> None:
         self._lg = lg
         self._agent_name = agent_name
         self._config = config
-        self._llm_config = llm_config
+        self._platform = platform
         self._runs = runs
         self._mailbox_config = mailbox_config
-        self._bus = bus
-        self._learn_config = learn_config
         self._variables = variables or {}
         self._factory_module = factory_module
         self._agent: Any = None
         self._runner: ManagedAgentRunner | None = None
-        self._platform: Platform | None = None
+        self._opened: Platform | None = None
 
     @property
     def name(self) -> str:
         return self._agent_name
 
     async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
-        """Create platform, load factory, create and start agent, tell the hub it can be asked."""
+        """Load factory, create and start agent, tell the hub it can be asked."""
         await this_task().call(self._set_up)
 
     async def run(self) -> None:
@@ -163,7 +176,7 @@ class AgentService(AsyncService):
         await self._runner.serve()
 
     async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
-        """Disconnect the runner, stop the agent, then close the platform."""
+        """Disconnect the runner, then stop the agent."""
         await this_task().call(self._release)
 
     def retire(self) -> None:
@@ -177,12 +190,8 @@ class AgentService(AsyncService):
         # The run's logger: in a process of its own, the one whose records reach the parent
         self._lg = this_task().lg
         schedule_interval = self._extract_schedule()  # a bad one fails before anything is built
-        platforms = PlatformFactory(self._lg).with_bus(self._bus)
-        self._platform = platforms.from_config(
-            {"llm": self._llm_config or {}, "memory": self._learn_config}
-        )
         try:
-            self._agent = self._create_agent(self._platform)
+            self._agent = self._create_agent(self._open_platform())
             self._agent.start()
             self._runner = ManagedAgentRunner(
                 lg=self._lg,
@@ -198,6 +207,13 @@ class AgentService(AsyncService):
             self._release()
             raise
         self._lg.info("agent service setup complete", extra={"agent": self._agent_name})
+
+    def _open_platform(self) -> Platform:
+        """The platform given, or one of this run's own, for _release() to close."""
+        if not isinstance(self._platform, OwnPlatform):
+            return self._platform
+        self._opened = self._platform.open(self._lg)
+        return self._opened
 
     def _create_agent(self, platform: Platform) -> Any:
         """The agent its factory makes of the config; ConfigError if that gives it another name."""
@@ -217,14 +233,16 @@ class AgentService(AsyncService):
 
     def _release(self) -> None:
         """Disconnect the runner, stop the agent (a no-op unless it started, or once
-        stopped), then close the platform."""
+        stopped), then close the platform if this run has opened it."""
         self._disconnect_runner()
         if self._agent is not None:
             try:
                 self._agent.stop()
             except Exception as e:
                 self._lg.warning("agent stop failed", extra={"exception": e})
-        self._close_platform()
+        if self._opened is not None:
+            self._opened.close()
+            self._opened = None
 
     def _disconnect_runner(self) -> None:
         """End the agent's mailbox, if a runner was made; a failure is logged."""
@@ -236,12 +254,6 @@ class AgentService(AsyncService):
             self._lg.warning(
                 "runner disconnect failed", extra={"agent": self._agent_name, "exception": e}
             )
-
-    def _close_platform(self) -> None:
-        """Close the platform's shared clients."""
-        if self._platform is not None:
-            self._platform.close()
-            self._platform = None
 
     def _load_factory(self, platform: Any) -> Any:
         """Load agent factory from module."""

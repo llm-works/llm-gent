@@ -13,6 +13,7 @@ import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, ClassVar
+from unittest.mock import MagicMock
 
 import pytest
 from appinfra import DotDict
@@ -60,7 +61,7 @@ from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
 from llm_gent.runtime import AgentHandler, AgentRunner, Answer
 from llm_gent.runtime.link import RunStarted
 from llm_gent.runtime.server import AgentServerConfig
-from llm_gent.runtime.service import spawn_agent, stop_agent
+from llm_gent.runtime.service import OwnPlatform, spawn_agent, stop_agent
 from tests.integration._agents import BusAgent, HandMailbox
 from tests.integration._ports import bind_on_a_free_port, serve_on_a_free_port
 from tests.integration._zmq import holds, send_until
@@ -963,6 +964,19 @@ class TestInjectedAgentService:
 
         assert task.state is TaskState.STOPPED
         assert hub._services.current("svc-agent", timeout=1.0) is None
+
+    def test_agents_on_a_thread_share_a_platform_that_outlives_each(self, hub, monkeypatch):
+        """None opens one of its own, and it closes as the hub stops."""
+        monkeypatch.setattr(OwnPlatform, "open", MagicMock(side_effect=AssertionError))
+        hub.start_agent("a", _echo_config("a", "thread"))
+        hub.start_agent("b", _echo_config("b", "thread"))
+
+        hub.stop_agent("a")
+
+        assert not hub._platform._closed
+        assert hub.ask("b", "hello", timeout=20.0).response == "b: hello"
+        hub.stop()
+        assert hub._platform._closed
 
     def test_process_agent_ends_on_its_signal(self, hub):
         """The isolated agent's run returns once stopped: its process exits 0, not by a signal."""
