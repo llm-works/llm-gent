@@ -37,8 +37,7 @@ from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner
 
 from ..unit.test_runner import MockHandler, StubService, _managed
 from ..unit.test_sessions import _agent
-from ._ports import bind_on_a_free_port
-from .test_hub import _start_hub
+from ._hub import hub_on_a_free_port
 
 
 pytestmark = pytest.mark.integration
@@ -429,9 +428,8 @@ class TestAgentRunnerService:
     @pytest.fixture
     def hub_on_port(self, test_logger):
         """A started hub, and its bus's port."""
-        hub, port = bind_on_a_free_port(lambda p: _start_hub(test_logger, p))
-        yield hub, port
-        hub.stop()
+        with hub_on_a_free_port(test_logger) as started:
+            yield started
 
     @pytest.fixture
     def hub(self, hub_on_port):

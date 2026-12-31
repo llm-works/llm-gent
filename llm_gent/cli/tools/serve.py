@@ -7,19 +7,23 @@ from __future__ import annotations
 
 import argparse
 import signal
-from collections.abc import Callable, Generator, Hashable
-from contextlib import closing
+from collections.abc import Callable, Generator, Hashable, Iterator
+from contextlib import closing, contextmanager
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
 from appinfra.app.fastapi import Lazy, Server, ServerBuilder
 from appinfra.app.tools import Tool, ToolConfig
-from appinfra.runtime import Inbox
+from appinfra.runtime import Inbox, Runtime
+from appinfra.service import Services
 
 
 if TYPE_CHECKING:
     from ...bus.protocol import Response as BusResponse
+    from ...bus.transport import ZMQCoordinatorBus
+    from ...core.platform import Config as PlatformConfig
+    from ...core.platform import Platform
     from ...core.traits.builtin.memory import MemoryConfig
     from ...hub import Hub, HubConfig
     from ...runtime.server import AgentServerConfig
@@ -71,18 +75,35 @@ class ServeTool(Tool):
         config = AgentServerConfig.from_dict(raw_config)
         self._apply_cli_overrides(config)
 
-        learn_config = self._create_learn_config(config)
-        hub = self._create_hub(config, learn_config)
-        hub.start()
-
-        try:
+        with self._running_hub(config) as hub:
             self._start_agents(hub, config)
             self._log_startup(config, hub)
             self._run_server(config, hub)
-        finally:
-            hub.stop()
 
         return 0
+
+    @contextmanager
+    def _running_hub(self, config: AgentServerConfig) -> Iterator[Hub]:
+        """The hub on this program's one runtime, with its bus and platform; all end with the block."""
+        from ...bus.transport import ZMQCoordinatorBus
+        from ...core.platform import Config as PlatformConfig
+        from ...core.platform import Factory as PlatformFactory
+
+        hub_config = self._hub_config(config.hub)
+        platform_config = PlatformConfig(llm=config.llm, memory=self._create_learn_config(config))
+        bus = ZMQCoordinatorBus(self.lg, hub_config.bus)
+        platforms = PlatformFactory(self.lg).with_bus(bus.link())
+        with platforms.from_config(platform_config) as platform, Runtime(self.lg) as runtime:
+            bus.bind()
+            hub = self._create_hub(hub_config, runtime, bus, platform, platform_config)
+            services = Services.start(runtime)
+            try:
+                services.spawn(bus).wait_ready()
+                hub.start()
+                yield hub
+            finally:
+                hub.stop()
+                services.cancel(hub_config.stop_timeout).join()
 
     def _create_learn_config(self, config: AgentServerConfig) -> MemoryConfig | None:
         """Build the platform learn-block dict from server configuration.
@@ -110,17 +131,24 @@ class ServeTool(Tool):
             # Note: identity is set per-agent in factory
         )
 
-    def _create_hub(self, config: AgentServerConfig, learn_config: MemoryConfig | None) -> Hub:
-        """Create and configure the swarm hub."""
-        from appinfra import DotDict
-
+    def _create_hub(
+        self,
+        config: HubConfig,
+        runtime: Runtime,
+        bus: ZMQCoordinatorBus,
+        platform: Platform,
+        platform_config: PlatformConfig,
+    ) -> Hub:
+        """Create the hub, its agents' configs filled in from the command line's variables."""
         from ...hub import Hub
 
         return Hub(
-            lg=self.lg,
-            config=self._hub_config(config.hub),
-            llm_config=DotDict(config.llm),
-            learn_config=learn_config,
+            self.lg,
+            config,
+            runtime,
+            bus,
+            platform,
+            platform_config,
             variables=self._parse_env_vars(),
         )
 

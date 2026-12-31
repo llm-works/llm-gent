@@ -60,16 +60,16 @@ class RunsService(AsyncService):
     name = "hub-agents"
     default_target = Target.LOCAL  # where the registry is
 
-    def __init__(self, registry: Registry, runtime: Runtime) -> None:
-        """Keeps them in ``registry``; the runs are asked on ``runtime``."""
+    def __init__(self, registry: Registry, scope: Scope[Task]) -> None:
+        """Keeps them in ``registry``; the runs are asked in ``scope``."""
         self._registry = registry
-        self._runtime = runtime
+        self._scope = scope
         self.chan: Chan[RunStarted] = Chan(None)
 
     async def run(self) -> None:
         """Accept each run as it starts."""
         async for msg in self.chan:
-            run = Run(msg.name, msg.client, self._runtime)
+            run = Run(msg.name, msg.client, self._scope)
             if self._registry.run_started(msg.name, run, msg.activity):
                 msg.accepted.answer(None)
             else:

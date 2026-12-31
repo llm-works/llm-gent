@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from appinfra.runtime import Chan, ChanClosedError, Promise, StopSignal
+from appinfra.runtime import Chan, ChanClosedError, Promise, StoppedError, StopSignal
 
 from llm_gent.bus.client import Call
 from llm_gent.bus.delivery import Delivery, deliver, new_reply
@@ -205,6 +205,14 @@ class TestRun:
         [last] = Run("a", MagicMock(), MagicMock(spawn=cancelled)).stream(REQUEST, 5.0)
 
         assert last.error == "agent a has stopped"
+
+    def test_one_that_comes_once_the_hub_has_stopped_fails(self):
+        """The error of the ended scope would say that the caller was stopped."""
+        scope = MagicMock(spawn=MagicMock(side_effect=StoppedError("the scope was cancelled")))
+
+        [last] = Run("a", MagicMock(), scope).stream(REQUEST, 5.0)
+
+        assert (last.id, last.success, last.error) == (REQUEST.id, False, "agent a has stopped")
 
     def test_a_reply_is_read_to_its_end_though_the_asking_has_ended(self, runtime):
         steps = [AskProgress(id="1", name=str(i)) for i in range(20)]

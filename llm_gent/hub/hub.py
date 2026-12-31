@@ -5,11 +5,14 @@
 
 The Hub is the single coordinator for a swarm. It owns:
 - Unified agent registry (membership, health, config, state)
-- appinfra Services on a runtime of its own (injected agents as services, with restart policies)
-- the platform that its agents on a thread share; one in a process of its own opens one there
-- the bus of its process, one of those services: the hub asks agents of other programs over it,
-  its own (injected) ones through a mailbox each. One of those with a BusTrait is on the bus too,
-  to ask other agents and be asked by them
+- appinfra Services (injected agents as services, with restart policies)
+
+It is given what it shares with the rest of its program, and ends none of it:
+- the runtime its services run on
+- the platform that its agents on a thread are built on
+- the program's bus: the hub asks agents of other programs over it, its own (injected) ones through
+  a mailbox each. One of those with a BusTrait is on the bus too, to ask other agents and be asked
+  by them
 
 All agent operations go through the Hub: start, stop, ask, feedback.
 """
@@ -23,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import FlatTimeout, Runtime, Scope, Target
+from appinfra.runtime import FlatTimeout, Runtime, Scope, Target, Task
 from appinfra.service import RestartPolicy, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -75,6 +78,7 @@ _TURN_SECS = 0.1
 class HubConfig:
     """Configuration for the swarm hub."""
 
+    # For whoever makes the hub's bus: the hub is given it
     bus: CoordinatorBusConfig = field(default_factory=CoordinatorBusConfig)
     # Limits of an injected agent's mailbox, unless its config has a "mailbox" section: with
     # capacity requests waiting, by default 100, it is busy, and who asks tries again later
@@ -92,11 +96,14 @@ class Hub(Asker):
     """Swarm hub coordinator.
 
     Single entry point for all agent operations: registration, lifecycle,
-    communication, and monitoring.
+    communication, and monitoring. ``runtime``, ``bus`` and ``platform`` are the program's, which
+    ends them after the hub. An agent in a process of its own opens a platform there, from
+    ``platform_config``.
 
     Usage::
 
-        hub = Hub(lg, config)
+        hub = Hub(lg, config, runtime, bus, platform, platform_config)  # before the bus runs
+        services.spawn(bus).wait_ready()
         hub.start()
         hub.start_agent("my-agent", agent_config)
         answer = hub.ask("my-agent", "hello")
@@ -108,30 +115,37 @@ class Hub(Asker):
         self,
         lg: Logger,
         config: HubConfig,
-        llm_config: Any = None,
-        learn_config: Any = None,
+        runtime: Runtime,
+        bus: ZMQCoordinatorBus,
+        platform: Platform,
+        platform_config: PlatformConfig,
         variables: dict[str, str] | None = None,
         factory_module: str = "llm_gent.agents.default",
     ) -> None:
         self._lg = lg
         self._config = config
-        self._platform_config = PlatformConfig(llm=llm_config or {}, memory=learn_config)
-        self._platform: Platform | None = None  # what agents on a thread share; start() opens it
+        self._platform = platform
+        self._platform_config = platform_config
         self._variables = variables or {}
         self._factory_module = factory_module
-
-        self._bus = ZMQCoordinatorBus(lg, config.bus)
-        self._client = self._bus.client(HUB)
+        self._bus = bus
+        self._client = bus.client(HUB)
         self._registry = Registry(dead_timeout=config.dead_timeout)
-        self._runtime = Runtime(lg)  # started by start()
-        self._runs = RunsService(self._registry, self._runtime)
+        self._runtime = runtime
+        self._scope: Scope[Task] = Scope(runtime)  # what the hub runs there, for its stop to end
+        self._runs = RunsService(self._registry, self._scope)
         self._services: Services | None = None  # started by start()
         # The injected agents by name, starting ones too: a token of the start each came from
         self._injected: dict[str, object] = {}
-        # Those of them that other programs know to be on the bus
-        self._on_bus: set[str] = set()
+        self._on_bus: set[str] = set()  # those of them that other programs know to be on the bus
         # By agent name; re-entrant, as a signal handler may call stop() on the thread that has one
         self._turns: dict[str, threading.RLock] = {}
+        self._listen_on_bus()
+
+    def _listen_on_bus(self) -> None:
+        """Handle what comes for the hub; a bus that runs before refuses other programs' agents."""
+        self._bus.on_request(self._handle_bus_request)
+        self._bus.subscribe(HEARTBEAT, self._handle_heartbeat_response)
 
     @property
     def registry(self) -> Registry:
@@ -146,38 +160,23 @@ class Hub(Asker):
     # =========================================================================
 
     def start(self) -> None:
-        """Start the hub: open the platform, bind the bus, start its services, accept connections.
-
-        Raises:
-            zmq.ZMQError: The bus's port is in use; nothing was started.
-        """
-        platform = self._own_platform().open(self._lg)  # first: it fails without its database
-        try:
-            self._bus.bind()
-        except Exception:
-            platform.close()
-            raise
-        self._platform = platform
-        self._bus.on_request(self._handle_bus_request)
-        self._bus.subscribe(HEARTBEAT, self._handle_heartbeat_response)
-        self._runtime.start()
+        """Start the hub's own services; from then on it starts agents. A hub runs once."""
         spawner = RunSpawner(self._runtime, self._registry)
-        self._services = Services.start(spawner, scope=Scope(self._runtime))
-        self._services.spawn(self._bus).wait_ready()
+        self._services = Services.start(spawner, scope=self._scope)
         self._services.spawn(self._runs)
         heartbeat = HeartbeatService(self._lg, self._bus, self._config.health_check_interval)
         self._services.spawn(heartbeat)
         self._lg.info("hub started")
 
     def stop(self, reason: str = "") -> None:
-        """Stop all agents and shut down the bus.
+        """Stop all agents, then the hub's own services; its bus, platform and runtime run on.
 
         Sequence:
         1. End the heartbeat service (no more challenges).
         2. Broadcast ShutdownNotice so the agents of other programs can clean up.
         3. Stop the injected agents, all at once, and clean up after each.
         4. Wait the grace period, or until every other agent has unregistered.
-        5. Stop the other services, the bus among them, then close the platform and stop the runtime.
+        5. Stop the hub's other services, and what is left of the asks.
 
         Takes at most ``stop_timeout``, the grace period and a few seconds. Does nothing on a hub
         that is not running.
@@ -191,9 +190,7 @@ class Hub(Asker):
         self._await_agents_leaving()
 
         self._services.cancel(self._config.stop_timeout).join()
-        if self._platform is not None:
-            self._platform.close()  # its agents have ended, but for a thread left running
-        self._runtime.cancel().join()
+        self._scope.cancel().join()  # an ask whose reply is not read on would wait there for good
         self._services = None  # last: a stop that was interrupted can be repeated
         self._lg.info("hub stopped")
 
@@ -320,15 +317,10 @@ class Hub(Asker):
         ):
             raise ValueError(f"agent name {name} is taken")
 
-    def _own_platform(self) -> OwnPlatform:
-        """A platform on the hub's settings and its bus, yet to be opened."""
-        return OwnPlatform(self._platform_config, self._bus.link())
-
     def _platform_for(self, target: Target) -> Platform | OwnPlatform:
         """What an agent is built on: the hub's platform, or one of its own in its own process."""
         if target is Target.ISOLATED:
-            return self._own_platform()
-        assert self._platform is not None, "start() opens it"
+            return OwnPlatform(self._platform_config, self._bus.link())
         return self._platform
 
     def _spawn_service(self, name: str, config: DotDict) -> ServiceTask:
