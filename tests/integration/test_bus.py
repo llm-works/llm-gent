@@ -576,6 +576,17 @@ class TestNames:
         with pytest.raises(ChanClosedError):
             forgotten.notices.recv(LIMIT)
 
+    def test_another_program_cannot_take_an_agent_off_the_bus(self, swarm, stranger, serve):
+        """A shutdown notice for one agent counts only if it is the hub's."""
+        serve(swarm.join(swarm.hub, "a"), _echo)
+
+        stranger.send(ShutdownNotice(), "a")
+
+        stranger.send(RegisterRequest(agent_id="b"), None)
+        assert stranger.recv().success  # the hub has taken the notice before
+        answer = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
+        assert (answer.error, answer.success) == (None, True)
+
     @pytest.mark.parametrize("following", ["hub", "other program", "not on the bus"])
     @pytest.mark.parametrize("home", ["hub", "program"])
     def test_an_agent_the_hub_forgot_does_not_unregister_the_next(
@@ -1193,6 +1204,25 @@ class TestAKilledProgram:
                 lambda: swarm.hub.publish("news", FeedbackRequest(message="hi")),
                 holds(lambda: _connections(swarm.hub) == others),
             )
+
+    def test_the_hub_logs_that_it_cannot_tell_it_of_its_agents_stop(
+        self, others, swarm, monkeypatch
+    ):
+        """If it only lost its connection, the agent works on."""
+        monkeypatch.setattr(swarm.hub, "_lg", MagicMock())
+        with _connected_stranger(swarm, b"gone") as gone:
+            gone.send(RegisterRequest(agent_id="there"), None)
+            assert gone.recv().success
+        send_until(lambda: None, holds(lambda: _connections(swarm.hub) == others))
+
+        swarm.hub.forget(swarm.hub.holder("there"))
+
+        warning = swarm.hub._lg.warning
+        send_until(lambda: None, holds(lambda: warning.called))
+        warning.assert_called_once_with(
+            "agent off the bus, but its program is not connected to be told",
+            extra={"agent": "there"},
+        )
 
     def test_a_program_gives_up_its_connection_to_a_silent_hub(
         self, lost_after, start, test_logger

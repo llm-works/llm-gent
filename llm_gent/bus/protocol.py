@@ -333,7 +333,7 @@ class ShutdownResponse(Response):
 
 
 class ShutdownNotice(Message):
-    """Hub broadcasts impending shutdown to all agents, or tells one that it was stopped.
+    """Hub broadcasts impending shutdown to all agents, or tells one that it is off the bus.
 
     System-tier — not a request, no response expected. After a
     broadcast, agents should clean up within the grace period before

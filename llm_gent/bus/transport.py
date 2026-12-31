@@ -279,9 +279,13 @@ class _Bus(AsyncService):
             removed = f"agent {note.name} was removed from the bus"
             await self._drop(note.name, removed)
             if isinstance(note.agent, bytes):  # its program does not know
-                notice = ShutdownNotice(reason=removed).to_envelope()
+                notice = ShutdownNotice(reason=removed, grace_period_secs=0.0).to_envelope()
                 notice.target = note.name
-                await self._sent(note.agent, notice)
+                if not await self._sent(note.agent, notice):
+                    self._lg.warning(
+                        "agent off the bus, but its program is not connected to be told",
+                        extra={"agent": note.name},
+                    )
 
     # -------------------------------------------------------------------------
     # Requests
@@ -533,8 +537,10 @@ class _Bus(AsyncService):
                 await self._disown(frames[0], envelope.source, message.id)
         elif isinstance(message, RequestAbandoned):
             self._abandoned(frames[0], envelope.target or HUB, message.id)
-        elif isinstance(message, ShutdownNotice) and envelope.target is not None:
-            self._notify(self._agents.get(envelope.target), message)
+        elif isinstance(message, ShutdownNotice) and frames[0] == self._upstream:
+            name = envelope.target or HUB  # an agent here, which the hub has dropped
+            self._notify(self._agents.get(name), message)
+            await self._drop(name, message.reason)
 
     @staticmethod
     def _notify(agent: Join | bytes | None, message: Message) -> None:

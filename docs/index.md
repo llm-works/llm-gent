@@ -167,9 +167,10 @@ with PlatformFactory(lg).with_bus(bus.link()).from_config({"llm": llm_config}) a
     agent.stop()
 ```
 
-The runner ends when the hub stops, or stops its agent. It is not told of a crash of the hub: it
-runs until it is stopped, and its agent is on the bus of the next hub once its runner is started
-again.
+The runner ends when the hub stops, stops its agent or cleans that up as dead
+(`Hub.cleanup_dead_agents`). It is not told if its program is not connected at that moment, nor of a
+crash of the hub: it runs until it is stopped, and its agent is on the bus again once its runner is
+started again.
 
 ### A lead and its helpers
 

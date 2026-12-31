@@ -462,8 +462,11 @@ class TestAgentRunnerService:
         assert answers == [Answer(f"from {name}", "s-new") for name in names]
         assert handlers["two"].feedback_calls == ["well done"]
 
-    def test_the_runner_of_an_agent_that_the_hub_stops_ends(self, hub, services, bus, test_logger):
+    def test_the_runner_of_an_agent_that_the_hub_stops_ends(
+        self, hub, services, bus, test_logger, monkeypatch
+    ):
         """In order, and only that one: the program's other agent works on."""
+        monkeypatch.setattr(bus, "_lg", MagicMock())
         tasks = {}
         for name in ("stopped", "other"):
             tasks[name] = services.spawn(AgentRunner(test_logger, MockHandler(), name, bus))
@@ -473,6 +476,7 @@ class TestAgentRunnerService:
 
         assert tasks["stopped"].join(10.0)
         assert tasks["stopped"].state is TaskState.SUCCEEDED
+        bus._lg.warning.assert_not_called()
         assert hub.ask("other", "hi", timeout=10.0).response
         assert tasks["other"].state is TaskState.RUNNING
 
