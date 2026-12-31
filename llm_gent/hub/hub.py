@@ -419,6 +419,7 @@ class Hub(Asker):
         """Remove other programs' dead agents from registry and bus, and publish their leaving.
 
         The runner of one that is alive after all ends, and is not restarted.
+        If its program is not connected, it runs on.
         """
         # Before the cleanup: a name it frees may be another program's at once
         holders = {a.id: self._bus.holder(a.id) for a in self._registry.list_agents()}

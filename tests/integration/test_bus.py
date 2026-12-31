@@ -1520,6 +1520,19 @@ def test_a_bus_may_wait_for_a_silent_program_without_a_limit(test_logger, contex
     contexts[-1].destroy(linger=0)
 
 
+@pytest.mark.parametrize("lost_after", [0.004, 0.0005])
+def test_a_bus_checks_its_connections_however_small_the_limit_is(test_logger, lost_after):
+    """To ZMQ, 0 ms is no limit."""
+    bus = ZMQCoordinatorBus(test_logger, CoordinatorBusConfig(lost_after=lost_after))
+    options = (zmq.HEARTBEAT_IVL, zmq.HEARTBEAT_TIMEOUT, zmq.TCP_MAXRT)
+
+    sock = bus._new_socket(zmq.ROUTER)
+
+    values = [sock.getsockopt(option) for option in options]
+    sock.context.destroy(linger=0)
+    assert min(values) > 0, values
+
+
 class TestFailedBind:
     """A hub's bus whose bind fails leaves nothing open."""
 

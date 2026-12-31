@@ -239,8 +239,8 @@ class _Bus(AsyncService):
         sock.setsockopt(zmq.SNDHWM, 0)  # no limit: past one, a send fails
         # A connection is given up once ZMQ gets no answer for lost_after seconds: not every one
         # that breaks is reported, and only a program that knows connects again
-        lost_after = int(min(self._lost_after * 1000, _MAX_MS))
-        sock.setsockopt(zmq.HEARTBEAT_IVL, lost_after // _WORDS)
+        lost_after = int(min(max(self._lost_after * 1000, _WORDS), _MAX_MS))
+        sock.setsockopt(zmq.HEARTBEAT_IVL, lost_after // _WORDS)  # at least 1: 0 is none
         sock.setsockopt(zmq.HEARTBEAT_TIMEOUT, lost_after)
         sock.setsockopt(zmq.TCP_MAXRT, lost_after)  # ZMQ asks nothing while half a message waits
         return sock
@@ -695,7 +695,7 @@ class ZMQCoordinatorBus(_Bus):
         For an agent that has ended, or is taken for dead, without
         unregistering; its name is free again. If another holds the name
         by now, that one stays. An agent of another program gets a
-        shutdown notice.
+        shutdown notice, if that is connected.
         """
         with contextlib.suppress(ChanClosedError):  # stopped: it knows no agent any more
             self._notes.post(holder)
