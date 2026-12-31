@@ -601,9 +601,9 @@ class AgentRunner(BaseAgentRunner, AsyncService):
         return {"ticks": 0, "errors": 0}
 
     def _handle_shutdown_notice(self, notice: ShutdownNotice) -> None:
-        """Handle hub shutdown broadcast — begin graceful shutdown."""
+        """Begin graceful shutdown: the hub is stopping, or has taken this agent off the bus."""
         self._lg.info(
-            "hub shutdown notice received",
+            "shutdown notice received",
             extra={
                 "agent": self._agent_id,
                 "reason": notice.reason,

@@ -132,10 +132,7 @@ class ServeTool(Tool):
 
         return HubConfig(
             bus=CoordinatorBusConfig(
-                router_port=hub_yaml.router_port,
-                pub_port=hub_yaml.pub_port,
-                sub_port=hub_yaml.sub_port,
-                lost_after=hub_yaml.lost_after,
+                router_port=hub_yaml.router_port, lost_after=hub_yaml.lost_after
             ),
             dead_timeout=hub_yaml.dead_timeout,
             health_check_interval=hub_yaml.health_check_interval,
@@ -201,7 +198,7 @@ class ServeTool(Tool):
 
         The routes are built in the server's process (``Lazy``): a FastAPI router does not pickle.
         """
-        bus = config.hub.model_dump(include={"router_port", "pub_port", "sub_port", "lost_after"})
+        bus = config.hub.model_dump(include={"router_port", "lost_after"})
         return (
             ServerBuilder(self.lg, "agent-gateway")
             .with_config(config.server)

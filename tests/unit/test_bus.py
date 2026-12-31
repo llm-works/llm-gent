@@ -3,16 +3,21 @@
 
 """Tests for the bus module: protocol, discovery and registry (unit tests only)."""
 
+import asyncio
 import math
 import threading
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import httpx
 import pytest
 from appinfra.runtime import Chan, StopSignal
+from fastapi import FastAPI
 
 from llm_gent.bus.client import HUB, Client
 from llm_gent.bus.protocol import (
     MESSAGE_REGISTRY,
+    VERSION,
     AgentBusy,
     AgentStats,
     Envelope,
@@ -30,7 +35,8 @@ from llm_gent.bus.registry import (
     AgentRegistry,
     AgentType,
 )
-from llm_gent.bus.transport import WorkerBusConfig, ZMQWorkerBus
+from llm_gent.bus.transport import CoordinatorBusConfig, WorkerBusConfig, ZMQWorkerBus
+from llm_gent.runtime.server.management import create_bus_routes
 
 
 pytestmark = pytest.mark.unit
@@ -52,7 +58,7 @@ class TestEnvelope:
 
         assert restored.msg_type == "test"
         assert restored.payload == {"key": "value"}
-        assert restored.version == 1
+        assert restored.version == VERSION
 
     def test_source_and_target(self):
         """Envelope preserves source and target fields."""
@@ -92,9 +98,17 @@ class TestEnvelope:
         with pytest.raises(ValueError, match="unknown message type"):
             env.unwrap(MESSAGE_REGISTRY)
 
+    def test_unwrap_of_another_version_raises(self):
+        """Also of a type that is known: it may mean something else there."""
+        env = RegisterRequest(agent_id="a").to_envelope()
+        env.version = VERSION + 1
+
+        with pytest.raises(ValueError, match=f"version {VERSION + 1} .* not {VERSION}"):
+            env.unwrap(MESSAGE_REGISTRY)
+
 
 class TestMessages:
-    """Tests for v1 protocol messages."""
+    """Tests for the protocol's messages."""
 
     def test_request_has_id(self):
         """Requests get auto-generated IDs."""
@@ -299,21 +313,21 @@ class TestDiscover:
     def test_the_bus_gets_the_hubs_config(self, urlopen, url):
         """Fields it does not know are left out."""
         urlopen.body.return_value = (
-            b'{"coordinator_host": "10.0.1.5", "router_port": 1, "pub_port": 2, "sub_port": 3,'
+            b'{"coordinator_host": "10.0.1.5", "router_port": 1, "lost_after": 2.0,'
             b' "unknown_field": "ignored"}'
         )
 
         bus = ZMQWorkerBus.discover(MagicMock(), url)
 
         urlopen.assert_called_once_with("http://hub:8080/bus/config", timeout=5)
-        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2.0)
 
     def test_a_hub_that_names_no_host_is_the_one_asked(self, urlopen):
-        urlopen.body.return_value = b'{"router_port": 1, "pub_port": 2, "sub_port": 3}'
+        urlopen.body.return_value = b'{"router_port": 1, "lost_after": 2.0}'
 
         bus = ZMQWorkerBus.discover(MagicMock(), "http://10.0.1.5:8080")
 
-        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2, 3)
+        assert bus._config == WorkerBusConfig("10.0.1.5", 1, 2.0)
 
     def test_an_unreachable_hub_is_a_connection_error(self, urlopen):
         urlopen.side_effect = OSError("refused")
@@ -326,6 +340,41 @@ class TestDiscover:
 
         with pytest.raises(ConnectionError, match="expected object, got str"):
             ZMQWorkerBus.discover(MagicMock(), "http://hub")
+
+    @staticmethod
+    def _served(config: dict[str, Any]) -> bytes:
+        """What the hub's HTTP API answers for ``config``."""
+        app = FastAPI()
+        app.include_router(create_bus_routes(config))
+
+        async def get() -> bytes:
+            transport = httpx.ASGITransport(app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://hub") as client:
+                return (await client.get("/bus/config")).content
+
+        return asyncio.run(get())
+
+    def test_the_programs_of_a_hub_without_a_limit_have_none(self, urlopen):
+        """It arrives as null: JSON has no infinity."""
+        urlopen.body.return_value = self._served({"router_port": 1, "lost_after": math.inf})
+
+        bus = ZMQWorkerBus.discover(MagicMock(), "http://hub")
+
+        assert bus._config == WorkerBusConfig("hub", 1, math.inf)
+
+    @pytest.mark.parametrize("lost_after", ["0", "-1", '"soon"'])
+    def test_an_answer_with_no_valid_limit_is_a_connection_error(self, urlopen, lost_after):
+        urlopen.body.return_value = f'{{"router_port": 1, "lost_after": {lost_after}}}'.encode()
+
+        with pytest.raises(ConnectionError, match="lost_after must be over 0"):
+            ZMQWorkerBus.discover(MagicMock(), "http://hub")
+
+
+@pytest.mark.parametrize("config", [CoordinatorBusConfig, WorkerBusConfig])
+@pytest.mark.parametrize("lost_after", [0, -1.0, math.nan, None])
+def test_a_bus_config_takes_no_limit_that_is_not_over_0(config, lost_after):
+    with pytest.raises(ValueError, match="lost_after must be over 0"):
+        config(lost_after=lost_after)
 
 
 # =============================================================================

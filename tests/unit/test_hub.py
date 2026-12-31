@@ -227,7 +227,7 @@ class TestHubHeartbeat:
 
     def test_heartbeat_p2p_updates_registry(self, hub):
         """Agent-initiated p2p heartbeat updates registry and returns response."""
-        from llm_gent.bus.protocol import AgentStats, HeartbeatRequest
+        from llm_gent.bus.protocol import AgentStats
 
         hub.registry.register("worker-1")
         req = HeartbeatRequest(
@@ -255,7 +255,7 @@ class TestHubHeartbeat:
 
     def test_heartbeat_p2p_via_bus_request(self, hub):
         """HeartbeatRequest on DEALER is dispatched to p2p handler."""
-        from llm_gent.bus.protocol import AgentStats, HeartbeatRequest
+        from llm_gent.bus.protocol import AgentStats
 
         hub.registry.register("worker-1")
         req = HeartbeatRequest(agent_id="worker-1", stats=AgentStats(ticks=7))
@@ -698,19 +698,6 @@ class TestBroadcastErrorPaths:
 
         lg.warning.assert_called()
         assert "failed to publish membership notice" in lg.warning.call_args[0][0]
-
-
-class TestHeartbeatResponseOldProtocol:
-    """Tests for heartbeat response handler edge cases."""
-
-    def test_heartbeat_request_on_pubsub_logs_warning(self, hub, lg):
-        """HeartbeatRequest on pub/sub logs old protocol warning."""
-        req = HeartbeatRequest(agent_id="old-agent")
-        hub._handle_heartbeat_response(req)
-
-        lg.warning.assert_called()
-        msg = lg.warning.call_args[0][0]
-        assert "old protocol" in msg
 
 
 class TestHubStartAgent:

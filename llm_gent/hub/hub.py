@@ -145,7 +145,7 @@ class Hub(Asker):
         """Start the hub: bind the bus, start its services, begin accepting connections.
 
         Raises:
-            zmq.ZMQError: A bus port is in use; nothing was started.
+            zmq.ZMQError: The bus's port is in use; nothing was started.
         """
         self._bus.bind()
         self._bus.on_request(self._handle_bus_request)
@@ -416,7 +416,11 @@ class Hub(Asker):
         self._lg.info("agent stopped", extra={"agent": name})
 
     def cleanup_dead_agents(self) -> list[str]:
-        """Remove other programs' dead agents from registry and bus, and publish their leaving."""
+        """Remove other programs' dead agents from registry and bus, and publish their leaving.
+
+        The runner of one that is alive after all ends, and is not restarted.
+        If its program is not connected, it runs on.
+        """
         # Before the cleanup: a name it frees may be another program's at once
         holders = {a.id: self._bus.holder(a.id) for a in self._registry.list_agents()}
         dead = self._registry.cleanup_dead()
@@ -561,14 +565,7 @@ class Hub(Asker):
         return ErrorResponse(id=req.id, acknowledged=True)
 
     def _handle_heartbeat_response(self, message: Message) -> None:
-        """Handle heartbeat response on pub/sub topic (agent responding to broadcast)."""
-        if isinstance(message, HeartbeatRequest):
-            self._lg.warning(
-                "received HeartbeatRequest on pub/sub (old protocol); "
-                "agent should send HeartbeatResponse instead",
-                extra={"agent_id": message.agent_id},
-            )
-            return
+        """Handle a heartbeat response on the heartbeat topic (agent responding to broadcast)."""
         if not isinstance(message, HeartbeatResponse):
             return
         self._registry.heartbeat(message.agent_id, message.stats)
