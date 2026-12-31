@@ -9,7 +9,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from appinfra.runtime import Chan, ChanClosedError, StopSignal
+from appinfra.runtime import Chan, ChanClosedError, Promise, StopSignal
 
 from llm_gent.bus.client import Call
 from llm_gent.bus.delivery import Delivery, deliver, new_reply
@@ -161,8 +161,10 @@ class TestRun:
 
     @pytest.fixture
     def asking(self):
-        """The task that asks."""
-        return MagicMock()
+        """The task that asks, which has ended."""
+        end: Promise[Any] = Promise()
+        end.settle(None)
+        return MagicMock(ended=lambda: contextlib.nullcontext(end))
 
     @pytest.fixture
     def runtime(self, asking):
@@ -191,13 +193,28 @@ class TestRun:
 
         asking.cancel.assert_called_once_with()
 
-    def test_one_the_hubs_stop_has_ended_fails(self, asking):
-        """The hub's runtime cancels the asking, which closes the reply."""
+    @pytest.mark.parametrize("closes", [True, False])
+    def test_one_the_hubs_stop_has_ended_fails(self, asking, closes):
+        """The hub's runtime cancels the asking: it closes the reply only if it had begun."""
 
         def cancelled(*call: Any, **_: Any) -> Any:
-            call[-1].close()  # the reply
+            if closes:
+                call[-1].close()  # the reply
             return asking
 
         [last] = Run("a", MagicMock(), MagicMock(spawn=cancelled)).stream(REQUEST, 5.0)
 
         assert last.error == "agent a has stopped"
+
+    def test_a_reply_is_read_to_its_end_though_the_asking_has_ended(self, runtime):
+        steps = [AskProgress(id="1", name=str(i)) for i in range(20)]
+        response = AskResponse(id="1", response="that")
+
+        async def ask(delivery: Delivery) -> Response:
+            for step in steps:
+                await delivery.reply.asend(step)
+            return response
+
+        chunks = Run("a", MagicMock(ask=ask), runtime).stream(REQUEST, 5.0)
+
+        assert list(chunks) == [*steps, response]

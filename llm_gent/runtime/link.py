@@ -9,7 +9,18 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from appinfra.runtime import Chan, ChanClosedError, ChanReply, Runtime, Target
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    ChanRecv,
+    ChanReply,
+    Promise,
+    Runtime,
+    StopSignal,
+    Target,
+    TaskDone,
+    select,
+)
 
 from ..bus.client import callers_stop
 from ..bus.delivery import deliver, is_final, new_reply
@@ -61,12 +72,25 @@ class Run:
         call = (deliver, self._name, self._client.ask, request, reply)
         asking = self._runtime.spawn(*call, name=f"ask-{self._name}", target=Target.LOCAL)
         try:
-            while not final:
-                chunk = reply.recv(timeout, stop=stop)
-                final = is_final(chunk)
-                yield chunk
+            with asking.ended() as end:
+                while not final:
+                    chunk = _next_chunk(reply, end, timeout, stop)
+                    final = is_final(chunk)
+                    yield chunk
         except ChanClosedError:  # the hub has stopped, and so the asking
             yield Response(id=request.id, success=False, error=f"agent {self._name} has stopped")
         finally:
             reply.close()
             asking.cancel()
+
+
+def _next_chunk(
+    reply: Chan[Response], end: Promise[TaskDone], timeout: float | None, stop: StopSignal | None
+) -> Response:
+    """The next chunk of ``reply``; ChanClosedError if its task, which ``end`` is of, left none."""
+    ready, received = select(ChanRecv(reply), ChanRecv(end), timeout=timeout, stop=stop)
+    if ready == 1:
+        reply.close()  # a task cancelled before its first step has not closed it
+        return reply.recv(0)
+    chunk: Response = received
+    return chunk
