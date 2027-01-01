@@ -36,7 +36,7 @@ from llm_gent.bus.registry import (
     AgentType,
 )
 from llm_gent.bus.transport import CoordinatorBusConfig, WorkerBusConfig, ZMQWorkerBus
-from llm_gent.runtime.server.management import create_bus_routes
+from llm_gent.server.management import create_bus_routes
 
 
 pytestmark = pytest.mark.unit

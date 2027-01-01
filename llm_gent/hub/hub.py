@@ -48,8 +48,7 @@ from ..bus.protocol import (
 )
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, ZMQCoordinatorBus
 from ..core._platform import Platform
-from ..core.agent import RunnableAgent
-from ..runtime.asker import Asker
+from ..core.agent import Asker, RunnableAgent
 from ..runtime.service import (
     AgentService,
     BaseAgentService,

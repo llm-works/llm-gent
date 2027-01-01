@@ -12,12 +12,12 @@ from typing import TYPE_CHECKING, Any, Self
 
 from fastapi import APIRouter
 
-from ....runtime.server.protocol.base import Request, Response
+from ....server.protocol.base import Request, Response
 from ..base import BaseTrait
 
 
 if TYPE_CHECKING:
-    from ....runtime.server.http import HTTPServer
+    from ....server.http import HTTPServer
     from ...agent import Agent
 
 
@@ -119,7 +119,7 @@ class HTTPTrait(BaseTrait):
 
     def _build_server(self, agent: Agent) -> HTTPServer:
         """Build an HTTPServer from ``self.config`` + the agent's router factory."""
-        from ....runtime.server.http import HTTPServer, HTTPServerConfig
+        from ....server.http import HTTPServer, HTTPServerConfig
 
         router_factory = self._get_router_factory(agent)
         title = self.config.title or f"{agent.name} API"
@@ -134,7 +134,7 @@ class HTTPTrait(BaseTrait):
 
     def _get_router_factory(self, agent: Agent) -> Callable[[], APIRouter]:
         """Return the agent's own ``create_routes``, or the default one."""
-        from ....runtime.server.routes import create_agent_routes
+        from ....server.routes import create_agent_routes
 
         create_routes: Callable[[], APIRouter] | None = getattr(agent, "create_routes", None)
         if create_routes is None:
@@ -279,7 +279,7 @@ class HTTPTrait(BaseTrait):
         Returns:
             Protocol response message.
         """
-        from ....runtime.server.protocol.v1 import (
+        from ....server.protocol.v1 import (
             CompleteRequest,
             FeedbackRequest,
             ForgetRequest,
@@ -309,13 +309,13 @@ class HTTPTrait(BaseTrait):
 
     def _handle_health(self, request: Request) -> Response:
         """Handle health check request."""
-        from ....runtime.server.protocol.v1 import HealthResponse
+        from ....server.protocol.v1 import HealthResponse
 
         return HealthResponse(id=request.id, status="ok", agent_name=self.agent.name)
 
     def _handle_complete(self, request: Request) -> Response:
         """Handle completion request."""
-        from ....runtime.server.protocol.v1 import CompleteRequest, CompleteResponse
+        from ....server.protocol.v1 import CompleteRequest, CompleteResponse
 
         if self._handler is None:
             return self._complete_error(request.id, "No HTTP handler configured")
@@ -340,7 +340,7 @@ class HTTPTrait(BaseTrait):
 
     def _complete_error(self, request_id: str, error: str) -> Response:
         """Build a CompleteResponse error."""
-        from ....runtime.server.protocol.v1 import CompleteResponse
+        from ....server.protocol.v1 import CompleteResponse
 
         return CompleteResponse(
             id=request_id,
@@ -354,7 +354,7 @@ class HTTPTrait(BaseTrait):
 
     def _handle_remember(self, request: Request) -> Response:
         """Handle remember request."""
-        from ....runtime.server.protocol.v1 import RememberRequest, RememberResponse
+        from ....server.protocol.v1 import RememberRequest, RememberResponse
 
         if self._handler is None:
             return RememberResponse(
@@ -375,7 +375,7 @@ class HTTPTrait(BaseTrait):
 
     def _handle_forget(self, request: Request) -> Response:
         """Handle forget request."""
-        from ....runtime.server.protocol.v1 import ForgetRequest, ForgetResponse
+        from ....server.protocol.v1 import ForgetRequest, ForgetResponse
 
         if self._handler is None:
             return ForgetResponse(id=request.id, success=False, error="No HTTP handler configured")
@@ -392,7 +392,7 @@ class HTTPTrait(BaseTrait):
 
     def _handle_recall(self, request: Request) -> Response:
         """Handle recall request."""
-        from ....runtime.server.protocol.v1 import RecallRequest, RecallResponse
+        from ....server.protocol.v1 import RecallRequest, RecallResponse
 
         if self._handler is None:
             return RecallResponse(id=request.id, success=False, error="No HTTP handler configured")
@@ -426,7 +426,7 @@ class HTTPTrait(BaseTrait):
 
     def _handle_feedback(self, request: Request) -> Response:
         """Handle feedback request."""
-        from ....runtime.server.protocol.v1 import FeedbackRequest, FeedbackResponse
+        from ....server.protocol.v1 import FeedbackRequest, FeedbackResponse
 
         if self._handler is None:
             return FeedbackResponse(

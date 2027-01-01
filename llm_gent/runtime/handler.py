@@ -12,8 +12,8 @@ from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
 
+from ..core.agent.answer import Answer
 from ..core.agent.chat import OnAskStep
-from .answer import Answer
 
 
 @runtime_checkable

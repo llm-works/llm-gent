@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
-from ...bus import protocol as bus
+from ..bus import protocol as bus
 from .protocol.management import (
     AskAgentRequest,
     FeedbackAgentRequest,

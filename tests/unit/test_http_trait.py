@@ -10,8 +10,8 @@ from appinfra import DotDict
 
 from llm_gent import HTTPConfig, HTTPTrait
 from llm_gent.core.llm.caller import CallResult
-from llm_gent.runtime.server.http import HTTPServer, HTTPServerConfig
-from llm_gent.runtime.server.protocol.v1 import (
+from llm_gent.server.http import HTTPServer, HTTPServerConfig
+from llm_gent.server.protocol.v1 import (
     CompleteRequest,
     CompleteResponse,
     FeedbackRequest,
@@ -452,7 +452,7 @@ class TestHTTPTraitHandleRequest:
 
     def test_handle_unknown_message_type(self, http_trait):
         # Create a request with unknown message type
-        from llm_gent.runtime.server.protocol.base import Request
+        from llm_gent.server.protocol.base import Request
 
         class UnknownRequest(Request):
             message_type = "unknown_type"
@@ -502,7 +502,7 @@ class TestHTTPTraitHandleRequest:
 
         resp = http_trait.handle_request(req)
 
-        from llm_gent.runtime.server.protocol.v1 import RecallResponse
+        from llm_gent.server.protocol.v1 import RecallResponse
 
         assert isinstance(resp, RecallResponse)
         assert resp.success is False
@@ -512,7 +512,7 @@ class TestHTTPTraitHandleRequest:
         """Verify successful recall returns facts serialized correctly."""
         from llm_gent.agents.default import Agent as DefaultAgent
         from llm_gent.core.traits.builtin.memory import MemoryTrait
-        from llm_gent.runtime.server.protocol.v1 import RecallResponse
+        from llm_gent.server.protocol.v1 import RecallResponse
 
         # Setup mock scored facts
         mock_fact = MagicMock()
@@ -669,7 +669,7 @@ class TestHTTPTraitIPCLoop:
 
     def test_ipc_loop_handles_handler_exception(self, mock_logger):
         """Verify IPC loop sends error response when handler raises."""
-        from llm_gent.runtime.server.protocol.v1 import HealthRequest
+        from llm_gent.server.protocol.v1 import HealthRequest
 
         # Create mock agent
         mock_agent = MagicMock()

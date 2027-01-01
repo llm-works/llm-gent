@@ -54,14 +54,14 @@ from llm_gent.bus.transport import (
     ZMQWorkerBus,
 )
 from llm_gent.cli.tools.serve import ServeTool
-from llm_gent.core.agent import AskStep, ChatAnswer, ExecutionResult, OnAskStep
+from llm_gent.core.agent import Answer, AskStep, ChatAnswer, ExecutionResult, OnAskStep
 from llm_gent.core.traits import BusTrait
 from llm_gent.hub import AgentHealth, AgentType, Hub
 from llm_gent.platform import Factory as PlatformFactory
-from llm_gent.runtime import AgentHandler, AgentRunner, Answer
+from llm_gent.runtime import AgentHandler, AgentRunner
 from llm_gent.runtime.link import RunStarted
-from llm_gent.runtime.server.config import AgentServerConfig
 from llm_gent.runtime.service import OwnPlatform, spawn_agent, stop_agent
+from llm_gent.server.config import AgentServerConfig
 from tests.integration._agents import BusAgent, HandMailbox
 from tests.integration._hub import hub_on_a_free_port
 from tests.integration._ports import serve_on_a_free_port

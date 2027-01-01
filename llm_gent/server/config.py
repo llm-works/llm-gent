@@ -14,8 +14,8 @@ from appinfra import DotDict
 from appinfra.app.fastapi.config import ApiConfig
 from pydantic import BaseModel, Field, field_validator
 
-from ...core.traits.builtin.directive import Directive
-from ...hub import HubConfig
+from ..core.traits.builtin.directive import Directive
+from ..hub import HubConfig
 
 
 class LearnBackendConfig(BaseModel):

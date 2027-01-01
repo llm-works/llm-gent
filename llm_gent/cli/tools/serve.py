@@ -23,9 +23,9 @@ if TYPE_CHECKING:
     from ...core.traits.builtin.memory import MemoryConfig
     from ...hub import Hub
     from ...platform import PlatformServiceConfig, RunningPlatform
-    from ...runtime.server.config import AgentServerConfig
-    from ...runtime.server.protocol.base import Request, Response
-    from ...runtime.server.protocol.management import AskAgentRequest
+    from ...server.config import AgentServerConfig
+    from ...server.protocol.base import Request, Response
+    from ...server.protocol.management import AskAgentRequest
 
 
 class ServeTool(Tool):
@@ -65,7 +65,7 @@ class ServeTool(Tool):
         return env_vars
 
     def run(self, **kwargs: Any) -> int:
-        from ...runtime.server.config import AgentServerConfig
+        from ...server.config import AgentServerConfig
 
         raw_config = self.app.config or DotDict()
         config = AgentServerConfig.from_dict(raw_config)
@@ -188,8 +188,8 @@ class ServeTool(Tool):
             .subprocess.with_ipc()
             .with_response_timeout(config.server.response_timeout)
             .done()
-            .routes.with_router(Lazy("llm_gent.runtime.server.management:create_management_routes"))
-            .with_router(Lazy("llm_gent.runtime.server.management:create_bus_routes", bus))
+            .routes.with_router(Lazy("llm_gent.server.management:create_management_routes"))
+            .with_router(Lazy("llm_gent.server.management:create_bus_routes", bus))
             .done()
             .uvicorn.with_config(config.server.uvicorn)
             .done()
@@ -208,7 +208,7 @@ class ServeTool(Tool):
 
         One at a time: an agent has ``response_timeout`` seconds, as its caller waits no longer.
         """
-        from ...runtime.server.protocol.base import Response
+        from ...server.protocol.base import Response
 
         while not is_shutdown():
             try:
@@ -226,7 +226,7 @@ class ServeTool(Tool):
         self, hub: Hub, inbox: Inbox, key: Hashable, request: Request, timeout: float
     ) -> None:
         """Answer one request: an ask with the agent's reply, chunk by chunk."""
-        from ...runtime.server.protocol.management import AskAgentRequest
+        from ...server.protocol.management import AskAgentRequest
 
         if not isinstance(request, AskAgentRequest):
             inbox.reply(key, self._handle_request(hub, request, timeout))
@@ -238,7 +238,7 @@ class ServeTool(Tool):
 
     def _get_ipc_handlers(self, timeout: float) -> dict[str, Callable[..., Response]]:
         """Get mapping of message types to handlers."""
-        from ...runtime.server.protocol.management import (
+        from ...server.protocol.management import (
             FeedbackAgentRequest,
             GetAgentRequest,
             GetInsightsRequest,
@@ -260,7 +260,7 @@ class ServeTool(Tool):
 
     def _handle_request(self, hub: Hub, request: Request, timeout: float) -> Response:
         """Dispatch IPC request to appropriate handler; an agent has ``timeout`` seconds."""
-        from ...runtime.server.protocol.base import Response
+        from ...server.protocol.base import Response
 
         handler = self._get_ipc_handlers(timeout).get(request.message_type)
         if handler is None:
@@ -274,7 +274,7 @@ class ServeTool(Tool):
 
     def _handle_health(self, hub: Hub, request: Request) -> Response:
         """Handle health check request."""
-        from ...runtime.server.protocol.management import MgmtHealthResponse
+        from ...server.protocol.management import MgmtHealthResponse
 
         return MgmtHealthResponse(
             id=request.id,
@@ -284,7 +284,7 @@ class ServeTool(Tool):
 
     def _handle_list_agents(self, hub: Hub, request: Request) -> Response:
         """Handle list agents request."""
-        from ...runtime.server.protocol.management import ListAgentsResponse
+        from ...server.protocol.management import ListAgentsResponse
 
         agents = hub.registry.list_agents()
         return ListAgentsResponse(
@@ -294,7 +294,7 @@ class ServeTool(Tool):
 
     def _handle_get_agent(self, hub: Hub, request: Request) -> Response:
         """Handle get agent request."""
-        from ...runtime.server.protocol.management import (
+        from ...server.protocol.management import (
             GetAgentRequest,
             GetAgentResponse,
         )
@@ -324,7 +324,7 @@ class ServeTool(Tool):
 
     def _handle_start_agent(self, hub: Hub, request: Request) -> Response:
         """Handle start agent request."""
-        from ...runtime.server.protocol.management import StartAgentResponse
+        from ...server.protocol.management import StartAgentResponse
 
         # TODO: start_agent needs config -- this HTTP handler needs rework
         return StartAgentResponse(
@@ -333,7 +333,7 @@ class ServeTool(Tool):
 
     def _handle_stop_agent(self, hub: Hub, request: Request) -> Response:
         """Handle stop agent request."""
-        from ...runtime.server.protocol.management import (
+        from ...server.protocol.management import (
             StopAgentRequest,
             StopAgentResponse,
         )
@@ -353,7 +353,7 @@ class ServeTool(Tool):
 
     def _handle_feedback_agent(self, timeout: float, hub: Hub, request: Request) -> Response:
         """Handle feedback request, which the agent has ``timeout`` seconds to take."""
-        from ...runtime.server.protocol.management import (
+        from ...server.protocol.management import (
             FeedbackAgentRequest,
             FeedbackAgentResponse,
         )
@@ -371,7 +371,7 @@ class ServeTool(Tool):
 
     def _handle_get_insights(self, hub: Hub, request: Request) -> Response:
         """Handle get insights request."""
-        from ...runtime.server.protocol.management import (
+        from ...server.protocol.management import (
             GetInsightsRequest,
             GetInsightsResponse,
         )

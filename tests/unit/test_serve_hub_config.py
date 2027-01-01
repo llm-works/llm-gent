@@ -10,7 +10,7 @@ from appinfra.app.fastapi import Lazy
 
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.hub import HubConfig
-from llm_gent.runtime.server.config import AgentServerConfig
+from llm_gent.server.config import AgentServerConfig
 
 
 pytestmark = pytest.mark.unit

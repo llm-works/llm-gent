@@ -57,12 +57,12 @@ from ..bus.protocol import (
     ShutdownResponse,
 )
 from ..bus.transport import HEARTBEAT, ZMQWorkerBus
+from ..core.agent.answer import Answer
 from ..core.agent.chat import AskStep, Chat, OnAskStep
 from ..mailbox import Announcement, Mailbox
 from ..mailbox import Client as MailboxClient
 from ..mailbox import Config as MailboxConfig
 from ..mailbox import Request as MailboxRequest
-from .answer import Answer
 from .handler import Handler
 from .link import Activity, RunStarted
 

@@ -13,7 +13,7 @@ from typing import Any, ClassVar
 
 from pydantic import Field
 
-from ....bus.protocol import AskRequest
+from ...bus.protocol import AskRequest
 from .base import Message, Request, Response
 
 

@@ -27,12 +27,11 @@ from llm_gent.bus.protocol import (
     UnregisterRequest,
 )
 from llm_gent.bus.transport import MEMBERSHIP
-from llm_gent.core.agent import AskStep, RunnableAgent
+from llm_gent.core.agent import Answer, AskStep, RunnableAgent
 from llm_gent.hub import Hub, HubConfig
 from llm_gent.hub.heartbeat import HeartbeatService
 from llm_gent.hub.registry import AgentHealth, AgentType
 from llm_gent.hub.runs import RunSpawner
-from llm_gent.runtime import Answer
 from llm_gent.runtime.service import OwnPlatform
 
 

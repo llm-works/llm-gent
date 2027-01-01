@@ -63,9 +63,10 @@ from llm_gent.bus.transport import (
     ZMQCoordinatorBus,
     ZMQWorkerBus,
 )
+from llm_gent.core.agent import Answer
 from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.mailbox.letter import Asked
-from llm_gent.runtime import AgentRunner, Answer
+from llm_gent.runtime import AgentRunner
 from tests.helpers import make_test_logger
 from tests.integration._agents import LIMIT, BusAgent, HandMailbox
 from tests.integration._ports import bind_on_a_free_port

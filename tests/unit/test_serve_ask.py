@@ -9,7 +9,7 @@ import pytest
 
 from llm_gent.bus.protocol import AskProgress, AskRequest, AskResponse
 from llm_gent.cli.tools.serve import ServeTool
-from llm_gent.runtime.server.protocol.management import (
+from llm_gent.server.protocol.management import (
     AskAgentRequest,
     FeedbackAgentRequest,
     FeedbackAgentResponse,

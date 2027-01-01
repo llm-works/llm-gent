@@ -18,8 +18,8 @@ from fastapi import FastAPI
 from llm_gent.bus.protocol import AskProgress, AskResponse
 from llm_gent.core.agent import Identity, SessionConfig, Sessions
 from llm_gent.core.errors import SessionNotFoundError
-from llm_gent.runtime.server.management import create_management_routes
-from llm_gent.runtime.server.protocol.management import (
+from llm_gent.server.management import create_management_routes
+from llm_gent.server.protocol.management import (
     FeedbackAgentResponse,
     GetAgentResponse,
     GetInsightsResponse,

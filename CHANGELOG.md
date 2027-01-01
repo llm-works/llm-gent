@@ -124,9 +124,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: `HubConfig` has its bus's settings as its own, `HubConfig(router_port=5556)` in place of
   `bus=`, and the `hub:` section of `llm-gent serve` has all of its settings (`HubConfigYAML` is
   removed). Both refuse an unknown setting, such as the former `pub_port`, `sub_port` and `enabled`.
-- Breaking: `AgentServerConfig` is imported from `llm_gent.runtime.server.config`. In that module,
-  `AgentConfigYAML`, `TaskConfigYAML` and `ScheduleConfigYAML` are `AgentConfig`, `TaskConfig` and
-  `ScheduleConfig`.
+- Breaking: `llm_gent.runtime.server` is now `llm_gent.server`, and `AgentServerConfig` is imported
+  from `llm_gent.server.config`. In that module, `AgentConfigYAML`, `TaskConfigYAML` and
+  `ScheduleConfigYAML` are `AgentConfig`, `TaskConfig` and `ScheduleConfig`.
 - Agents with `execution: thread` share the hub's platform. A model's `rate_limit`, 60 calls a
   minute unless set, and the memory database's connections are for all of them together; before,
   each agent had its own.

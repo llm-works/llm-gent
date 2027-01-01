@@ -30,12 +30,12 @@ from llm_gent.bus.protocol import (
     ShutdownResponse,
 )
 from llm_gent.bus.transport import HEARTBEAT
-from llm_gent.core.agent import AskStep, ChatAnswer, OnAskStep, Session
+from llm_gent.core.agent import Answer, AskStep, ChatAnswer, OnAskStep, Session
 from llm_gent.mailbox import Announcement, GoneError
 from llm_gent.mailbox import Client as MailboxClient
 from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.mailbox import Request as Letter
-from llm_gent.runtime import Answer, Handler
+from llm_gent.runtime import Handler
 from llm_gent.runtime.runner import AgentHandler, AgentRunner, ManagedAgentRunner
 
 

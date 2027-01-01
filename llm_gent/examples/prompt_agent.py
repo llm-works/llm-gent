@@ -51,7 +51,7 @@ from llm_infer.schemas.openai import FunctionCall, ToolCall
 import llm_gent
 from llm_gent import Platform, PlatformFactory
 from llm_gent.agents.default import Factory
-from llm_gent.runtime.server.config import AgentServerConfig
+from llm_gent.server.config import AgentServerConfig
 
 
 ETC = Path(llm_gent.__file__).parent / "etc"

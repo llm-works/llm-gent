@@ -12,7 +12,7 @@ import yaml
 
 from llm_gent.agents.default import Factory
 from llm_gent.core.traits.builtin.saia import SAIATrait
-from llm_gent.runtime.server.config import AgentServerConfig
+from llm_gent.server.config import AgentServerConfig
 from tests.helpers import make_platform
 
 

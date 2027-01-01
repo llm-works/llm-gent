@@ -9,9 +9,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterator
 from typing import Any
 
-from ..bus.protocol import AskProgress, AskRequest, Request, Response
-from ..core.agent.chat import AskStep
+from ...bus.protocol import AskProgress, AskRequest, Request, Response
 from .answer import Answer, answer
+from .chat import AskStep
 
 
 class Asker(ABC):
