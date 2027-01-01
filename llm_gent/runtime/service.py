@@ -19,7 +19,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import Chan, FlatTimeout, Target, this_task
+from appinfra.runtime import Chan, FlatTimeout, StoppedError, Target, this_task
 from appinfra.service import (
     AsyncService,
     DuplicateServiceError,
@@ -191,6 +191,8 @@ class BaseAgentService(AsyncService):
         schedule_interval = self._extract_schedule()  # a bad one fails before anything is built
         try:
             self._agent = self._make_agent()
+            if self.stopping.is_set():  # the stop may be over by now: nobody expects a start
+                raise StoppedError(f"agent {self._agent_name} was stopped as it started")
             self._agent.start()
             self._runner = ManagedAgentRunner(
                 lg=self._lg,

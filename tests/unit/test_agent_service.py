@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import FlatTimeout, StopSignal, Target
+from appinfra.runtime import FlatTimeout, StoppedError, StopSignal, Target
 from appinfra.service import DuplicateServiceError
 
 from llm_gent.core.errors import ConfigError
@@ -192,6 +192,26 @@ class TestSetup:
 
         assert [c[0] for c in order.mock_calls] == ["agent.start", "agent.stop"]
         assert service._runner is None
+
+    @patch("llm_gent.runtime.service.ManagedAgentRunner")
+    @patch("llm_gent.runtime.service.AgentService._load_factory")
+    def test_an_agent_stopped_as_it_is_made_is_not_started(
+        self, mock_load_factory, mock_runner_cls, service
+    ):
+        """That may take longer than the stop waits, which has returned by then."""
+        agent = _named(MagicMock(), service)
+
+        def make(*_: Any, **__: Any) -> Any:
+            service.stopping.set()
+            return agent
+
+        mock_load_factory.return_value.from_config.side_effect = make
+
+        with pytest.raises(StoppedError, match="agent test-agent was stopped as it started"):
+            asyncio.run(service.setup())
+
+        agent.start.assert_not_called()
+        mock_runner_cls.assert_not_called()
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
@@ -751,6 +771,21 @@ class TestBuiltAgentService:
 
         assert runner_cls.call_args.kwargs["agent"] is agent
         platform.close.assert_not_called()
+
+    def test_one_stopped_as_it_is_built_is_not_started_and_is_free_again(self, service, agent):
+        """As it waits for an ask of its last run, too."""
+
+        def build() -> Any:
+            service.stopping.set()
+            return agent
+
+        service._build = build
+
+        with pytest.raises(StoppedError, match="agent test-agent was stopped as it started"):
+            asyncio.run(service.setup())
+
+        agent.start.assert_not_called()
+        agent.end_run.assert_called_once_with()
 
     @pytest.mark.parametrize(
         ("other", "refused"),
