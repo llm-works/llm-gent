@@ -12,8 +12,8 @@ from appinfra.runtime import Runtime
 from appinfra.service import Services, ServiceTask
 
 from llm_gent.bus.transport import ZMQCoordinatorBus
-from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.hub import Hub, HubConfig
+from llm_gent.platform import Factory as PlatformFactory
 
 from ._ports import bind_on_a_free_port
 

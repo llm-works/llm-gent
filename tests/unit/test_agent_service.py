@@ -18,9 +18,9 @@ from appinfra.runtime import FlatTimeout, StopSignal, Target
 from appinfra.service import DuplicateServiceError
 
 from llm_gent.core.errors import ConfigError
-from llm_gent.core.platform import Config as PlatformConfig
 from llm_gent.core.traits import BusTrait
 from llm_gent.mailbox import Config as MailboxConfig
+from llm_gent.platform import Config as PlatformConfig
 from llm_gent.runtime.service import (
     AgentService,
     BuiltAgentService,

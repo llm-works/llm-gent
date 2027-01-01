@@ -45,8 +45,8 @@ from llm_saia import SAIA
 from llm_saia.core.config import DEFAULT_CALL
 from llm_saia.core.conversation import ConversationFactory
 
-from ..core.platform import SAIAFactory
 from ..core.role import Role
+from ..platform import SAIAFactory
 from .checkpoint import maybe_await
 from .context import Context
 from .state.paused_turn import PausedTurn, PausedTurnEnvelope, TurnUsage

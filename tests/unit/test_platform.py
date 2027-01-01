@@ -11,13 +11,13 @@ from appinfra import DotDict
 from pydantic import ValidationError
 
 from llm_gent.core import Role
-from llm_gent.core.platform import Config, Factory, Platform
-from llm_gent.core.platform.factory import _start_traits
+from llm_gent.core._platform.factory import _start_traits
 from llm_gent.core.traits import Registry as TraitRegistry
 from llm_gent.core.traits import TraitName
 from llm_gent.core.traits.builtin.memory import MemoryTrait
 from llm_gent.core.traits.builtin.rating import RatingTrait
 from llm_gent.core.traits.builtin.training import TrainingTrait
+from llm_gent.platform import Config, Factory, Platform
 from tests.helpers import make_platform, make_test_logger
 
 
@@ -38,14 +38,14 @@ PACKAGED = {
 @pytest.fixture
 def packaged():
     """The packaged router config, without reading the file."""
-    with patch("llm_gent.core.platform.config.packaged_llm_config", return_value=PACKAGED):
+    with patch("llm_gent.core._platform.config.packaged_llm_config", return_value=PACKAGED):
         yield
 
 
 @pytest.fixture
 def clients():
     """llm-infer's client factory as the platform factory uses it."""
-    with patch("llm_gent.core.platform.factory.LLMClientFactory") as factory:
+    with patch("llm_gent.core._platform.factory.LLMClientFactory") as factory:
         yield factory
 
 
@@ -163,7 +163,7 @@ def database():
     """The kelt Database and client the platform builds for memory; no connection is made."""
     with (
         patch("appinfra.db.pg.PG") as pg,
-        patch("llm_gent.core.platform.factory.Database") as database,
+        patch("llm_gent.core._platform.factory.Database") as database,
         patch("llm_gent.core.traits.builtin.memory.KeltClient") as kelt,
     ):
         yield {"pg": pg, "database": database, "kelt": kelt}

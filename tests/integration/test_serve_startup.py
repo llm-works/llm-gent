@@ -16,9 +16,8 @@ from appinfra import DotDict
 from appinfra.app.core.shutdown import ShutdownManager
 from appinfra.service import Services
 
-from llm_gent import MemoryTrait, Platform
+from llm_gent import MemoryTrait, Platform, RunningPlatform
 from llm_gent.cli.tools.serve import ServeTool
-from llm_gent.core.platform.service import RunningPlatform
 from llm_gent.hub import Hub
 from llm_gent.runtime.server.config import AgentServerConfig
 from llm_gent.runtime.server.protocol.management import StopAgentRequest, StopAgentResponse

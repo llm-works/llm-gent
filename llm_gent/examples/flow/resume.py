@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from appinfra.cas import FileStore
 from appinfra.log import quick_console_logger
 
-from llm_gent.core import PlatformFactory
+from llm_gent import PlatformFactory
 from llm_gent.flow import (
     HALTED,
     Context,

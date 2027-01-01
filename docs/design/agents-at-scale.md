@@ -57,7 +57,7 @@ Factories build; the platform they produce is passed around and builds nothing b
 role. A class is named without its package's name inside the package (`platform.Factory`,
 `agents.default.Factory`, `traits.Factory`); flat namespaces such as the top-level package export
 it with the prefix (`PlatformFactory`, `AgentFactory`, `TraitFactory`). `Platform` is exported by
-`llm_gent.core` and `llm_gent`.
+`llm_gent.platform` and `llm_gent`.
 
 | Object | Role |
 |---|---|
@@ -343,7 +343,9 @@ its `Context`.
 ### Packages
 
 ```
-core/       what any run has and runs on: Run, Platform and its service, Role, SAIAFactory
+core/       what any run has: Run, Role
+platform/   what it runs on: Platform, its Factory and service, SAIAFactory. What the hub needs of
+            it is in core/_platform, as the service needs the hub
 flow/       structure: the builder and its read-only tree, nodes, verbs, state, the declaration
             type (Decl), Context and Loop
 flow/run/   execution: the runner (FlowRunner) and Start, Scope and Position, the frame, the

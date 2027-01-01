@@ -29,12 +29,10 @@ from appinfra.runtime import (
 from appinfra.service import NotReadyError, Service, Services, ServiceTask, SetupError
 from pydantic import Field
 
-from ...bus.transport import ZMQCoordinatorBus
-from ...hub import AgentEntry, Hub, HubConfig
-from ..agent import RunnableAgent
-from ._platform import Platform
-from .config import Config
-from .factory import Factory
+from ..bus.transport import ZMQCoordinatorBus
+from ..core._platform import Config, Factory, Platform
+from ..core.agent import RunnableAgent
+from ..hub import AgentEntry, Hub, HubConfig
 
 
 class PlatformServiceConfig(Config):

@@ -20,9 +20,9 @@ from appinfra.runtime import Inbox
 
 if TYPE_CHECKING:
     from ...bus.protocol import Response as BusResponse
-    from ...core.platform.service import PlatformServiceConfig, RunningPlatform
     from ...core.traits.builtin.memory import MemoryConfig
     from ...hub import Hub
+    from ...platform import PlatformServiceConfig, RunningPlatform
     from ...runtime.server.config import AgentServerConfig
     from ...runtime.server.protocol.base import Request, Response
     from ...runtime.server.protocol.management import AskAgentRequest
@@ -80,13 +80,13 @@ class ServeTool(Tool):
 
     def _create_platform(self, config: AgentServerConfig) -> RunningPlatform:
         """The platform that the agents run on, started."""
-        from ...core.platform import Factory as PlatformFactory
+        from ...platform import Factory as PlatformFactory
 
         return PlatformFactory(self.lg).create(self._platform_config(config))
 
     def _platform_config(self, config: AgentServerConfig) -> PlatformServiceConfig:
         """The platform's settings, with the command line's variables for its agents' configs."""
-        from ...core.platform.service import PlatformServiceConfig
+        from ...platform import PlatformServiceConfig
 
         return PlatformServiceConfig(
             llm=config.llm,

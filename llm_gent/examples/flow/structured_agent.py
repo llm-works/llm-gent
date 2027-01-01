@@ -50,8 +50,9 @@ from typing import Any
 from appinfra.log import quick_console_logger
 from pydantic import BaseModel, ConfigDict
 
+from llm_gent import PlatformFactory
 from llm_gent.examples.flow._infra import StructuredSAIA, StructuredStubSAIAFactory
-from llm_gent.core import PlatformFactory, Role
+from llm_gent.core import Role
 from llm_gent.flow import Context, Factory, FlowRunner, StateDataclass, TypeStateFactory, verb
 
 

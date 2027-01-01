@@ -18,7 +18,7 @@ PACKAGED_LLM_CONFIG = Path(__file__).resolve().parents[2] / "etc" / "llm.yaml"
 
 
 class Config(BaseModel):
-    """Settings the platform :class:`~llm_gent.core.platform.Factory` builds a platform from.
+    """Settings the platform :class:`~llm_gent.platform.Factory` builds a platform from.
 
     ``llm`` is llm-infer's router config (``default``, ``backends``, ...),
     merged over the packaged ``etc/llm.yaml``: an empty ``llm`` uses the

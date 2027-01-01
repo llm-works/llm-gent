@@ -24,9 +24,6 @@ from .core.llm import (
     Message,
     StructuredOutputError,
 )
-from .core.platform import Factory as PlatformFactory
-from .core.platform import Platform
-from .core.platform.service import PlatformService, PlatformServiceConfig, RunningPlatform
 from .core.task import Task, TaskCompletion, TaskResult, TaskStatus
 from .core.tools import (
     BaseTool,
@@ -77,6 +74,8 @@ from .core.traits import (
     TraitBinding,
 )
 from .core.traits.factory import Factory as TraitFactory
+from .platform import Factory as PlatformFactory
+from .platform import Platform, PlatformService, PlatformServiceConfig, RunningPlatform
 from .schema import (
     SchemaManager,
     SchemaMode,

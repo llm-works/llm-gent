@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from llm_gent.agents.default import Factory
-from llm_gent.core.platform import Factory as PlatformFactory
+from llm_gent.platform import Factory as PlatformFactory
 
 
 pytestmark = [pytest.mark.e2e, pytest.mark.slow]

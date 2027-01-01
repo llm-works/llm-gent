@@ -17,11 +17,10 @@ from llm_infer.client import ChatRequest, ChatResponse, LLMClient
 from llm_infer.client import Factory as LLMInferFactory
 from llm_infer.schemas.openai import FunctionCall, ToolCall
 
-from llm_gent import AgentFactory, FileReadTool, MemoryTrait, PlatformFactory
+from llm_gent import AgentFactory, FileReadTool, MemoryTrait, Platform, PlatformFactory
 from llm_gent.agents.default import Agent, ChatAgent
 from llm_gent.agents.default import factory as default_factory
 from llm_gent.core.errors import ConfigError
-from llm_gent.core.platform import Platform
 from llm_gent.core.traits.builtin.saia import SAIATrait
 from llm_gent.core.traits.builtin.tools import ToolsTrait
 from tests.helpers import make_platform, make_test_logger

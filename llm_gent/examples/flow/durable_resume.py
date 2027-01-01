@@ -108,8 +108,9 @@ from llm_kelt.conversation import ConversationFactory as KeltConversationFactory
 from llm_saia import SAIA, ToolDef
 from llm_saia.core.backend import Backend
 
+from llm_gent import PlatformFactory
 from llm_gent.examples._clients import ANTHROPIC_MODEL, real_client
-from llm_gent.core import PlatformFactory, Role
+from llm_gent.core import Role
 from llm_gent.flow import (
     HALTED,
     Context,

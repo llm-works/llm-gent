@@ -12,8 +12,7 @@ from unittest.mock import MagicMock
 from appinfra.cas import FileStore, MemoryStore, Store
 from appinfra.log import Logger, quick_console_logger
 
-from llm_gent.core.platform import Config, Platform, SAIAFactory
-from llm_gent.core.platform.factory import _NoSAIAFactory
+from llm_gent.core._platform.factory import _NoSAIAFactory
 from llm_gent.core.tools.factory import Factory as ToolFactory
 from llm_gent.core.traits import Registry as TraitRegistry
 from llm_gent.core.traits import TraitName
@@ -22,6 +21,7 @@ from llm_gent.core.traits.builtin.rating import RatingTrait
 from llm_gent.core.traits.builtin.training import TrainingConfig, TrainingTrait
 from llm_gent.core.traits.factory import Factory as TraitFactory
 from llm_gent.flow import Factory, Flow, FlowRunner
+from llm_gent.platform import Config, Platform, SAIAFactory
 
 
 @functools.cache

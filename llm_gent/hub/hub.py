@@ -47,8 +47,8 @@ from ..bus.protocol import (
     UnregisterResponse,
 )
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, ZMQCoordinatorBus
+from ..core._platform import Platform
 from ..core.agent import RunnableAgent
-from ..core.platform import Platform
 from ..runtime.asker import Asker
 from ..runtime.service import (
     AgentService,

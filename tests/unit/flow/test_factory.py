@@ -9,9 +9,10 @@ from typing import Any
 
 import pytest
 
-from llm_gent.core import Role, SAIAFactory
+from llm_gent.core import Role
 from llm_gent.core.cost import Tracker as CostTracker
 from llm_gent.flow import Context, Factory, Flow, FlowRunner, TypeStateFactory, verb
+from llm_gent.platform import SAIAFactory
 from tests.helpers import make_platform, memory_store, run_flow
 
 from .conftest import ROLE_A, make_test_logger

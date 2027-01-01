@@ -19,12 +19,12 @@ from appinfra.time import time
 from llm_kelt.conversation import Role, SessionStorage
 from llm_saia.core.backend import ChatResponse
 
+from ...core._platform import Platform
 from ...core.agent import AskStep, Chat, ChatAnswer, OnAskStep
 from ...core.agent import RunnableAgent as BaseAgent
 from ...core.agent.session import LiveSession, SessionConfig, Sessions
 from ...core.dispatcher import Dispatcher
 from ...core.errors import ConfigError
-from ...core.platform import Platform
 from ...core.runnable import ExecutionResult
 from ...core.traits.builtin.memory import MemoryBinding, MemoryTrait
 from ...core.traits.builtin.saia import OnIteration, SAIATrait

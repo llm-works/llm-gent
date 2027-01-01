@@ -43,9 +43,9 @@ from typing import Any, Generic, TypeVar, overload
 from appinfra.log import Logger
 
 from ..core.cost import Tracker as CostTracker
-from ..core.platform import Platform
 from ..core.role import Role
 from ..core.traits import Registry as TraitRegistry
+from ..platform import Platform
 from .checkpoint import checkpoint_tag
 from .resource import COST, NO_RESOURCES, R, ResourceKey
 from .state import State

@@ -29,11 +29,11 @@ from appinfra.service import (
 )
 
 from ..bus.client import Link
+from ..core._platform import Config as PlatformConfig
+from ..core._platform import Factory as PlatformFactory
+from ..core._platform import Platform
 from ..core.agent import RunnableAgent
 from ..core.errors import ConfigError
-from ..core.platform import Config as PlatformConfig
-from ..core.platform import Factory as PlatformFactory
-from ..core.platform import Platform
 from ..core.traits.builtin.bus import BusTrait
 from ..mailbox import Config as MailboxConfig
 from .link import RunStarted

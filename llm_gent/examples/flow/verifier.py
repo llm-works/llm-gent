@@ -45,8 +45,9 @@ from dataclasses import dataclass
 
 from appinfra.log import quick_console_logger
 
+from llm_gent import PlatformFactory
 from llm_gent.examples.flow._infra import ExampleSAIA, StubSAIAFactory
-from llm_gent.core import PlatformFactory, Role
+from llm_gent.core import Role
 from llm_gent.flow import Context, Factory, FlowRunner, StateDataclass, TypeStateFactory, verb
 
 

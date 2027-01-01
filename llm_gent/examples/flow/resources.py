@@ -43,7 +43,7 @@ from typing import Any
 from appinfra.cas import MemoryStore
 from appinfra.log import quick_console_logger
 
-from llm_gent.core import PlatformFactory
+from llm_gent import PlatformFactory
 from llm_gent.flow import (
     HALTED,
     Context,

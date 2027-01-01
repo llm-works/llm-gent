@@ -23,16 +23,16 @@ from appinfra.service import NotReadyError, Services
 from llm_infer.client import ChatResponse
 from llm_infer.client import Factory as LLMClientFactory
 
-from llm_gent import AgentFactory, BusTrait, Platform, PlatformService, PlatformServiceConfig
+from llm_gent import AgentFactory, BusTrait
 from llm_gent.agents.default import Agent, ChatAgent
 from llm_gent.bus.transport import ZMQCoordinatorBus
 from llm_gent.core import Role
 from llm_gent.core.agent import AskStep, ChatAnswer, OnAskStep
-from llm_gent.core.platform import Factory as PlatformFactory
-from llm_gent.core.platform.service import RunningPlatform
 from llm_gent.flow import Factory as FlowFactory
 from llm_gent.flow import FlowRunner, verb
 from llm_gent.hub import AgentEntry, Hub, HubConfig
+from llm_gent.platform import Factory as PlatformFactory
+from llm_gent.platform import Platform, PlatformService, PlatformServiceConfig, RunningPlatform
 
 from ._zmq import holds, send_until
 
@@ -515,7 +515,7 @@ class TestCreate:
             made.append(Runtime(lg))
             return made[-1]
 
-        monkeypatch.setattr("llm_gent.core.platform.service.Runtime", make)
+        monkeypatch.setattr("llm_gent.platform.service.Runtime", make)
         return made
 
     def test_a_runtime_given_to_it_runs_on(self, platforms, runtime, ended, made):

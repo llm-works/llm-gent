@@ -334,8 +334,9 @@ free — the state is already there.
 
 A run runs on its runner's platform, not on anything of the flow's:
 `FlowRunner(lg, platform=platform)`, with `platform` built once per process by
-`PlatformFactory(lg).with_saia_factory(saia_factory).from_config({})` (both from
-`llm_gent.core`); steps read it as `ctx.platform`. A verb's `ctx.saia` is the SAIA
+`PlatformFactory(lg).with_saia_factory(saia_factory).from_config({})`; steps read it
+as `ctx.platform`. `PlatformFactory` is in `llm_gent`, `SAIAFactory` in
+`llm_gent.platform`. A verb's `ctx.saia` is the SAIA
 its role's `SAIAFactory.build(role)` returned, built once per role and shared by
 every run on the platform. Sharing is safe because the factory keeps run data
 out of it: a SAIA holds configuration only (backend, tools, system prompt), and a

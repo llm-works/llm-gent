@@ -75,8 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ctx.platform`; `PlatformFactory.with_saia_factory()` sets how roles become SAIAs. Removed:
   `saia_factory=` / `traits=` on `Flow` and `Factory`, `Factory.with_saia_factory` /
   `with_traits` and `Flow.traits`; `Flow.dispatch` requires `platform=`.
-- Breaking: `Role` and `SAIAFactory` move to `llm_gent.core`; `llm_gent.flow` no longer exports
-  them.
+- Breaking: `Role` moves to `llm_gent.core` and `SAIAFactory` to `llm_gent.platform`;
+  `llm_gent.flow` no longer exports them.
 - Breaking: runs keep their histories in the runner's store, `FlowRunner(lg, platform=, store=)`.
   Removed: `checkpoint_store=` on `Flow` and `Factory`, `Factory.with_checkpoint_store`.
   `build_canonical_flow` takes `checkpointed=` for `store=`; `resume_in_subprocess` flow builders

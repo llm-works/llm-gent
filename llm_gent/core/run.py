@@ -20,8 +20,8 @@ from typing import Any
 
 from appinfra.log import Logger
 
+from ._platform import Platform
 from .cost import Tracker as CostTracker
-from .platform import Platform
 
 
 @dataclass(eq=False, kw_only=True)

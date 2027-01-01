@@ -6,7 +6,7 @@
 A :class:`Platform` holds the shared model router, the factories (how
 roles become SAIA instances, how traits and tools are built), the trait
 registry, one SAIA per role, and the clients it was told it owns. Anyone may build one: the platform
-:class:`~llm_gent.core.platform.Factory` builds it from config, and code
+:class:`~llm_gent.platform.Factory` builds it from config, and code
 that has its own parts passes them to the constructor. Runs that share a
 platform share its SAIA instances. That is safe because a SAIA holds
 configuration only (backend, tools and their executor, system prompt,

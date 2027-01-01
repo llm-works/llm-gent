@@ -35,7 +35,7 @@ from typing import Any
 from appinfra.cas import Store
 from appinfra.log import Logger
 
-from ...core.platform import Platform
+from ...platform import Platform
 from ..context import Context
 from ..flow import Flow
 from ..history import History

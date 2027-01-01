@@ -34,8 +34,8 @@ from typing import Any, ClassVar
 
 from appinfra import DotDict
 
+from .._platform import Platform
 from ..errors import ConfigError
-from ..platform import Platform
 from ..traits import TraitName
 from ..traits.base import ScopedTrait
 from ..traits.builtin.memory import MemoryBinding, MemoryTrait
