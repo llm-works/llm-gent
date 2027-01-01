@@ -5,15 +5,15 @@ what each agent holds, and how flows run for agents.
 
 Status: the target design, built in steps. Implemented: the `Platform` (one per program, built
 by the platform `Factory` from `Config`) shared by agents and runs, with the shared clients
-injected into traits; the `PlatformService` that runs it with the bus, the hub and the agents
-(section 7); scoped platform traits with a per-agent `TraitBinding` (memory, rating)
-and a shared platform trait with no binding (training); the scope a flow runs in as a fold of
-its declarations, the generic run, flow runs started by a runner, and the run's own cost
-tracker (section 6). Not yet: agents in other processes on the program's platform, agents that
-hold no thread while they wait for their model, a default `SAIAFactory` the platform builds over
-its router (the example with Flow in section 8 raises without it), moving the remaining traits onto
-the platform where their data is shared, a run's identity, and agents supplying a run's identity and
-platform.
+injected into traits; the `PlatformService` that runs it with the bus, the hub, the agents and a
+web server for all of them (section 7); scoped platform traits with a per-agent `TraitBinding`
+(memory, rating, bus, HTTP) and a shared platform trait with no binding (training); the scope a
+flow runs in as a fold of its declarations, the generic run, flow runs started by a runner, and the
+run's own cost tracker (section 6). Not yet: agents in other processes on the program's platform,
+agents that hold no thread while they wait for their model, a default `SAIAFactory` the platform
+builds over its router (the example with Flow in section 8 raises without it), moving the remaining
+traits onto the platform where their data is shared, a run's identity, and agents supplying a run's
+identity and platform.
 
 ## 1. Goals
 
@@ -64,7 +64,7 @@ it with the prefix (`PlatformFactory`, `AgentFactory`, `TraitFactory`). `Platfor
 |---|---|
 | platform `Factory(lg).from_config(config)` | Builds the shared clients, the trait factory (through `TraitFactory`) and the tool factory, and injects them into a `Platform` with ownership, with an empty trait registry and the `SAIAFactory` given by `with_saia_factory()`. Reads the platform `Config`. |
 | `Platform` | Passed to agents and runners. Holds references, builds one SAIA per role on first use, and closes what it owns on `close()` or at the end of a `with` or `async with` block. Its constructor takes every part, so code with parts of its own builds one without the factory. |
-| platform `Factory(lg).create(config, runtime=None)` | Starts a `RunningPlatform`: a `Platform` with a hub and agents under it, until it is closed (section 7). Reads `PlatformServiceConfig`, which is the platform's `Config` with the hub's settings. |
+| platform `Factory(lg).create(config, runtime=None)` | Starts a `RunningPlatform`: a `Platform` with a hub and agents under it, until it is closed (section 7). Reads `PlatformServiceConfig`, which is the platform's `Config` with the settings of the hub and, if it is to have one, of the web server. |
 | `PlatformService(lg, config, platforms)` | The same as one appinfra service, for a program that runs it among its own. `platforms` is the `Factory` that builds the platform. |
 | `TraitFactory` | Builds traits from injected clients; holds no reference to the platform. |
 | `AgentFactory(platform)` | Builds agents that reference the platform: `create(prompt, name=, tools=)` one that is ready to ask, `from_config(config)` one its caller starts and stops. Stops the agents it created on `close()` or at the end of a `with` block. Subclassed per agent type (`agent_class`, `required_traits`, `default_tools`). The top-level export of `agents.default.Factory`; `agent.Factory` is its base, for agents without a model of their own. |
@@ -117,10 +117,10 @@ An agent costs only the state objects of the traits it uses.
 | Tools | Tool registry, tools keyed by name and config | The tool names the agent may use; memory tools take the Memory view |
 | Directive, Method | Prompt assembly | Directive and method text |
 | Cost | Pricing | Budget and tracker |
+| HTTP | None: the web server is a service next to the hub (section 7) | The agent's own routes |
 
 SAIA is not a trait: the platform's `SAIAFactory` builds one SAIA per role, with the role taken
-from the agent's directive and the tools from the agent's tool names. HTTP is not a trait: the
-runtime runs one server per program, routed by agent name.
+from the agent's directive and the tools from the agent's tool names.
 
 ### Conversations
 
@@ -370,15 +370,17 @@ PlatformService    opens the platform, and closes it once the services under it 
    ▼
 bus                the program's only connection to the agents of others
 hub                depends on the bus: starts agents, asks them by name, restarts them
+web server         depends on the hub: one address for all agents, if the settings have `http`
    ▼
 agents             each a service of the hub, on the service's platform
 ```
 
-What is stopped last is what others use: the agents end before the hub, the hub before the bus, the
-bus before the platform. That holds for the end of the platform's `with` block, for
-`PlatformService.stop()`, for the end of the runtime, for a start that fails halfway and for a bus
-or hub that ends by itself, which fails the service. An agent that stops or is restarted closes
-nothing of the platform's.
+What is stopped last is what others use: the web server ends before the agents, once its requests
+under way have finished, the agents before the hub, the hub before the bus, the bus before the
+platform. That holds for the end of the platform's `with` block, for `PlatformService.stop()`, for
+the end of the runtime, for a start that fails halfway and for a bus, hub or web server that ends
+by itself, which fails the service. An agent that stops or is restarted closes nothing of the
+platform's.
 
 An idle agent is a coroutine and holds no thread. While it works on a request or a cycle it has a
 thread, with an event loop for its model calls. Two things follow until agents can be coroutines
@@ -402,6 +404,37 @@ runs of a small flow (a scripted model answering in 50-500 ms): one event loop h
 SAIA and llm-infer take about three quarters of the CPU, the flow walk about an eighth. More event
 loops on threads of one process add no throughput under the GIL; more processes do, so a host
 scales by running one worker process per core.
+
+### HTTP
+
+A machine has fewer ports than a program may have agents, so an agent has none. The platform has
+one web server at one address, and a request names its agent in the path, `/agents/{name}/…`:
+
+```
+web server         a process of its own: parses requests, knows no agent
+   ▼  IPC
+WebService         next to the hub: a task for each request under way
+   ▼
+hub                finds the agent by name
+   ▼  mailbox, or the bus for an agent of another program
+agent              answers in its turn: an ask, feedback, or one of its own routes
+```
+
+- **An agent opts in** with the `HTTPTrait`, as it does to the bus with the `BusTrait`. The hub
+  learns of it as the agent starts or registers; a request to an agent without it does not reach the
+  agent and is a 404. Listing and stopping are the hub's own, and cover every agent.
+- **An agent defines its own routes.** The web server cannot know them: agents come and go while it
+  runs, some in other programs. So whatever is no route of the platform's goes to the agent as one
+  kind of message, an `HTTPRequest` (method, path, query, body), and comes back as an
+  `HTTPResponse` (status, body). The agent matches the path; its binding of the trait holds the
+  routes. Bodies are JSON, and a reply is one message, not a stream.
+- **A call of a route is a request like an ask:** it waits in the agent's mailbox, and runs on a
+  thread, in turn with the agent's asks and scheduled cycles.
+- **The number of requests under way is limited** for each process of the web server, as each takes
+  a thread next to the hub. A few more places are kept for health, listing and stop, which so get
+  through when agents have taken all others.
+- **An agent that needs more** (files, a socket, a page) runs a web server of its own, as plain
+  agent code.
 
 ## 8. API
 

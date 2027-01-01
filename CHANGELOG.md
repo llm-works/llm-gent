@@ -42,6 +42,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   in order at the end of its `with` block. `platform.spawn(agent)`, also on the `Hub`, starts an
   agent built on it. `PlatformService` is the same as an appinfra service. See "Many agents in one
   program" in the docs.
+- `PlatformFactory.create({"http": {"port": 8080}, ...})` serves the REST API of `llm-gent serve`,
+  at one address for all agents of the platform. See "Agents over HTTP" in the docs.
+- An agent has HTTP routes of its own under `/agents/{name}/`, defined by its class
+  (`define_routes(http)`) or added with `agent.require(HTTPTrait).route("GET", "/notes/{day}", fn)`.
+- `server.ipc.max_pending` (100) limits the requests under way at once in each process of the web
+  server. One more gets a 503, while health, listing and stop still get through.
 
 ### Changed
 
@@ -218,10 +224,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: an agent cannot join a hub with another version of the bus's protocol, and
   `to_envelope()` takes no `version`.
 - Breaking: `BusError`, `BusTimeoutError` and `BusConnectionError` are removed; nothing raised them.
-- Breaking: `HTTPServer` has an appinfra `inbox` in place of `request_queue` and `response_queue`:
-  each request is answered by its key. The server's subprocess calls the `router_factory`, which
-  has to pickle, as a module's function does; an agent's own `create_routes` has to be a
-  `staticmethod`.
+- Breaking: `HTTPTrait` has an agent answer at its platform's address, in place of a web server and
+  a port of its own; an `http` section with settings raises `ConfigError`. Removed: `HTTPConfig`,
+  `HTTPServer`, `HTTPServerConfig` and an agent's `create_routes`.
+- Breaking: over HTTP only an agent with an `HTTPTrait` can be asked and given feedback; others
+  answer 404. A prompt agent gets it from `http: {}` in its config, any other from
+  `traits.required`, one outside the hub from `AgentRunner(..., http=)`.
+- Breaking: a prompt agent's own routes move from `/v1/` to `/agents/{name}/v1/`. Bodies need no
+  `id`, replies have only the result, and `/v1/health` is removed.
+- Breaking: `GET /agents/{name}/insights` is a prompt agent's own route, so it needs the
+  `HTTPTrait`. Its results have no `parsed`.
+- `llm-gent serve` answers requests side by side; before, an agent at work on an ask held up all
+  others. An agent that does not answer within `server.response_timeout` is a 504, before a 500.
+- A stop of `llm-gent serve` lets the requests under way finish, for at most `hub.stop_timeout`, and
+  then stops the agents. A service manager has to allow it 75 s with the default settings.
+- Breaking: `llm-gent serve` ends with an error once its web server is down for good, before with
+  exit code 0, and refuses `server.port: 0`.
 
 ### Fixed
 
@@ -253,6 +271,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `llm-gent stop` waits for the gateway's reply instead of reporting a failed connection after 30 s.
 - `llm-gent serve` applies `server.response_timeout` to a route's wait for the hub, before always
   60 s, and gives an agent as long to answer an ask or take feedback.
+- An agent's error that contains "not found", such as that of a missing model, is a 400 with its
+  text in the serve API; before, it was reported as "404 Agent not found".
 
 ## [0.4.1] - 2026-11-01
 
