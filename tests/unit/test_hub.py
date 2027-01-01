@@ -440,6 +440,8 @@ class TestHubAskOfItsOwnAgent:
             hub.ask("agent-1", "question")
         with pytest.raises(RuntimeError, match="agent agent-1 is not running"):
             hub.feedback("agent-1", "good job")
+        [response] = hub.forward("agent-1", AskRequest(question="question"))
+        assert response.not_asked
 
 
 class TestHubAskFeedback:

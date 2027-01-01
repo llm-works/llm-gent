@@ -369,6 +369,7 @@ class TestRequests:
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
 
         assert response.error == "agent a is not on the bus"
+        assert response.not_asked
         with pytest.raises(TimeoutError):
             agent.mailbox.recv(0)
 
@@ -389,7 +390,7 @@ class TestRequests:
         def refused() -> bool:
             with contextlib.suppress(TimeoutError):  # the hub's socket has not noticed yet
                 response = client.submit("a", AskRequest(question="hi"), 0.05)
-                return response.error == "agent a is not on the bus"
+                return response.error == "agent a is not on the bus" and response.not_asked
             return False
 
         send_until(lambda: None, holds(refused))

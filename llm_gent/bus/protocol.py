@@ -82,6 +82,8 @@ class Response(Message):
     error: str | None = None
     timed_out: bool = False
     """It has failed as the agent, or its program, did not respond in time."""
+    not_asked: bool = False
+    """It has failed before the agent got the request, which may be sent again."""
 
 
 # =============================================================================

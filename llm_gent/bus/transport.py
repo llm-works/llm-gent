@@ -371,16 +371,14 @@ class _Bus(AsyncService):
         try:
             if peer is None or not await self._sent(peer, request):
                 final = True
-                yield call.failure(f"agent {call.to} is not on the bus")
+                yield call.failure(f"agent {call.to} is not on the bus", not_asked=True)
             while not final:
                 chunk = await replies.arecv(limit, stop=asked.gone)
                 chunk.id, final = call.request.id, is_final(chunk)
                 yield chunk
         except TimeoutError:
             error = f"no word on it for {limit:g} s: its program, or the hub, is gone"
-            failure = call.failure(f"agent {call.to} did not answer: {error}")
-            failure.timed_out = True
-            yield failure
+            yield call.failure(f"agent {call.to} did not answer: {error}", timed_out=True)
         finally:
             del self._replies[asked_with]
             if peer is not None and not final and call.to != HUB:  # the hub answers at once

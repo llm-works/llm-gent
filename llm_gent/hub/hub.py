@@ -526,7 +526,7 @@ class Hub(Asker, Service):
             return self._client.stream(name, request, timeout)
         if (run := entry.run) is None:
             error = f"agent {name} is not running"
-            return iter([Response(id=request.id, success=False, error=error)])
+            return iter([Response(id=request.id, success=False, error=error, not_asked=True)])
         return run.stream(request, timeout)
 
     def feedback(self, name: str, message: str, timeout: float | None = None) -> None:

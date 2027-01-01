@@ -425,19 +425,21 @@ class TestNoAnswer:
 
         assert (await client.post(path, json=body)).status_code == status
 
-    @pytest.mark.parametrize(("timed_out", "status"), [(True, 504), (False, 400)])
+    @pytest.mark.parametrize(
+        ("why", "status"), [({"timed_out": True}, 504), ({"not_asked": True}, 503), ({}, 400)]
+    )
     @pytest.mark.parametrize(("path", "body"), TO_AN_AGENT)
-    async def test_an_agent_that_does_not_respond_has_timed_out_too(
-        self, client, mock_ipc_channel, path, body, timed_out, status
+    async def test_what_the_hub_says_of_the_agent(
+        self, client, mock_ipc_channel, path, body, why, status
     ):
-        """The hub, or its bus, gives one up before the web server does, and says why."""
-        failed = Response(id="1", success=False, error="not accepted", timed_out=timed_out)
+        """It may give an agent up before the web server does, or not reach it at all."""
+        failed = Response(id="1", success=False, error="no word", **why)
         mock_ipc_channel.submit.return_value = failed
         mock_ipc_channel.stream, _ = _stream(failed)
 
         response = await client.post(path, json=body)
 
-        assert (response.status_code, response.json()) == (status, {"detail": "not accepted"})
+        assert (response.status_code, response.json()) == (status, {"detail": "no word"})
 
     @pytest.mark.parametrize(("path", "body"), TO_AN_AGENT)
     async def test_past_the_limit_no_agent_is_asked(self, client, mock_ipc_channel, path, body):

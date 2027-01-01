@@ -106,14 +106,20 @@ class HealthResponse(BaseModel):
 
 
 def _check_response(resp: Any) -> None:
-    """Raise a failed response as an HTTP error: 400 if it is an agent's, 504 if one is silent."""
-    if resp.success:
-        return
-    if isinstance(resp, FailedResponse):
-        status = resp.status
-    else:
-        status = 504 if isinstance(resp, bus.Response) and resp.timed_out else 400
-    raise HTTPException(status_code=status, detail=resp.error or "Unknown error")
+    """Raise a failed response as an HTTP error."""
+    if not resp.success:
+        raise HTTPException(status_code=_status(resp), detail=resp.error or "Unknown error")
+
+
+def _status(failed: Any) -> int:
+    """The HTTP status of a failed response: 400 if the failure is the agent's own."""
+    if isinstance(failed, FailedResponse):
+        return failed.status
+    if isinstance(failed, bus.Response) and failed.not_asked:
+        return 503
+    if isinstance(failed, bus.Response) and failed.timed_out:
+        return 504
+    return 400
 
 
 async def _submit(request: Request, message: Any, *, spare: int = 0) -> Any:
