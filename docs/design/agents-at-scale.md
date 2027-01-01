@@ -370,8 +370,9 @@ agents             each a service of the hub, on the service's platform
 ```
 
 What is stopped last is what others use: the agents end before the hub, the hub before the bus, the
-bus before the platform. That holds for `PlatformService.stop()`, for the end of the runtime and for
-a start that fails halfway. An agent that stops or is restarted closes nothing of the platform's.
+bus before the platform. That holds for `PlatformService.stop()`, for the end of the runtime, for a
+start that fails halfway and for a bus or hub that ends by itself, which fails the service. An agent
+that stops or is restarted closes nothing of the platform's.
 
 An idle agent is a coroutine and holds no thread. While it works on a request or a cycle it has a
 thread, with an event loop for its model calls. Two things follow until agents can be coroutines

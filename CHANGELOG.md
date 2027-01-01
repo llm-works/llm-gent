@@ -118,6 +118,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: `Hub(lg, config, bus, platform)` is an appinfra service, spawned on the `Services` of
   its bus, and ends neither of the two. `Hub.start()` and the `llm_config` and `learn_config` of
   `start_agent()` are removed; `AgentService` takes `platform`.
+- Breaking: `Hub.stop()` is removed: `hub.retire()`, or the end of its `Services`, stops its agents
+  and then the hub. While it stops it starts no agent and refuses those of other programs.
 - Breaking: `HubConfig` has its bus's settings as its own, `HubConfig(router_port=5556)` in place of
   `bus=`, and the `hub:` section of `llm-gent serve` has all of its settings (`HubConfigYAML` is
   removed). Both refuse an unknown setting, such as the former `pub_port` and `sub_port`.
@@ -142,8 +144,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `restart_window` (default 300 s), each run on a fresh service.
 - A stopped agent has the new hub setting `stop_timeout` (default 30 s) to end; then its process is
   killed, a thread left running. An agent's start has no time limit.
-- `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
-  heartbeat runs as a service on its `Services`.
+- The hub's stop ends its grace period as soon as every agent has unregistered; the hub's heartbeat
+  runs as a service on its `Services`.
 - Breaking: an agent runs as a coroutine, with a thread only while it works on a request or a
   cycle: one at a time, each perhaps on another thread, so nothing an agent or a `Handler` keeps
   may be bound to one. Its own `run()` has one until it returns, which it must once
@@ -230,8 +232,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only the hub's shutdown did.
 - `llm-gent serve` answers `GET /bus/config`, which a program outside the hub asks for how to join;
   a bus it discovers connects to the host of the hub's URL, not to `localhost`.
-- `llm-gent serve` no longer logs a failed shutdown notice when it stops: a second `Hub.stop()` does
-  nothing.
+- `llm-gent serve` no longer logs a failed shutdown notice when it stops, and ends with an error if
+  its bus or hub has ended; before, it ran on without.
 - `AtomicFactsBackend.get_unrated_count`, and so `llm-gent rate`, failed on Postgres with a
   `GROUP BY` error: the count kept the listing's `ORDER BY`.
 - Structured output keeps a reply that already matches the schema; a schema with defaulted fields

@@ -7,6 +7,7 @@ import os
 import socket
 import threading
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
@@ -19,6 +20,7 @@ from llm_gent import AgentFactory, BusTrait, Platform, PlatformService, Platform
 from llm_gent.agents.default import Agent, ChatAgent
 from llm_gent.bus.transport import ZMQCoordinatorBus
 from llm_gent.core.agent import AskStep, ChatAnswer, OnAskStep
+from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.hub import AgentEntry, Hub, HubConfig
 
 from ._zmq import holds, send_until
@@ -84,10 +86,16 @@ def runtime(test_logger):
 
 
 @pytest.fixture
-def service(runtime, test_logger):
+def services(runtime):
+    """The program's services."""
+    return Services.start(runtime)
+
+
+@pytest.fixture
+def service(services, test_logger):
     """A platform service that runs."""
     service = PlatformService(test_logger, _config())
-    Services.start(runtime).spawn(service).wait_ready()
+    services.spawn(service).wait_ready()
     yield service
     service.stop()
 
@@ -184,10 +192,10 @@ class TestStop:
     def ended(self, monkeypatch) -> list[str]:
         """What has ended, in order: the agent, the hub, the bus, the platform."""
         ended: list[str] = []
-        stop_hub, end_bus, close = Hub.stop, ZMQCoordinatorBus.finalize, Platform.close
+        end_hub, end_bus, close = Hub.finalize, ZMQCoordinatorBus.finalize, Platform.close
 
-        def stop(hub: Hub, reason: str = "") -> None:
-            stop_hub(hub, reason)
+        def finalize_hub(hub: Hub) -> None:
+            end_hub(hub)
             ended.append("hub")
 
         async def finalize(bus: ZMQCoordinatorBus) -> None:
@@ -198,7 +206,7 @@ class TestStop:
             close(platform)
             ended.append("platform")
 
-        monkeypatch.setattr(Hub, "stop", stop)
+        monkeypatch.setattr(Hub, "finalize", finalize_hub)
         monkeypatch.setattr(ZMQCoordinatorBus, "finalize", finalize)
         monkeypatch.setattr(Platform, "close", close_platform)
         return ended
@@ -217,7 +225,7 @@ class TestStop:
             service.retire()
             _until(lambda: "platform" in ended)
 
-        assert list(dict.fromkeys(ended)) == ["agent", "hub", "bus", "platform"]
+        assert ended == ["agent", "hub", "bus", "platform"]
 
     def test_it_waits_for_an_agent_at_work(self, service, factory):
         agent, working, stopped = factory.build(), threading.Event(), threading.Event()
@@ -246,6 +254,77 @@ class TestStop:
         for use in (lambda: service.platform, lambda: service.hub, lambda: service.spawn(agent)):
             with pytest.raises(RuntimeError, match="not running"):
                 use()
+
+
+class TestStopDuringTheStart:
+    """It fails the start, and returns once nothing is open."""
+
+    @pytest.fixture
+    def opened(self, monkeypatch) -> list[Platform]:
+        """The platforms that are open."""
+        opened: list[Platform] = []
+        from_config, close = PlatformFactory.from_config, Platform.close
+
+        def open_platform(factory: PlatformFactory, config: Any) -> Platform:
+            opened.append(from_config(factory, config))
+            return opened[-1]
+
+        def close_platform(platform: Platform) -> None:
+            close(platform)
+            opened.remove(platform)
+
+        monkeypatch.setattr(PlatformFactory, "from_config", open_platform)
+        monkeypatch.setattr(Platform, "close", close_platform)
+        return opened
+
+    def test_as_the_platform_is_opened(self, services, test_logger, opened, monkeypatch):
+        opening, go = threading.Event(), threading.Event()
+        from_config = PlatformFactory.from_config
+
+        def open_slowly(factory: PlatformFactory, config: Any) -> Platform:
+            opening.set()
+            assert go.wait(LIMIT)
+            return from_config(factory, config)
+
+        monkeypatch.setattr(PlatformFactory, "from_config", open_slowly)
+        service = PlatformService(test_logger, _config())
+        task = services.spawn(service)
+        assert opening.wait(LIMIT)
+
+        with ThreadPoolExecutor(1) as threads:
+            stop = threads.submit(service.stop)
+            _until(lambda: stop.done() or service.stopping.is_set())
+            go.set()
+            stop.result(LIMIT)
+
+        assert opened == []
+        with pytest.raises(NotReadyError):
+            task.wait_ready(LIMIT)
+
+    def test_before_its_run_has_begun(self, services, test_logger, opened):
+        service = PlatformService(test_logger, _config())
+
+        service.stop()
+
+        with pytest.raises(NotReadyError):
+            services.spawn(service).wait_ready(LIMIT)
+        assert opened == []
+
+
+@pytest.mark.parametrize("name", ["hub-bus", "hub"])
+def test_it_fails_once_its_bus_or_hub_has_ended(services, service, factory, name):
+    """Its agents are stopped, and a restart policy or whoever waits for it sees it."""
+    agent, stopped = factory.build(), threading.Event()
+    agent.on_stop(stopped.set)
+    service.spawn(agent)
+
+    service._opened.services.remove(name)
+
+    with pytest.raises(RuntimeError, match=f"{name} has ended"):
+        services.current(service.name, timeout=LIMIT).wait(LIMIT)
+    assert stopped.is_set()
+    with pytest.raises(RuntimeError, match="not running"):
+        service.hub.ask("a", "hi", timeout=LIMIT)
 
 
 def test_a_port_in_use_fails_the_start_and_leaves_nothing_open(runtime, test_logger, monkeypatch):

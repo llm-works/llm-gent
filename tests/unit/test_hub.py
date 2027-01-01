@@ -45,10 +45,8 @@ def lg():
 
 
 def _hub(lg: MagicMock, config: HubConfig) -> Hub:
-    """A hub as its run has begun, before setup(), with a mock of its bus and of its platform."""
-    h = Hub(lg, config, MagicMock(), MagicMock())
-    h._retire = MagicMock()  # what retire() calls, set as the run begins
-    return h
+    """A hub before setup(), with a mock of its bus and of its platform."""
+    return Hub(lg, config, MagicMock(), MagicMock())
 
 
 @pytest.fixture
@@ -314,47 +312,21 @@ class TestHubShutdown:
         """Hub broadcasts ShutdownNotice before stopping."""
         from llm_gent.bus.protocol import ShutdownNotice
 
-        hub.stop(reason="test shutdown")
+        hub.finalize()
 
         calls = hub._bus.broadcast.call_args_list
         assert len(calls) == 1
         notice = calls[0][0][0]
         assert isinstance(notice, ShutdownNotice)
-        assert notice.reason == "test shutdown"
+        assert notice.reason == "the hub is stopping"
         assert notice.grace_period_secs == hub._config.shutdown_grace_secs
-
-    def test_a_second_stop_does_nothing(self, hub, lg):
-        """The bus has ended with the first: a notice on it would fail."""
-        hub.stop()
-        hub._bus.broadcast.side_effect = RuntimeError("bus has ended")
-        lg.reset_mock()
-
-        hub.stop()
-
-        hub._bus.broadcast.assert_called_once()
-        hub._retire.assert_called_once_with()
-        assert lg.mock_calls == []
-
-    def test_a_stop_that_was_interrupted_can_be_repeated(self, hub):
-        services = hub._services
-        with (
-            patch.object(hub, "_await_agents_leaving", side_effect=KeyboardInterrupt),
-            pytest.raises(KeyboardInterrupt),
-        ):
-            hub.stop()
-        hub._retire.assert_not_called()
-
-        hub.stop()
-
-        services.cancel.assert_called_once_with(7.0)
-        hub._retire.assert_called_once_with()
 
     def test_stop_ends_the_heartbeat_before_the_shutdown_notice(self, hub):
         """No heartbeat round goes out once agents have been told to shut down."""
         order = MagicMock()
         hub._bus, hub._services = order.bus, order.services
 
-        hub.stop()
+        hub.finalize()
 
         calls = [c[0] for c in order.mock_calls]
         assert calls.index("services.remove") < calls.index("bus.broadcast")
@@ -366,7 +338,7 @@ class TestHubShutdown:
         """Hub with 0 grace period doesn't sleep."""
         hub._config.shutdown_grace_secs = 0.0
         with patch.object(hub.registry, "wait_empty") as wait:
-            hub.stop()
+            hub.finalize()
         hub._bus.broadcast.assert_called_once()
         wait.assert_not_called()
 
@@ -376,7 +348,7 @@ class TestHubShutdown:
         hub._bus, hub._services = order.bus, order.services
         hub._injected.update({"agent-1": object(), "agent-2": object()})
 
-        hub.stop()
+        hub.finalize()
 
         calls = [c[0] for c in order.mock_calls]
         flat = call.services.remove().cancel(FlatTimeout(7.0))  # the agent's work gets all, too
@@ -387,39 +359,32 @@ class TestHubShutdown:
         assert max(told) < joined[0]
         assert joined[1] < calls.index("services.cancel")
 
-    def test_stop_ends_the_agents_then_the_services_and_the_hubs_run_last(self, hub):
+    def test_stop_ends_the_agents_then_the_services(self, hub):
         """Its own agents first, then the others get their grace."""
         hub._config.shutdown_grace_secs = 5.0
         order = MagicMock()
-        hub._bus, hub._services, hub._retire = order.bus, order.services, order.retire
+        hub._bus, hub._services = order.bus, order.services
         hub._injected["agent-1"] = object()
         hub.registry.register("agent-1", AgentType.INJECTED)
 
         with patch.object(hub.registry, "wait_empty", order.wait_empty):
-            hub.stop()
+            hub.finalize()
 
         order.services.cancel.assert_called_once_with(7.0)
         own = order.mock_calls.index(call.services.remove("agent-1", timeout=math.inf))
         others = order.mock_calls.index(call.wait_empty(5.0))
         assert own < others < order.mock_calls.index(call.services.cancel(7.0))
-        assert [c[0] for c in order.mock_calls[-2:]] == ["services.cancel().join", "retire"]
+        assert order.mock_calls[-1] == call.services.cancel().join()
         assert hub._services is None
         assert hub.registry.get("agent-1") is None
 
     def test_stop_leaves_the_platform_it_was_given(self, hub):
-        hub.stop()
+        hub.finalize()
 
         assert hub._platform.mock_calls == []
 
-    def test_the_end_of_its_run_stops_the_hub(self, hub):
-        services = hub._services
-
-        hub.finalize()
-
-        services.cancel.assert_called_once_with(7.0)
-
     def test_stop_ends_an_agent_still_starting_with_the_others(self, hub):
-        """Its start was interrupted by a signal: stop() ends it as any agent, and cleans up."""
+        """Its start was interrupted by a signal: the stop ends it as any agent, and cleans up."""
         from appinfra import DotDict
 
         services = hub._services
@@ -429,7 +394,7 @@ class TestHubShutdown:
         ):
             hub.start_agent("agent-1", DotDict({}))
 
-        hub.stop()
+        hub.finalize()
 
         removed = services.mock_calls.index(call.remove("agent-1", timeout=math.inf))
         assert removed < services.mock_calls.index(call.cancel(7.0))
@@ -642,7 +607,7 @@ class TestHubStopExtended:
         hub._registry, hub._services = order.registry, order.services
         order.registry.list_agents.return_value = []
 
-        hub.stop()
+        hub.finalize()
 
         calls = [c[0] for c in order.mock_calls]
         order.registry.wait_empty.assert_called_once_with(5.0)
@@ -653,12 +618,52 @@ class TestHubStopExtended:
         hub.registry.register("slow")
 
         with patch.object(hub.registry, "wait_empty", return_value=False):
-            hub.stop()
+            hub.finalize()
 
         lg.info.assert_any_call("agents still registered after grace", extra={"agents": ["slow"]})
 
+    def test_in_the_grace_agents_leave_but_none_joins(self, hub):
+        """One that joined would not know of the stop: its notice went out before."""
+        hub._config.shutdown_grace_secs = 5.0
+        hub.registry.register("a")
+        answers = []
+
+        def grace(_seconds: float) -> bool:
+            requests = RegisterRequest(agent_id="b"), UnregisterRequest(agent_id="a")
+            answers.extend(hub._handle_bus_request(request, b"peer") for request in requests)
+            return True
+
+        with patch.object(hub.registry, "wait_empty", side_effect=grace):
+            hub.finalize()
+
+        refused, left = answers
+        assert (refused.success, refused.error) == (False, "the hub is stopping")
+        assert left.success
+        assert hub.registry.list_agents() == []
+
+    def test_in_the_grace_no_agent_is_started(self, hub):
+        """The stop of the hub's own agents is over by then: nobody would stop this one."""
+        from appinfra import DotDict
+
+        hub._config.shutdown_grace_secs = 5.0
+
+        def grace(_seconds: float) -> bool:
+            with pytest.raises(RuntimeError, match="the hub is stopping"):
+                hub.start_agent("a", DotDict({}))
+            return True
+
+        with (
+            patch.object(hub, "_spawn_service") as spawn,
+            patch.object(hub.registry, "wait_empty", side_effect=grace) as wait,
+        ):
+            hub.finalize()
+
+        wait.assert_called_once()
+        spawn.assert_not_called()
+        assert hub._injected == {}
+
     def test_stop_catches_agent_stop_errors(self, hub, lg):
-        """stop() logs warning but continues when stop_agent raises."""
+        """The stop logs a warning but continues when stop_agent raises."""
 
         def remove(name, *, timeout=None):
             if name == "bad-agent":
@@ -669,11 +674,10 @@ class TestHubStopExtended:
         hub.registry.register("bad-agent")
         services = hub._services
 
-        hub.stop()
+        hub.finalize()
 
-        # The other services and the hub's run still end despite the error
+        # The other services still end despite the error
         services.cancel.assert_called_once_with(7.0)
-        hub._retire.assert_called_once_with()
         # Warning logged for the failing agent
         lg.warning.assert_called()
 
@@ -686,7 +690,7 @@ class TestHubStopExtended:
             return False
 
         with patch.object(hub.registry, "unregister", side_effect=gone_as_a_is_cleaned_up):
-            hub.stop()
+            hub.finalize()
 
         assert hub._injected == {}
         lg.warning.assert_not_called()
@@ -698,7 +702,7 @@ class TestBroadcastErrorPaths:
     def test_broadcast_shutdown_catches_bus_error(self, hub, lg):
         """_broadcast_shutdown logs warning when bus.broadcast raises."""
         hub._bus.broadcast.side_effect = RuntimeError("bus down")
-        hub._broadcast_shutdown("reason")
+        hub._broadcast_shutdown()
 
         lg.warning.assert_called()
         assert "failed to broadcast shutdown notice" in lg.warning.call_args[0][0]
@@ -840,23 +844,6 @@ class TestHubStartAgent:
             hub.start_agent("a", DotDict({}))
 
         assert [r.error for r in refused] == ["agent name a is taken"]
-
-    def test_a_failed_start_leaves_the_names_next_holder(self, hub):
-        """A stop has given the name up meanwhile, and another program has taken it."""
-        from appinfra import DotDict
-
-        def stopped_meanwhile(*_):
-            hub.stop_agent("a")
-            assert hub._handle_bus_request(RegisterRequest(agent_id="a"), b"id1").success
-            raise RuntimeError("it was stopped")
-
-        with (
-            patch.object(hub, "_spawn_service", side_effect=stopped_meanwhile),
-            pytest.raises(RuntimeError, match="it was stopped"),
-        ):
-            hub.start_agent("a", DotDict({}))
-
-        assert hub.registry.get("a") is not None
 
 
 class TestHubSpawn:
@@ -1113,24 +1100,6 @@ class TestHubStopAgent:
 
         assert [r.error for r in refused] == ["agent name a is taken"]
         assert hub._handle_bus_request(RegisterRequest(agent_id="a"), b"id1").success
-
-    def test_a_second_stop_leaves_the_names_next_holder(self, hub):
-        """Of two stops at once, one gives the name up; the other's cleanup comes after that."""
-        hub.registry.register("a")
-        hub._injected["a"] = object()
-        ends = hub._services.remove.return_value.join
-
-        def other_stop_is_done():
-            ends.side_effect = None
-            hub.stop_agent("a")
-            assert hub._handle_bus_request(RegisterRequest(agent_id="a"), b"id1").success
-
-        ends.side_effect = other_stop_is_done
-
-        hub.stop_agent("a")
-
-        assert hub.registry.get("a") is not None
-        hub._bus.forget.assert_not_called()
 
     def test_a_stop_leaves_an_agent_started_after_it_was_called(self, hub):
         """Another stop and a restart get their turns before it."""

@@ -76,19 +76,23 @@ class ServeTool(Tool):
             hub = platform.hub
             self._start_agents(hub, config)
             self._log_startup(config, hub)
-            self._run_server(config, hub)
+            self._run_server(config, platform, hub)
 
         return 0
 
     @contextmanager
     def _running_platform(self, config: AgentServerConfig) -> Iterator[PlatformService]:
-        """The platform, bus and hub on this program's one runtime; all end with the block."""
+        """The platform, bus and hub on this program's one runtime; all end with the block.
+
+        It raises what they failed with, at the start or since.
+        """
         from ...core.platform.service import PlatformService
 
         platform = PlatformService(self.lg, self._platform_config(config))
         with Runtime(self.lg) as runtime:
+            task = Services.start(runtime).spawn(platform)
             try:
-                Services.start(runtime).spawn(platform).wait_ready()
+                task.wait_ready()
             except NotReadyError as e:
                 why = e.__cause__ or e  # only the cause names what failed
                 raise why from why.__cause__
@@ -96,6 +100,7 @@ class ServeTool(Tool):
                 yield platform
             finally:
                 platform.stop()
+            task.wait()
 
     def _platform_config(self, config: AgentServerConfig) -> PlatformServiceConfig:
         """The platform's settings, with the command line's variables for its agents' configs."""
@@ -150,16 +155,22 @@ class ServeTool(Tool):
     def _run_server(
         self,
         config: AgentServerConfig,
+        platform: PlatformService,
         hub: Hub,
     ) -> None:
-        """Run the server with signal handling."""
+        """Run the server until a signal, its own end or that of ``platform``, which ends with it.
+
+        ``hub`` is the platform's, which gives it only while it runs.
+        """
 
         shutdown_state = {"requested": False}
 
         def do_shutdown() -> None:
+            """Have the platform end, without waiting: a signal handler calls this."""
+            # Once, and set first: a second signal may come in the middle of the retire()
             if not shutdown_state["requested"]:
                 shutdown_state["requested"] = True
-                hub.stop()
+                platform.retire()
 
         self._install_signal_handlers(do_shutdown)
         server = self._build_server(config)
@@ -168,7 +179,8 @@ class ServeTool(Tool):
             server.start_subprocess()
 
             def is_shutdown() -> bool:
-                return shutdown_state["requested"] or not server.is_running
+                requested = shutdown_state["requested"]
+                return requested or not (server.is_running and platform.running)
 
             assert server.inbox is not None  # as _build_server() gives it IPC
             self._ipc_loop(hub, server.inbox, config.server.response_timeout, is_shutdown)
@@ -177,7 +189,7 @@ class ServeTool(Tool):
             do_shutdown()
 
     def _install_signal_handlers(self, do_shutdown: Callable[[], None]) -> None:
-        """Have SIGTERM and SIGINT call ``do_shutdown``, bounded as ``Hub.stop()`` is."""
+        """Have SIGTERM and SIGINT call ``do_shutdown``."""
 
         def shutdown_handler(signum: int, frame: Any) -> None:
             self.lg.info("shutdown signal received")

@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""The platform of ``llm-gent serve``, and a signal that reaches it while its agents start."""
+"""The platform of ``llm-gent serve``, and what ends the server."""
 
 import signal
 import socket
+import threading
 from collections.abc import Generator
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -12,18 +13,21 @@ from unittest.mock import MagicMock
 import pytest
 from appinfra import DotDict
 from appinfra.app.core.shutdown import ShutdownManager
-from appinfra.service import SetupError
+from appinfra.service import Services, SetupError
 
-from llm_gent import MemoryTrait, Platform
+from llm_gent import MemoryTrait, Platform, PlatformService
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.hub import Hub
 from llm_gent.runtime.server.config import AgentServerConfig
+from llm_gent.runtime.server.protocol.management import StopAgentRequest, StopAgentResponse
+from llm_gent.runtime.service import stop_agent
 
 from ._ports import bind_on_a_free_port
 from .test_hub import _echo_config
 
 
-pytestmark = pytest.mark.integration
+# A deadlock fails its test, by ending the test process: a stuck thread could not be ended
+pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
 
 
 @pytest.fixture
@@ -89,19 +93,74 @@ def test_a_bus_port_in_use_is_what_the_server_fails_with():
             pytest.fail("it runs")
 
 
+@pytest.fixture
+def server(monkeypatch) -> MagicMock:
+    """Stands in for the web server, which runs in a process of its own; it has no requests."""
+    never = threading.Event()
+
+    def recv(timeout: float) -> None:
+        never.wait(timeout)
+        raise TimeoutError
+
+    server = MagicMock(is_running=True)
+    server.inbox.recv.side_effect = recv
+    monkeypatch.setattr(ServeTool, "_build_server", MagicMock(return_value=server))
+    return server
+
+
+@pytest.mark.usefixtures("app_signal_handlers")
+def test_sigterm_during_a_request_lets_it_finish_then_ends_the_server(server, monkeypatch):
+    """The request has the agent's turn, which the hub's stop waits for: the handler must not."""
+
+    def stop(services: Services, name: str, timeout: float) -> None:
+        if threading.current_thread() is threading.main_thread():  # not in the hub's own stop
+            signal.raise_signal(signal.SIGTERM)
+        stop_agent(services, name, timeout)
+
+    monkeypatch.setattr("llm_gent.hub.hub.stop_agent", stop)
+    server.inbox.recv.side_effect = [("key", StopAgentRequest(id="1", agent_name="a"))]
+
+    def serve(port: int) -> PlatformService:
+        config = AgentServerConfig.from_dict({"hub": {"router_port": port, "stop_timeout": 5.0}})
+        with ServeTool()._running_platform(config) as platform:
+            platform.hub.start_agent("a", _echo_config("a", "thread"))
+            ServeTool()._run_server(config, platform, platform.hub)
+        return platform
+
+    platform = bind_on_a_free_port(serve)
+
+    reply = StopAgentResponse(id="1", name="a", status="stopped")
+    server.inbox.reply.assert_called_once_with("key", reply)
+    server.stop.assert_called_once_with()
+    assert not platform.running
+
+
+@pytest.mark.usefixtures("server", "app_signal_handlers")
+def test_the_server_fails_once_the_bus_has_ended():
+    """With no agent of another program to be reached, it is not to look healthy."""
+
+    def serve(port: int) -> None:
+        config = AgentServerConfig.from_dict({"hub": {"router_port": port}})
+        with ServeTool()._running_platform(config) as platform:
+            hub = platform.hub
+            platform._opened.services.remove("hub-bus")
+            ServeTool()._run_server(config, platform, hub)
+
+    with pytest.raises(RuntimeError, match="hub-bus has ended"):
+        bind_on_a_free_port(serve)
+
+
 @pytest.mark.usefixtures("app_signal_handlers")
 def test_sigterm_while_agents_start_stops_the_hub(monkeypatch):
     """The hub's stop runs to its end, a second SIGTERM or not, and the server never starts."""
-    stop_hub, stopped = Hub.stop, []
+    end_hub, stopped = Hub.finalize, []
 
-    def stop(hub: Hub, reason: str = "") -> None:
+    def finalize(hub: Hub) -> None:
         signal.raise_signal(signal.SIGTERM)
-        running = hub._services is not None
-        stop_hub(hub, reason)
-        if running:  # else a stop before has ended it
-            stopped.append(hub._services)
+        end_hub(hub)
+        stopped.append(hub._services)
 
-    monkeypatch.setattr(Hub, "stop", stop)
+    monkeypatch.setattr(Hub, "finalize", finalize)
     run_server = MagicMock()
     monkeypatch.setattr(ServeTool, "_apply_cli_overrides", MagicMock())
     start_agents = MagicMock(side_effect=lambda *_: signal.raise_signal(signal.SIGTERM))

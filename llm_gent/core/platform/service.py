@@ -5,13 +5,23 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 
 from appinfra.log import Logger
-from appinfra.runtime import FlatTimeout, Target, this_task
-from appinfra.service import Service, Services
+from appinfra.runtime import (
+    ChanRecv,
+    FlatTimeout,
+    Latest,
+    StoppedError,
+    Target,
+    TaskDone,
+    select,
+    this_task,
+)
+from appinfra.service import Service, Services, ServiceTask
 from pydantic import ConfigDict, Field
 
 from ...bus.transport import ZMQCoordinatorBus
@@ -37,18 +47,21 @@ class PlatformServiceConfig(Config):
 
 @dataclass(frozen=True)
 class _Opened:
-    """What a run of the service has opened: ``services`` runs the bus and the hub."""
+    """What a run has opened: ``services`` runs the bus and the hub, as ``bus`` and ``hub_run``."""
 
     platform: Platform
     services: Services
+    bus: ServiceTask
     hub: Hub
+    hub_run: ServiceTask
 
 
 class PlatformService(Service):
     """A platform, the bus and the hub as one service, with the program's agents under it.
 
     :meth:`stop` ends it: the agents first, each with ``hub.stop_timeout`` to end, then what they
-    use. The end of its runtime does so in the same order, but within the runtime's own time.
+    use. The end of its runtime does so in the same order, but within the runtime's own time. It
+    fails, and ends the same way, if the bus or the hub ends by itself.
 
     Example:
         with Runtime(lg) as runtime:
@@ -66,6 +79,13 @@ class PlatformService(Service):
         self._lg = lg
         self._config = config
         self._opened: _Opened | None = None  # by setup(), until all of it has ended
+        self._closed = Latest(True)  # False from a run's setup() on, until nothing is open
+        self._stop_asked = False  # by stop(): a run that begins later ends at once
+
+    @property
+    def running(self) -> bool:
+        """True from when the service is ready until all of it has ended."""
+        return self._opened is not None
 
     @property
     def platform(self) -> Platform:
@@ -81,46 +101,65 @@ class PlatformService(Service):
         """Start an agent built on :attr:`platform`, or by a function for each run: ``Hub.spawn()``."""
         return self.hub.spawn(agent)
 
-    def stop(self, reason: str = "") -> None:
-        """Stop the agents, then the hub, the bus and the platform; returns once all have ended.
+    def stop(self) -> None:
+        """End the service for good: :meth:`retire`, then wait until all of it has ended.
 
-        Does nothing on a service that is not running.
+        One that is starting, or not started yet, does not come up. Not for a signal handler, which
+        calls :meth:`retire`: the code it has interrupted may be what an agent's end waits for.
         """
-        opened = self._opened
-        if opened is None:
-            return
-        opened.hub.stop(reason)
-        self.finalize()
-        self.retire()
+        self._stop_asked = True  # before the retire(), which a run that has not begun does not get
+        with contextlib.suppress(RuntimeError):  # no run has begun
+            self.retire()
+        self._closed.wait(bool)
 
     def setup(self) -> None:
         """Open the platform and the bus's port, then start the bus and the hub."""
+        self._closed.set(False)  # before the check: stop() waits from here on
+        try:
+            if self._stop_asked:
+                self.retire()
+                raise StoppedError()
+            self._opened = self._open()
+        except BaseException:
+            self._closed.set(True)
+            raise
+
+    def _open(self) -> _Opened:
+        """What setup() opens; if a step fails, what was opened before is closed."""
         config = self._config
         bus = ZMQCoordinatorBus(self._lg, config.hub.bus_config())
         platforms = Factory(self._lg).with_bus(bus.link())
-        with ExitStack() as undo:  # if a step fails
+        with ExitStack() as undo:
             platform = undo.enter_context(platforms.from_config(config))
             hub = Hub(self._lg, config.hub, bus, platform, config.variables)
             services = Services.start(this_task())
             undo.callback(lambda: services.cancel().join())
             bus.bind()
-            services.spawn(bus)
-            services.spawn(hub).wait_ready()
+            opened = _Opened(platform, services, services.spawn(bus), hub, services.spawn(hub))
+            opened.hub_run.wait_ready()
             undo.pop_all()
-        self._opened = _Opened(platform, services, hub)
+        return opened
 
     def run(self) -> None:
-        """Wait for the stop: the work is done in the services under this one."""
-        self.stopping.wait()
+        """Wait for the stop; RuntimeError if the bus or the hub ends before it."""
+        opened = self._running()
+        with opened.bus.ended() as bus, opened.hub_run.ended() as hub:
+            _, ended = select(ChanRecv(bus), ChanRecv(hub), stop=self.stopping)
+        if not self.stopping.is_set():  # else the runtime's end has reached them first
+            end: TaskDone = ended.wait(0)
+            raise RuntimeError(f"{end.name} has ended") from end.error
 
     def finalize(self) -> None:
-        """End what setup() has opened, unless :meth:`stop` has."""
-        opened = self._opened
-        if opened is None:
-            return
-        opened.services.cancel(FlatTimeout(self._config.hub.stop_timeout)).join()
-        opened.platform.close()
-        self._opened = None  # last: a stop that was interrupted can be repeated
+        """Stop the agents, then the hub, the bus and the platform."""
+        opened = self._running()
+        try:
+            opened.hub.retire()  # not cancelled: its agents have a time limit of their own
+            opened.hub_run.join()
+            opened.services.cancel(FlatTimeout(self._config.hub.stop_timeout)).join()
+            opened.platform.close()
+        finally:
+            self._opened = None
+            self._closed.set(True)
 
     def _running(self) -> _Opened:
         """What this run has opened; RuntimeError before it is ready and once it has ended."""

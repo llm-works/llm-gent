@@ -75,6 +75,9 @@ if TYPE_CHECKING:
 #: Seconds a stop waits for its turn before it ends, again if need be, the start that has it.
 _TURN_SECS = 0.1
 
+#: What the agents of other programs are told once the hub's stop has begun.
+_STOPPING = "the hub is stopping"
+
 
 class Hub(Asker, Service):
     """Swarm hub coordinator, an appinfra Service: spawn it once, on the Services its bus is on.
@@ -88,11 +91,13 @@ class Hub(Asker, Service):
 
         hub = Hub(lg, config, bus, platform)  # before the bus runs
         services.spawn(bus)
-        services.spawn(hub).wait_ready()
+        task = services.spawn(hub)
+        task.wait_ready()
         hub.start_agent("my-agent", agent_config)
         answer = hub.ask("my-agent", "hello")
         hub.ask("my-agent", "and again", session=answer.session)
-        hub.stop()
+        hub.retire()  # stops the agents, then the hub
+        task.join()
     """
 
     name = "hub"
@@ -121,8 +126,8 @@ class Hub(Asker, Service):
         # The injected agents by name, starting ones too: a token of the start each came from
         self._injected: dict[str, object] = {}
         self._on_bus: set[str] = set()  # those of them that other programs know to be on the bus
-        # By agent name; re-entrant, as a signal handler may call stop() on the thread that has one
-        self._turns: dict[str, threading.RLock] = {}
+        self._turns: dict[str, threading.Lock] = {}  # by agent name
+        self._ending = False  # True once the hub's stop has begun
         self._listen_on_bus()
 
     def _listen_on_bus(self) -> None:
@@ -156,34 +161,26 @@ class Hub(Asker, Service):
         self.stopping.wait()
 
     def finalize(self) -> None:
-        """Stop the agents and the hub's services, unless :meth:`stop` has."""
-        self.stop()
-
-    def stop(self, reason: str = "") -> None:
-        """Stop all agents, then the hub for good; its bus and platform run on.
+        """Stop all agents, then the hub's services; its bus and platform run on.
 
         Sequence:
         1. End the heartbeat service (no more challenges).
-        2. Broadcast ShutdownNotice so the agents of other programs can clean up.
+        2. Broadcast ShutdownNotice so the agents of other programs can clean up; no more join.
         3. Stop the injected agents, all at once, and clean up after each.
         4. Wait the grace period, or until every other agent has unregistered.
         5. Stop the hub's other services, and what is left of the asks.
 
-        Takes at most ``stop_timeout``, the grace period and a few seconds. Does nothing on a hub
-        that is not running.
+        Takes at most ``stop_timeout``, the grace period and a few seconds.
         """
-        services = self._services
-        if services is None:
-            return
         self._end_heartbeat()
-        self._broadcast_shutdown(reason)
+        self._ending = True  # before the notice: who joins after it would not get one
+        self._broadcast_shutdown()
 
         self._stop_injected()
         self._await_agents_leaving()
 
-        services.cancel(self._config.stop_timeout).join()
-        self._services = None  # not before: a stop that was interrupted can be repeated
-        self.retire()
+        self._started_services().cancel(self._config.stop_timeout).join()
+        self._services = None
         self._lg.info("hub stopped")
 
     def _stop_injected(self) -> None:
@@ -199,14 +196,12 @@ class Hub(Asker, Service):
 
     def _stop_agent_services(self) -> None:
         """End the injected agents' services, all at once."""
-        if self._services is None:
-            return
-        timeout = self._config.stop_timeout
+        services, timeout = self._started_services(), self._config.stop_timeout
         runs = []
         # One by one: a cancel of the Services gives each service only a share of its timeout
         for name in list(self._injected):
             try:
-                runs.append(end_agent(self._services, name, timeout))
+                runs.append(end_agent(services, name, timeout))
             except Exception as e:
                 self._lg.warning("error stopping agent", extra={"agent": name, "exception": e})
         for run in runs:
@@ -225,16 +220,14 @@ class Hub(Asker, Service):
 
     def _end_heartbeat(self) -> None:
         """Remove the heartbeat service and wait until its last round is out."""
-        if self._services is None:
-            return
-        task = self._services.remove(HeartbeatService.NAME)
+        task = self._started_services().remove(HeartbeatService.NAME)
         if task is not None:
             task.join()
 
-    def _broadcast_shutdown(self, reason: str) -> None:
+    def _broadcast_shutdown(self) -> None:
         """Broadcast shutdown notice to the agents of other programs."""
         notice = ShutdownNotice(
-            reason=reason,
+            reason=_STOPPING,
             grace_period_secs=self._config.shutdown_grace_secs,
         )
         try:
@@ -268,6 +261,7 @@ class Hub(Asker, Service):
 
         Raises:
             ValueError: The name is taken: by a running agent or by the hub.
+            RuntimeError: The hub is not running, or is stopping.
         """
         return self._start(name, config, lambda: self._spawn_service(name, config))
 
@@ -310,8 +304,10 @@ class Hub(Asker, Service):
         self, name: str, config: DotDict, spawn: Callable[[], ServiceTask]
     ) -> AgentEntry:
         """Take the name and start the agent's service; if that fails, give the name up."""
-        start = object()
-        self._injected[name] = start  # first, so a stop() meanwhile ends it with the others
+        self._injected[name] = object()  # first, so a stop of the hub ends it with the others
+        if self._ending:  # and may have done so with those it knew
+            del self._injected[name]
+            raise RuntimeError(_STOPPING)
         entry = self._registry.claim(name, AgentType.INJECTED, config=config)
         if entry is None:  # an agent of another program has registered since
             del self._injected[name]
@@ -321,15 +317,14 @@ class Hub(Asker, Service):
         try:
             spawn()
         except Exception:
-            if self._injected.get(name) is start:  # else a signal's stop() here gave it up
-                self._registry.unregister(name)
-                del self._injected[name]  # last: the name is another program's to take from here
+            self._registry.unregister(name)
+            del self._injected[name]  # last: the name is another program's to take from here
             raise
         return entry
 
-    def _turn(self, name: str) -> threading.RLock:
+    def _turn(self, name: str) -> threading.Lock:
         """What a start or stop of agent *name* holds: they take turns."""
-        return self._turns.setdefault(name, threading.RLock())
+        return self._turns.setdefault(name, threading.Lock())
 
     def _require_free(self, name: str) -> None:
         """ValueError if an agent, the hub or a service of its own holds *name*."""
@@ -454,12 +449,10 @@ class Hub(Asker, Service):
         try:
             stop_agent(self._started_services(), name, self._config.stop_timeout)
         finally:
-            self._give_up_name(name, start)
+            self._give_up_name(name)
 
-    def _give_up_name(self, name: str, start: object) -> None:
-        """Take a stopped agent off the registry, unless another stop of it has done so."""
-        if self._injected.get(name) is not start:
-            return  # a signal's stop(), on this thread: the name may be another program's by now
+    def _give_up_name(self, name: str) -> None:
+        """Take a stopped agent off the registry."""
         entry = self._registry.get(name)
         self._registry.unregister(name)
         if entry is not None:  # not before: a restart's run could still come
@@ -546,6 +539,8 @@ class Hub(Asker, Service):
 
     def _handle_register(self, req: RegisterRequest) -> Response:
         """Handle agent registration, refused under the name of an injected agent."""
+        if self._ending:
+            return Response(id=req.id, success=False, error=_STOPPING)
         is_new = self._registry.get(req.agent_id) is None
         entry = None
         if req.agent_id not in self._injected:  # which holds it until its stop is done

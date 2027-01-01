@@ -151,6 +151,8 @@ client with the others, nor a limit.
 `stop()` ends the agents first, then the hub, the bus and the platform. An agent has `stop_timeout`
 seconds (30) to end what it is at: a wait for its model, or for the rate limit, is not cut short
 before. The end of the runtime stops everything in the same order, but leaves the agents less time.
+A signal handler calls `service.retire()`, which begins the same stop and does not wait for it. If
+the bus or the hub ends by itself, the service stops everything and fails.
 
 The settings of the hub are `PlatformServiceConfig(hub=HubConfig(...))`, the same as in the `hub:`
 section of the config file of `llm-gent serve`; one that does not exist is refused. Its bus listens
