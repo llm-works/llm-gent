@@ -308,6 +308,11 @@ class ManagedAgentRunner(BaseAgentRunner):
         self._activity.close()
         self._on_stopped()
 
+    def wait_idle(self) -> None:
+        """Wait, once the run has ended, until no request or cycle is worked on any more."""
+        with self._turn:  # who gets it later sees the stop, and leaves the agent alone
+            pass
+
     def _report(self, cycles: int) -> None:
         """Tell the hub that the agent has completed a cycle, its ``cycles``-th; waits for nothing.
 

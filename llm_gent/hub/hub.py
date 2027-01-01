@@ -287,8 +287,20 @@ class Hub(Asker, Service):
         try:
             return self._start_built(first, agent)
         except BaseException:
-            first.stop()  # it may run already, and nobody else has it
+            self._discard(first)
             raise
+
+    @staticmethod
+    def _discard(agent: RunnableAgent) -> None:
+        """Stop an agent that nobody else has; one that is in a run is that run's to stop."""
+        try:
+            agent.begin_run()
+        except RuntimeError:
+            return
+        try:
+            agent.stop()
+        finally:
+            agent.end_run()
 
     def _start_built(self, first: RunnableAgent, build: Callable[[], RunnableAgent]) -> AgentEntry:
         """Start agent *first*; *build* gives the one for each later run."""

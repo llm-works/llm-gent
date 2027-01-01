@@ -181,7 +181,21 @@ class TestSpawn:
         assert [agent._started for agent in built] == [False, True]
         assert entry.restart_count == 1
 
-    def test_one_whose_last_run_goes_on_is_refused_until_that_has_ended(self, service, factory):
+    def test_a_function_that_returns_an_agent_at_work_is_refused_and_the_agent_kept(
+        self, service, factory
+    ):
+        agent = factory.build()
+        entry = service.spawn(agent)
+
+        with pytest.raises(ValueError, match="agent name a is taken"):
+            service.spawn(lambda: agent)
+
+        assert (service.hub.registry.get("a"), agent._started) == (entry, True)
+
+    @pytest.mark.parametrize("as_function", [False, True])
+    def test_one_whose_last_run_goes_on_is_refused_until_that_has_ended(
+        self, service, factory, as_function
+    ):
         """That run would stop the agent under the next, and both be in its ``run()`` until then."""
         service.hub._config.stop_timeout = 0.05
         agent, running, go, ended = factory.build(), *(threading.Event() for _ in range(3))
@@ -197,7 +211,7 @@ class TestSpawn:
 
         try:
             with pytest.raises(NotReadyError) as refused:
-                service.spawn(agent)
+                service.spawn((lambda: agent) if as_function else agent)
             assert "agent a has a run that has not ended" in str(refused.value.__cause__)
             assert (service.hub.registry.get("a"), agent._started) == (None, True)
         finally:
@@ -208,6 +222,36 @@ class TestSpawn:
         del agent.run
         send_until(lambda: None, holds(lambda: self._is_spawned(service, agent)))
         _until(lambda: service.hub.registry.get("a").stats.ticks == 1)
+        assert agent._started
+
+    @pytest.mark.parametrize(
+        ("work", "config"), [("ask", {}), ("run_once", {"schedule": {"interval": 3600}})]
+    )
+    def test_one_whose_last_ask_or_cycle_goes_on_is_refused_too(self, service, work, config):
+        """Each is done by its run alone: the next run's would be in the agent beside it."""
+        service.hub._config.stop_timeout = 0.05
+        agent = Factory(service.platform).from_config({"identity": {"name": "a"}, **config})
+        working, go = threading.Event(), threading.Event()
+
+        def hold(*args: Any, **kwargs: Any) -> None:
+            working.set()
+            assert go.wait(LIMIT)
+
+        setattr(agent, work, hold)
+        service.spawn(agent)
+        with ThreadPoolExecutor(1) as pool:
+            if work == "ask":
+                pool.submit(service.hub.ask, "a", "hello", timeout=LIMIT)
+            assert working.wait(LIMIT)
+            service.hub.stop_agent("a")
+            try:
+                with pytest.raises(NotReadyError) as refused:
+                    service.spawn(agent)
+                assert "agent a has a run that has not ended" in str(refused.value.__cause__)
+            finally:
+                go.set()
+
+        send_until(lambda: None, holds(lambda: self._is_spawned(service, agent)))
         assert agent._started
 
     @staticmethod
