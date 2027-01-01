@@ -209,6 +209,9 @@ class AgentServerConfig(BaseModel):
         server:
           host: 0.0.0.0
           port: 8080
+          response_timeout: 60.0
+          ipc:
+            max_pending: 100
           uvicorn: !include './uvicorn.yaml'
 
         llm: !include './llm.yaml'
@@ -263,17 +266,19 @@ class AgentServerConfig(BaseModel):
         Raises:
             ValidationError: If config is invalid.
         """
-        from appinfra.app.fastapi.config import UvicornConfig
+        from appinfra.app.fastapi.config import IPCConfig, UvicornConfig
 
         # Parse server config into ApiConfig
         server_raw = raw.get("server", {})
         uvicorn_raw = server_raw.get("uvicorn", {})
+        ipc_raw = server_raw.get("ipc", {})
 
         server = ApiConfig(
             host=server_raw.get("host", "0.0.0.0"),
             port=server_raw.get("port", 8080),
             response_timeout=server_raw.get("response_timeout", 60.0),
             uvicorn=UvicornConfig(**uvicorn_raw) if uvicorn_raw else UvicornConfig(),
+            ipc=IPCConfig(**ipc_raw) if ipc_raw else None,
         )
 
         return cls(

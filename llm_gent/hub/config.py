@@ -64,8 +64,10 @@ class Config(BaseModel):
 
     Past them its process is killed; a thread is left running. A stop over REST is answered
     only once the agent has ended or its time is up: keep ``server.response_timeout`` higher.
-    A service manager's stop limit for the server should be at least 5 seconds more than this and
-    ``shutdown_grace_secs`` together.
+
+    The requests under way over REST have as long to finish, before the agents are stopped. So a
+    service manager's stop limit for the server should be at least 10 seconds more than twice this
+    and ``shutdown_grace_secs`` together.
     """
 
     def bus_config(self) -> CoordinatorBusConfig:

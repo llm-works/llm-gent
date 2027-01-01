@@ -14,6 +14,7 @@ from functools import partial
 from types import TracebackType
 from typing import Any
 
+from appinfra.app.fastapi import ApiConfig
 from appinfra.log import Logger
 from appinfra.runtime import (
     ChanRecv,
@@ -27,23 +28,35 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.service import NotReadyError, Service, Services, ServiceTask, SetupError
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from ..bus.transport import ZMQCoordinatorBus
 from ..core._platform import Config, Factory, Platform
 from ..core.agent import RunnableAgent
 from ..hub import AgentEntry, Hub, HubConfig
+from ..server.service import WebService
 
 
 class PlatformServiceConfig(Config):
     """The settings of a platform, and in ``hub`` those of the hub and the bus next to it.
 
-    ``variables`` are what the ``{{VAR}}`` patterns stand for in the configs that the hub builds
-    agents from.
+    ``http`` has the platform serve its REST API at one address, which is off without it. There,
+    ``response_timeout`` is how long a request may take, and ``ipc.max_pending`` how many may be
+    under way at once in each of the web server's processes. ``variables`` are what the ``{{VAR}}``
+    patterns stand for in the configs that the hub builds agents from.
     """
 
     hub: HubConfig = Field(default_factory=HubConfig)
+    http: ApiConfig | None = None
     variables: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("http")
+    @classmethod
+    def _port_is_fixed(cls, http: ApiConfig | None) -> ApiConfig | None:
+        """Refuse any free port: nothing would tell which one it is."""
+        if http is not None and http.port == 0:
+            raise ValueError("port must not be 0: nothing would tell which port is served")
+        return http
 
 
 class RunningPlatform(Platform):
@@ -53,8 +66,8 @@ class RunningPlatform(Platform):
     :meth:`spawn` has its hub run an agent. :meth:`close`, which its block ends with, stops the
     agents, then the hub and its bus, and closes what the platform owns.
 
-    It ends the same way if the bus or the hub ends by itself. The block then raises what it has
-    failed with, in place of an error that it ended with, but not of an interrupt.
+    It ends the same way if the bus, the hub or the web server ends by itself. The block then raises
+    what it has failed with, in place of an error that it ended with, but not of an interrupt.
     """
 
     def __init__(self, service: PlatformService, lg: Logger, **parts: Any) -> None:
@@ -80,6 +93,10 @@ class RunningPlatform(Platform):
     def retire(self) -> None:
         """Have it end, without waiting for that: for a signal handler, which must not wait."""
         self._service.retire()
+
+    def wait(self) -> None:
+        """Wait until all of it has ended, by :meth:`retire` or by itself."""
+        self._service.wait()
 
     def close(self) -> None:
         """Stop the agents, the hub and the bus, then close what the platform owns.
@@ -128,13 +145,13 @@ class RunningPlatform(Platform):
 
 @dataclass(frozen=True)
 class _Opened:
-    """What a run has opened: ``services`` runs the bus and the hub, as ``bus`` and ``hub_run``."""
+    """What a run has opened: ``services`` runs the bus, the hub and the web server, as ``runs``."""
 
     platform: RunningPlatform
     services: Services
-    bus: ServiceTask
     hub: Hub
-    hub_run: ServiceTask
+    web: WebService | None
+    runs: dict[str, ServiceTask]  # by the service's name
 
 
 class PlatformService(Service):
@@ -143,9 +160,10 @@ class PlatformService(Service):
     For a program that runs it among services of its own; others use ``PlatformFactory.create()``.
     ``platforms`` builds the platform, which has the bus of the hub: ValueError if it has another.
 
-    :meth:`stop` ends it: the agents first, each with ``hub.stop_timeout`` to end, then what they
-    use. The end of its runtime does so in the same order, but within the runtime's own time. It
-    fails, and ends the same way, if the bus or the hub ends by itself.
+    :meth:`stop` ends it: the web server first, if it has one, whose requests have
+    ``hub.stop_timeout`` to finish, then the agents, each with as long to end, then what they use.
+    The end of its runtime does so in the same order, but within the runtime's own time. It fails,
+    and ends the same way, if the bus, the hub or the web server ends by itself.
 
     Example:
         service = PlatformService(lg, PlatformServiceConfig(llm=llm_settings), PlatformFactory(lg))
@@ -197,10 +215,14 @@ class PlatformService(Service):
         self._stop_asked = True  # before the retire(), which a run that has not begun does not get
         with contextlib.suppress(RuntimeError):  # no run has begun
             self.retire()
+        self.wait()
+
+    def wait(self) -> None:
+        """Wait until all of it has ended; returns at once if it does not run."""
         self._closed.wait(bool)
 
     def setup(self) -> None:
-        """Open the platform and the bus's port, then start the bus and the hub."""
+        """Open the platform and the bus's port, then start the bus, the hub and the web server."""
         self._closed.set(False)  # before the check: stop() waits from here on
         self.failure = None
         try:
@@ -225,27 +247,39 @@ class PlatformService(Service):
             services = Services.start(this_task())
             undo.callback(lambda: services.cancel().join())
             bus.bind()
-            opened = _Opened(platform, services, services.spawn(bus), hub, services.spawn(hub))
-            opened.hub_run.wait_ready()
+            runs = {bus.name: services.spawn(bus), hub.name: services.spawn(hub)}
+            runs[hub.name].wait_ready()
+            web = self._web_service(hub)
+            if web is not None:
+                runs[web.name] = services.spawn(web)
+                runs[web.name].wait_ready(stop=self.stopping)
             undo.pop_all()
-        return opened
+        return _Opened(platform, services, hub, web, runs)
+
+    def _web_service(self, hub: Hub) -> WebService | None:
+        """The web server whose requests ``hub`` answers, if the settings have one."""
+        config = self._config
+        return None if config.http is None else WebService(self._lg, config.http, hub, config.hub)
 
     def run(self) -> None:
-        """Wait for the stop; RuntimeError if the bus or the hub ends before it."""
-        opened = self._running()
-        with opened.bus.ended() as bus, opened.hub_run.ended() as hub:
-            _, ended = select(ChanRecv(bus), ChanRecv(hub), stop=self.stopping)
+        """Wait for the stop; RuntimeError if a service under it ends before."""
+        runs = self._running().runs.values()
+        with ExitStack() as waiting:
+            ends = [ChanRecv(waiting.enter_context(run.ended())) for run in runs]
+            _, ended = select(*ends, stop=self.stopping)
         if not self.stopping.is_set():  # else the runtime's end has reached them first
             end: TaskDone = ended.wait(0)
             self.failure = RuntimeError(f"{end.name} has ended")
             raise self.failure from end.error
 
     def finalize(self) -> None:
-        """Stop the agents, then the hub, the bus and the platform."""
+        """Stop the web server, the agents, then the hub, the bus and the platform."""
         opened = self._running()
         try:
-            opened.hub.retire()  # not cancelled: its agents have a time limit of their own
-            opened.hub_run.join()
+            for service in (opened.web, opened.hub):
+                if service is not None:
+                    service.retire()  # not cancelled: it has time limits of its own
+                    opened.runs[service.name].join()
             opened.services.cancel(FlatTimeout(self._config.hub.stop_timeout)).join()
             opened.platform._release()
         finally:

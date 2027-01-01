@@ -8,11 +8,13 @@ Requests go through httpx's ASGI transport on the test's own event loop: every h
 """
 
 from collections.abc import AsyncIterator
+from typing import ClassVar
 from unittest.mock import DEFAULT, AsyncMock, MagicMock
 
 import httpx
 import pytest
 from appinfra.app.fastapi.runtime.ipc import IPCChannel
+from appinfra.runtime import BacklogError, StoppedError
 from fastapi import FastAPI
 
 from llm_gent.bus.protocol import AskProgress, AskResponse
@@ -20,6 +22,7 @@ from llm_gent.core.agent import Identity, SessionConfig, Sessions
 from llm_gent.core.errors import SessionNotFoundError
 from llm_gent.server.management import create_management_routes
 from llm_gent.server.protocol.management import (
+    SPARE_PLACES,
     FeedbackAgentResponse,
     GetAgentResponse,
     GetInsightsResponse,
@@ -58,6 +61,7 @@ def mock_ipc_channel():
     """An IPC channel that takes requests as appinfra's does and replies its return_value."""
     channel = AsyncMock(spec=IPCChannel)
     channel.submit.side_effect = _submit_contract
+    channel.health_status = {"pending_requests": 0, "max_pending": 1 + SPARE_PLACES}
     return channel
 
 
@@ -335,12 +339,17 @@ class TestAskAgentRoute:
 
 
 def _stream(*chunks):
-    """An IPC channel's ``stream`` replaying ``chunks`` under the request's id; its requests."""
+    """An IPC channel's ``stream`` replaying ``chunks`` under the request's id; its requests.
+
+    An exception among them is raised in its place.
+    """
     sent: list = []
 
     async def stream(request, timeout=None):
         sent.append(request)
         for chunk in chunks:
+            if isinstance(chunk, Exception):
+                raise chunk
             yield chunk.model_copy(update={"id": request.id})
 
     return stream, sent
@@ -382,6 +391,65 @@ class TestAskStreamRoute:
         response = await client.post("/agents/test/ask/stream", json={"question": "q"})
 
         assert response.text.endswith('event: error\ndata: {"detail": "oops"}\n\n')
+
+    @pytest.mark.parametrize(
+        ("error", "detail"),
+        [
+            (StoppedError("the server is stopping"), "the server is stopping"),
+            (BacklogError("too slow"), "too slow"),
+            (TimeoutError(), "no answer in time"),
+        ],
+    )
+    async def test_a_reply_that_breaks_off_after_a_step_is_one_too(
+        self, client, mock_ipc_channel, error, detail
+    ):
+        mock_ipc_channel.stream, _ = _stream(AskProgress(id="", name="model_call"), error)
+
+        response = await client.post("/agents/test/ask/stream", json={"question": "q"})
+
+        assert response.text.endswith(f'event: error\ndata: {{"detail": "{detail}"}}\n\n')
+
+
+class TestNoAnswer:
+    """The hub does not answer: the status says whether to try again."""
+
+    TO_AN_AGENT: ClassVar = [
+        ("/agents/test/ask", {"question": "q"}),
+        ("/agents/test/ask/stream", {"question": "q"}),
+        ("/agents/test/feedback", {"message": "ok"}),
+    ]
+
+    @pytest.mark.parametrize(
+        ("error", "status"),
+        [(StoppedError("the server is stopping"), 503), (TimeoutError(), 504)],
+    )
+    @pytest.mark.parametrize(("path", "body"), TO_AN_AGENT)
+    async def test_a_stop_and_a_timeout(self, client, mock_ipc_channel, path, body, error, status):
+        mock_ipc_channel.submit.side_effect = error
+        mock_ipc_channel.stream, _ = _stream(error)
+
+        assert (await client.post(path, json=body)).status_code == status
+
+    @pytest.mark.parametrize(("path", "body"), TO_AN_AGENT)
+    async def test_past_the_limit_no_agent_is_asked(self, client, mock_ipc_channel, path, body):
+        mock_ipc_channel.health_status["pending_requests"] = 1
+        mock_ipc_channel.stream, sent = _stream()
+
+        response = await client.post(path, json=body)
+
+        assert (response.status_code, response.headers["retry-after"]) == (503, "1")
+        assert (sent, mock_ipc_channel.submit.call_count) == ([], 0)
+
+    async def test_past_the_limit_the_rest_has_the_spare_places(self, client, mock_ipc_channel):
+        healthy = MgmtHealthResponse(id="1", status="ok", agent_count=1)
+        mock_ipc_channel.submit.return_value = healthy
+
+        statuses = []
+        for pending in (SPARE_PLACES, 1 + SPARE_PLACES):
+            mock_ipc_channel.health_status["pending_requests"] = pending
+            statuses.append((await client.get("/health")).status_code)
+
+        assert statuses == [200, 503]
 
 
 class TestFeedbackRoute:

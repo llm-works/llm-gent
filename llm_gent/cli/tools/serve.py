@@ -7,25 +7,17 @@ from __future__ import annotations
 
 import argparse
 import signal
-from collections.abc import Callable, Generator, Hashable
-from contextlib import closing
-from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.app.fastapi import Lazy, Server, ServerBuilder
 from appinfra.app.tools import Tool, ToolConfig
-from appinfra.runtime import Inbox
 
 
 if TYPE_CHECKING:
-    from ...bus.protocol import Response as BusResponse
     from ...core.traits.builtin.memory import MemoryConfig
     from ...hub import Hub
     from ...platform import PlatformServiceConfig, RunningPlatform
     from ...server.config import AgentServerConfig
-    from ...server.protocol.base import Request, Response
-    from ...server.protocol.management import AskAgentRequest
 
 
 class ServeTool(Tool):
@@ -74,12 +66,12 @@ class ServeTool(Tool):
         with self._create_platform(config) as platform:
             self._start_agents(platform.hub, config)
             self._log_startup(config, platform.hub)
-            self._run_server(config, platform)
+            self._wait_for_the_end(platform)
 
         return 0
 
     def _create_platform(self, config: AgentServerConfig) -> RunningPlatform:
-        """The platform that the agents run on, started."""
+        """The platform that the agents run on and the web server under it, started."""
         from ...platform import Factory as PlatformFactory
 
         return PlatformFactory(self.lg).create(self._platform_config(config))
@@ -92,6 +84,7 @@ class ServeTool(Tool):
             llm=config.llm,
             memory=self._create_learn_config(config),
             hub=config.hub,
+            http=config.server,
             variables=self._parse_env_vars(),
         )
 
@@ -134,266 +127,22 @@ class ServeTool(Tool):
             },
         )
 
-    def _run_server(
-        self,
-        config: AgentServerConfig,
-        platform: RunningPlatform,
-    ) -> None:
-        """Run the server until a signal, its own end or that of ``platform``, which ends with it."""
-        hub = platform.hub  # before a signal can end it
-        shutdown_state = {"requested": False}
+    def _wait_for_the_end(self, platform: RunningPlatform) -> None:
+        """Wait until ``platform`` has ended: after a SIGTERM or SIGINT, or by itself."""
+        asked = False
 
-        def do_shutdown() -> None:
-            """Have the platform end, without waiting: a signal handler calls this."""
+        def handle(signum: int, frame: Any) -> None:
+            """Have the platform end, without waiting, as the handler of a signal."""
+            nonlocal asked
             # Once, and set first: a second signal may come in the middle of the retire()
-            if not shutdown_state["requested"]:
-                shutdown_state["requested"] = True
+            if not asked:
+                asked = True
+                self.lg.info("shutdown signal received")
                 platform.retire()
 
-        self._install_signal_handlers(do_shutdown)
-        server = self._build_server(config)
-
-        try:
-            server.start_subprocess()
-
-            def is_shutdown() -> bool:
-                requested = shutdown_state["requested"]
-                return requested or not (server.is_running and platform.running)
-
-            assert server.inbox is not None  # as _build_server() gives it IPC
-            self._ipc_loop(hub, server.inbox, config.server.response_timeout, is_shutdown)
-        finally:
-            server.stop()
-            do_shutdown()
-
-    def _install_signal_handlers(self, do_shutdown: Callable[[], None]) -> None:
-        """Have SIGTERM and SIGINT call ``do_shutdown``."""
-
-        def shutdown_handler(signum: int, frame: Any) -> None:
-            self.lg.info("shutdown signal received")
-            do_shutdown()
-
-        signal.signal(signal.SIGTERM, shutdown_handler)
-        signal.signal(signal.SIGINT, shutdown_handler)
-
-    def _build_server(self, config: AgentServerConfig) -> Server:
-        """Build the FastAPI server with subprocess mode and IPC; its inbox takes the requests.
-
-        The routes are built in the server's process (``Lazy``): a FastAPI router does not pickle.
-        """
-        bus = config.hub.model_dump(include={"router_port", "lost_after"})
-        return (
-            ServerBuilder(self.lg, "agent-gateway")
-            .with_config(config.server)
-            .subprocess.with_ipc()
-            .with_response_timeout(config.server.response_timeout)
-            .done()
-            .routes.with_router(Lazy("llm_gent.server.management:create_management_routes"))
-            .with_router(Lazy("llm_gent.server.management:create_bus_routes", bus))
-            .done()
-            .uvicorn.with_config(config.server.uvicorn)
-            .done()
-            .build()
-        )
-
-    def _ipc_loop(
-        self,
-        hub: Hub,
-        inbox: Inbox,
-        response_timeout: float,
-        is_shutdown: Callable[[], bool],
-        poll_timeout: float = 0.1,
-    ) -> None:
-        """Answer the FastAPI subprocess's requests until shutdown.
-
-        One at a time: an agent has ``response_timeout`` seconds, as its caller waits no longer.
-        """
-        from ...server.protocol.base import Response
-
-        while not is_shutdown():
-            try:
-                key, request = inbox.recv(poll_timeout)
-            except TimeoutError:
-                continue
-            try:
-                self._answer(hub, inbox, key, request, response_timeout)
-            except Exception as e:
-                self.lg.error("IPC request failed", extra={"exception": e})
-                error = "Internal server error"
-                inbox.reply(key, Response(id=request.id, success=False, error=error))
-
-    def _answer(
-        self, hub: Hub, inbox: Inbox, key: Hashable, request: Request, timeout: float
-    ) -> None:
-        """Answer one request: an ask with the agent's reply, chunk by chunk."""
-        from ...server.protocol.management import AskAgentRequest
-
-        if not isinstance(request, AskAgentRequest):
-            inbox.reply(key, self._handle_request(hub, request, timeout))
-            return
-        with closing(_forward(hub, request, timeout)) as chunks:
-            for chunk in chunks:
-                if not inbox.reply(key, chunk, final=getattr(chunk, "is_final", True)):
-                    return  # its caller has left
-
-    def _get_ipc_handlers(self, timeout: float) -> dict[str, Callable[..., Response]]:
-        """Get mapping of message types to handlers."""
-        from ...server.protocol.management import (
-            FeedbackAgentRequest,
-            GetAgentRequest,
-            GetInsightsRequest,
-            ListAgentsRequest,
-            MgmtHealthRequest,
-            StartAgentRequest,
-            StopAgentRequest,
-        )
-
-        return {
-            MgmtHealthRequest.message_type: self._handle_health,
-            ListAgentsRequest.message_type: self._handle_list_agents,
-            GetAgentRequest.message_type: self._handle_get_agent,
-            StartAgentRequest.message_type: self._handle_start_agent,
-            StopAgentRequest.message_type: self._handle_stop_agent,
-            FeedbackAgentRequest.message_type: partial(self._handle_feedback_agent, timeout),
-            GetInsightsRequest.message_type: self._handle_get_insights,
-        }
-
-    def _handle_request(self, hub: Hub, request: Request, timeout: float) -> Response:
-        """Dispatch IPC request to appropriate handler; an agent has ``timeout`` seconds."""
-        from ...server.protocol.base import Response
-
-        handler = self._get_ipc_handlers(timeout).get(request.message_type)
-        if handler is None:
-            return Response(
-                id=request.id,
-                success=False,
-                error=f"Unknown message type: {request.message_type}",
-            )
-
-        return handler(hub, request)
-
-    def _handle_health(self, hub: Hub, request: Request) -> Response:
-        """Handle health check request."""
-        from ...server.protocol.management import MgmtHealthResponse
-
-        return MgmtHealthResponse(
-            id=request.id,
-            status="ok",
-            agent_count=hub.registry.count,
-        )
-
-    def _handle_list_agents(self, hub: Hub, request: Request) -> Response:
-        """Handle list agents request."""
-        from ...server.protocol.management import ListAgentsResponse
-
-        agents = hub.registry.list_agents()
-        return ListAgentsResponse(
-            id=request.id,
-            agents=[self._agent_entry_to_dict(a) for a in agents],
-        )
-
-    def _handle_get_agent(self, hub: Hub, request: Request) -> Response:
-        """Handle get agent request."""
-        from ...server.protocol.management import (
-            GetAgentRequest,
-            GetAgentResponse,
-        )
-
-        req = (
-            request
-            if isinstance(request, GetAgentRequest)
-            else GetAgentRequest(**request.model_dump())
-        )
-        entry = hub.registry.get(req.agent_name)
-        if entry is None:
-            return GetAgentResponse(
-                id=req.id,
-                success=False,
-                error=f"Agent not found: {req.agent_name}",
-            )
-
-        return GetAgentResponse(
-            id=req.id,
-            name=entry.id,
-            status=entry.health.value,
-            cycle_count=entry.stats.ticks,
-            last_run=entry.last_run.isoformat() if entry.last_run else None,
-            error=entry.error,
-            schedule_interval=int(entry.schedule_interval) if entry.schedule_interval else None,
-        )
-
-    def _handle_start_agent(self, hub: Hub, request: Request) -> Response:
-        """Handle start agent request."""
-        from ...server.protocol.management import StartAgentResponse
-
-        # TODO: start_agent needs config -- this HTTP handler needs rework
-        return StartAgentResponse(
-            id=request.id, success=False, error="Dynamic start not yet supported via HTTP"
-        )
-
-    def _handle_stop_agent(self, hub: Hub, request: Request) -> Response:
-        """Handle stop agent request."""
-        from ...server.protocol.management import (
-            StopAgentRequest,
-            StopAgentResponse,
-        )
-
-        req = (
-            request
-            if isinstance(request, StopAgentRequest)
-            else StopAgentRequest(**request.model_dump())
-        )
-        try:
-            hub.stop_agent(req.agent_name)
-            return StopAgentResponse(id=req.id, name=req.agent_name, status="stopped")
-        except KeyError:
-            return StopAgentResponse(
-                id=req.id, success=False, error=f"Agent not found: {req.agent_name}"
-            )
-
-    def _handle_feedback_agent(self, timeout: float, hub: Hub, request: Request) -> Response:
-        """Handle feedback request, which the agent has ``timeout`` seconds to take."""
-        from ...server.protocol.management import (
-            FeedbackAgentRequest,
-            FeedbackAgentResponse,
-        )
-
-        req = (
-            request
-            if isinstance(request, FeedbackAgentRequest)
-            else FeedbackAgentRequest(**request.model_dump())
-        )
-        try:
-            hub.feedback(req.agent_name, req.message, timeout=timeout)
-            return FeedbackAgentResponse(id=req.id)
-        except Exception as e:
-            return FeedbackAgentResponse(id=req.id, success=False, error=str(e))
-
-    def _handle_get_insights(self, hub: Hub, request: Request) -> Response:
-        """Handle get insights request."""
-        from ...server.protocol.management import (
-            GetInsightsRequest,
-            GetInsightsResponse,
-        )
-
-        req = (
-            request
-            if isinstance(request, GetInsightsRequest)
-            else GetInsightsRequest(**request.model_dump())
-        )
-        insights = hub.get_insights(req.agent_name, limit=req.limit)
-        return GetInsightsResponse(id=req.id, insights=insights)
-
-    def _agent_entry_to_dict(self, entry: Any) -> dict[str, Any]:
-        """Convert AgentEntry to dict for response."""
-        return {
-            "name": entry.id,
-            "status": entry.health.value,
-            "cycle_count": entry.stats.ticks,
-            "last_run": entry.last_run.isoformat() if entry.last_run else None,
-            "error": entry.error,
-            "schedule_interval": entry.schedule_interval,
-        }
+        signal.signal(signal.SIGTERM, handle)
+        signal.signal(signal.SIGINT, handle)
+        platform.wait()
 
     def _start_agents(self, hub: Hub, config: AgentServerConfig) -> None:
         """Start agents from configuration."""
@@ -418,21 +167,3 @@ class ServeTool(Tool):
             config.server.host = self.args.host
         if self.args.port:
             config.server.port = self.args.port
-
-
-def _forward(hub: Hub, req: AskAgentRequest, timeout: float) -> Generator[BusResponse]:
-    """The agent's reply to the ask ``req`` carries, chunk by chunk, as the agent sends it.
-
-    A failure to get the reply (no such agent, a timeout) is its last chunk.
-    """
-    from ...bus.protocol import AskResponse
-
-    try:
-        reply = hub.forward(req.agent_name, req.ask, timeout)
-    except KeyError:
-        yield AskResponse(id=req.id, success=False, error=f"Agent not found: {req.agent_name}")
-        return
-    try:
-        yield from reply
-    except Exception as e:
-        yield AskResponse(id=req.id, success=False, error=str(e))

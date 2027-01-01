@@ -17,6 +17,13 @@ from ...bus.protocol import AskRequest
 from .base import Message, Request, Response
 
 
+SPARE_PLACES = 16
+"""Requests under way at once beyond the configured limit, which those to an agent leave free.
+
+An agent may take long to answer: ``/health``, the listing and a stop still get through.
+"""
+
+
 # =============================================================================
 # Health
 # =============================================================================
