@@ -116,6 +116,46 @@ the factory of agents without a model of their own, or subclass
 See the [README quick start](../README.md#quick-start) or
 `llm_gent/examples/quickstart.py` for a runnable end-to-end example.
 
+### Many agents in one program
+
+`PlatformService` runs a platform with agents under it, on the program's one runtime, and with them
+the hub, which asks them by name, and the bus to other programs:
+
+```python
+from appinfra.runtime import Runtime
+from appinfra.service import Services
+from llm_gent import AgentFactory, PlatformService, PlatformServiceConfig
+
+with Runtime(lg) as runtime:
+    service = PlatformService(lg, PlatformServiceConfig(llm=llm_config))
+    Services.start(runtime).spawn(service).wait_ready()
+
+    service.spawn(AgentFactory(service.platform).create("You are a writer.", name="writer"))
+    print(service.hub.ask("writer", "Hello!").response)
+
+    service.stop()
+```
+
+The agents share all that the platform has, and its limits hold for all of them together. The
+packaged `rate_limit` is 60 model calls a minute, for any number of agents and for a model server
+of your own, too: `"rate_limit": {"per_minute": 600}` in `llm_config` sets another.
+
+`spawn()` takes an agent built on `service.platform`, which the service stops from then on. An agent
+that fails is started again, at most `max_restarts` times within `restart_window`. Given a function
+that builds the agent, `spawn()` calls it for each run; otherwise the same agent runs again.
+
+`service.hub.start_agent(name, config)` starts an agent from its config. Without
+`"execution": "thread"` it runs in a process of its own and opens a platform there: it shares no
+client with the others, nor a limit.
+
+`stop()` ends the agents first, then the hub, the bus and the platform. An agent has `stop_timeout`
+seconds (30) to end what it is at: a wait for its model, or for the rate limit, is not cut short
+before. The end of the runtime stops everything in the same order, but leaves the agents less time.
+
+The settings of the hub are `PlatformServiceConfig(hub=HubConfig(...))`. Its bus listens on port
+5555 for the agents of other programs; two such programs on one machine need a `router_port` each,
+`HubConfig(bus=CoordinatorBusConfig(router_port=5556))`.
+
 ### Agents that ask each other
 
 An agent of a hub is on the bus if it has a `BusTrait`: it asks other agents by name, and they can

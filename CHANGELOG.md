@@ -38,6 +38,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   functions as they are. For a coroutine function its `execute()` returns an awaitable, which
   `Tool.execute()` now allows: code that calls tools itself has to await it.
 - `agent.session()` opens a conversation to ask in, `agent.session(id)` reopens a saved one.
+- `PlatformService`: an appinfra service that runs a platform with the bus, the hub and the agents
+  under it, and ends them in order. `spawn(agent)`, also on the `Hub`, starts an agent built on its
+  platform. See "Many agents in one program" in the docs.
 
 ### Changed
 
@@ -111,8 +114,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `server.create_app`.
 - Breaking: the hub asks an injected agent through a mailbox of its own. Without a `BusTrait` it is
   not on the bus: other programs cannot ask it or see it join or leave. `ManagedAgentRunner` and
-  `AgentService` take `runs` and `mailbox_config`, the latter also `bus`; the runner has no
-  `relay()`.
+  `AgentService` take `runs` and `mailbox_config`; the runner has no `relay()`.
+- Breaking: `Hub(lg, config, bus, platform, platform_config)` is an appinfra service, spawned on the
+  `Services` of its bus, and ends neither of the two. `Hub.start()` and the `llm_config` and
+  `learn_config` of `start_agent()` are removed; `AgentService` takes `platform`.
+- Agents with `execution: thread` share the hub's platform. A model's `rate_limit`, 60 calls a
+  minute unless set, and the memory database's connections are for all of them together; before,
+  each agent had its own.
+- `llm-gent serve` does not start if its memory database cannot be reached; before, it started and
+  each of its agents failed.
 - Breaking: an injected agent's `identity.name` must be the name the hub starts it under; otherwise
   its start fails.
 - Breaking: `Hub.broadcast()` reaches the agents of other programs only, not the hub's own.
@@ -123,7 +133,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constructor: they are what the agent has reported, and how its run has ended.
 - Breaking: an agent with its own `run_once()` calls `_count_cycle()` for each cycle it completes,
   in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on, and
-  `Agent.on_cycle()` has a function called with it at each.
+  `Agent.on_cycle()` has a function called with it at each, and returns one that ends this.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
 - A stopped agent has the new hub setting `stop_timeout` (default 30 s) to end; then its process is
