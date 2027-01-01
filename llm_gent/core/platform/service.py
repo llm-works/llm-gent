@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from appinfra.log import Logger
 from appinfra.runtime import FlatTimeout, Target, this_task
 from appinfra.service import Service, Services
-from pydantic import Field
+from pydantic import ConfigDict, Field
 
 from ...bus.transport import ZMQCoordinatorBus
 from ...hub import AgentEntry, Hub, HubConfig
@@ -26,15 +26,13 @@ class PlatformServiceConfig(Config):
     """The settings of a platform, and in ``hub`` those of the hub and the bus next to it.
 
     ``variables`` are what the ``{{VAR}}`` patterns stand for in the configs that the hub builds
-    agents from.
+    agents from. An unknown section is refused.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     hub: HubConfig = Field(default_factory=HubConfig)
     variables: dict[str, str] = Field(default_factory=dict)
-
-    def platform_config(self) -> Config:
-        """The platform's own part."""
-        return Config(llm=self.llm, memory=self.memory)
 
 
 @dataclass(frozen=True)
@@ -97,13 +95,12 @@ class PlatformService(Service):
 
     def setup(self) -> None:
         """Open the platform and the bus's port, then start the bus and the hub."""
-        settings = self._config.platform_config()
-        bus = ZMQCoordinatorBus(self._lg, self._config.hub.bus)
+        config = self._config
+        bus = ZMQCoordinatorBus(self._lg, config.hub.bus_config())
         platforms = Factory(self._lg).with_bus(bus.link())
         with ExitStack() as undo:  # if a step fails
-            platform = undo.enter_context(platforms.from_config(settings))
-            variables = self._config.variables
-            hub = Hub(self._lg, self._config.hub, bus, platform, settings, variables)
+            platform = undo.enter_context(platforms.from_config(config))
+            hub = Hub(self._lg, config.hub, bus, platform, config.variables)
             services = Services.start(this_task())
             undo.callback(lambda: services.cancel().join())
             bus.bind()

@@ -12,7 +12,7 @@ from llm_gent.core.agent.factory import Factory as AgentFactory
 from llm_gent.core.agent.helpers import _substitute_in_dict
 from llm_gent.core.dispatcher import Dispatcher
 from llm_gent.core.llm.caller import Caller as LLMCaller
-from llm_gent.core.platform import Platform
+from llm_gent.core.platform import Config, Platform
 from llm_gent.core.traits import Registry as TraitRegistry
 from tests.helpers import make_platform
 
@@ -29,6 +29,7 @@ def _context(lg, owned):
     """A platform owning ``owned``, on stub clients and factories."""
     return Platform(
         lg,
+        config=Config(),
         llm=MagicMock(),
         saia_factory=MagicMock(),
         trait_factory=MagicMock(),

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 from appinfra.cas import FileStore, MemoryStore, Store
 from appinfra.log import Logger, quick_console_logger
 
-from llm_gent.core.platform import Platform, SAIAFactory
+from llm_gent.core.platform import Config, Platform, SAIAFactory
 from llm_gent.core.platform.factory import _NoSAIAFactory
 from llm_gent.core.tools.factory import Factory as ToolFactory
 from llm_gent.core.traits import Registry as TraitRegistry
@@ -170,6 +170,7 @@ def make_platform(
     router = router if router is not None else MagicMock()
     return Platform(
         lg,
+        config=Config(memory=dict(memory_config) if memory_config is not None else None),
         llm=router,
         saia_factory=saia_factory if saia_factory is not None else _NoSAIAFactory(),
         trait_factory=TraitFactory(lg),

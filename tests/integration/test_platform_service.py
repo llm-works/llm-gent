@@ -3,6 +3,7 @@
 
 """A program with a PlatformService: its agents, what they share, and the end of it all."""
 
+import os
 import socket
 import threading
 from collections.abc import Callable
@@ -15,8 +16,8 @@ from appinfra.runtime import Chan, Runtime, this_task
 from appinfra.service import NotReadyError, Services
 
 from llm_gent import AgentFactory, BusTrait, Platform, PlatformService, PlatformServiceConfig
-from llm_gent.agents.default import Agent
-from llm_gent.bus.transport import CoordinatorBusConfig, ZMQCoordinatorBus
+from llm_gent.agents.default import Agent, ChatAgent
+from llm_gent.bus.transport import ZMQCoordinatorBus
 from llm_gent.core.agent import AskStep, ChatAnswer, OnAskStep
 from llm_gent.hub import AgentEntry, Hub, HubConfig
 
@@ -54,10 +55,25 @@ class _Factory(AgentFactory):
         return self.from_config({"identity": {"name": name}, **config})  # type: ignore[return-value]
 
 
+class _TellsItsModel(ChatAgent):
+    """Answers with its process and the model that its platform's settings name."""
+
+    def ask(
+        self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
+    ) -> ChatAnswer:
+        model = self.platform.config.llm["backends"]["local"]["model"]
+        return ChatAnswer(True, f"{os.getpid()} {model}", session=self.session("s"))
+
+
+class Factory(AgentFactory):
+    """Makes this module one that an agent's config can name."""
+
+    agent_class = _TellsItsModel
+
+
 def _config(port: int = ANY_PORT) -> PlatformServiceConfig:
     """Settings for a hub on ``port``, without a shutdown grace."""
-    bus = CoordinatorBusConfig(router_port=port)
-    return PlatformServiceConfig(hub=HubConfig(bus=bus, shutdown_grace_secs=0.0))
+    return PlatformServiceConfig(hub=HubConfig(router_port=port, shutdown_grace_secs=0.0))
 
 
 @pytest.fixture
@@ -247,6 +263,19 @@ def test_a_port_in_use_fails_the_start_and_leaves_nothing_open(runtime, test_log
     assert services.tasks == ()
 
 
+def test_an_agent_in_a_process_of_its_own_opens_a_platform_from_the_settings(runtime, test_logger):
+    config = _config()
+    config.llm = {"backends": {"local": {"model": "mine"}}}
+    service = PlatformService(test_logger, config)
+    Services.start(runtime).spawn(service).wait_ready()
+
+    service.hub.start_agent("a", DotDict({"identity": {"name": "a"}, "module": __name__}))
+    pid, model = service.hub.ask("a", "hi", timeout=LIMIT).response.split()
+    service.stop()
+
+    assert (int(pid) != os.getpid(), model) == (True, "mine")
+
+
 def test_an_agent_with_a_bus_trait_reaches_the_others(service, factory):
     """The platform's agents use the bus of the service; this b says itself that it cannot chat."""
     asking = factory.build("a", bus={})
@@ -255,13 +284,3 @@ def test_an_agent_with_a_bus_trait_reaches_the_others(service, factory):
 
     with pytest.raises(RuntimeError, match="agent b has no chat"):
         asking.require(BusTrait).ask("b", "hi", timeout=LIMIT)
-
-
-def test_the_config_is_one_mapping():
-    """As a YAML file has it."""
-    config = PlatformServiceConfig.model_validate(
-        DotDict({"llm": {"default": "x"}, "hub": {"stop_timeout": 5.0, "bus": {"router_port": 7}}})
-    )
-
-    assert (config.hub.stop_timeout, config.hub.bus) == (5.0, CoordinatorBusConfig(router_port=7))
-    assert config.platform_config().model_dump() == {"llm": {"default": "x"}, "memory": None}

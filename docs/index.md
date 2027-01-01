@@ -152,9 +152,10 @@ client with the others, nor a limit.
 seconds (30) to end what it is at: a wait for its model, or for the rate limit, is not cut short
 before. The end of the runtime stops everything in the same order, but leaves the agents less time.
 
-The settings of the hub are `PlatformServiceConfig(hub=HubConfig(...))`. Its bus listens on port
-5555 for the agents of other programs; two such programs on one machine need a `router_port` each,
-`HubConfig(bus=CoordinatorBusConfig(router_port=5556))`.
+The settings of the hub are `PlatformServiceConfig(hub=HubConfig(...))`, the same as in the `hub:`
+section of the config file of `llm-gent serve`; one that does not exist is refused. Its bus listens
+on port 5555 for the agents of other programs; two such programs on one machine need a port each,
+`HubConfig(router_port=5556)`.
 
 ### Agents that ask each other
 

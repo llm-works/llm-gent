@@ -27,6 +27,7 @@ from ..role import Role
 from ..tools.factory import Factory as ToolFactory
 from ..traits.factory import Factory as TraitFactory
 from ..traits.registry import Registry as TraitRegistry
+from .config import Config
 
 
 class SAIAFactory(Protocol):
@@ -104,6 +105,7 @@ class Platform:
         self,
         lg: Logger,
         *,
+        config: Config,
         llm: ChatClient,
         saia_factory: SAIAFactory,
         trait_factory: TraitFactory,
@@ -115,6 +117,7 @@ class Platform:
 
         Args:
             lg: Platform logger.
+            config: What an agent in a process of its own opens its platform from.
             llm: The shared model router.
             saia_factory: Builds the SAIA for a role, once per role.
             trait_factory: Builds traits on the shared clients.
@@ -123,6 +126,7 @@ class Platform:
             owned: Resources the platform closes, in order, on :meth:`close`.
         """
         self._lg = lg
+        self._config = config
         self._llm = llm
         self._saia_factory = saia_factory
         self._trait_factory = trait_factory
@@ -137,6 +141,11 @@ class Platform:
     def logger(self) -> Logger:
         """Platform logger."""
         return self._lg
+
+    @property
+    def config(self) -> Config:
+        """The settings that an agent in a process of its own opens its platform from."""
+        return self._config
 
     @property
     def llm(self) -> ChatClient:

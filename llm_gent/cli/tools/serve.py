@@ -23,9 +23,8 @@ if TYPE_CHECKING:
     from ...bus.protocol import Response as BusResponse
     from ...core.platform.service import PlatformService, PlatformServiceConfig
     from ...core.traits.builtin.memory import MemoryConfig
-    from ...hub import Hub, HubConfig
-    from ...runtime.server import AgentServerConfig
-    from ...runtime.server.config import HubConfigYAML
+    from ...hub import Hub
+    from ...runtime.server.config import AgentServerConfig
     from ...runtime.server.protocol.base import Request, Response
     from ...runtime.server.protocol.management import AskAgentRequest
 
@@ -67,7 +66,7 @@ class ServeTool(Tool):
         return env_vars
 
     def run(self, **kwargs: Any) -> int:
-        from ...runtime.server import AgentServerConfig
+        from ...runtime.server.config import AgentServerConfig
 
         raw_config = self.app.config or DotDict()
         config = AgentServerConfig.from_dict(raw_config)
@@ -105,7 +104,7 @@ class ServeTool(Tool):
         return PlatformServiceConfig(
             llm=config.llm,
             memory=self._create_learn_config(config),
-            hub=self._hub_config(config.hub),
+            hub=config.hub,
             variables=self._parse_env_vars(),
         )
 
@@ -133,23 +132,6 @@ class ServeTool(Tool):
             schema=config.learn.schema_,
             adapters=config.learn.adapters,
             # Note: identity is set per-agent in factory
-        )
-
-    @staticmethod
-    def _hub_config(hub_yaml: HubConfigYAML) -> HubConfig:
-        """The hub's settings from the server config's ``hub`` section."""
-        from ...bus.transport import CoordinatorBusConfig
-        from ...hub import HubConfig
-
-        return HubConfig(
-            bus=CoordinatorBusConfig(
-                router_port=hub_yaml.router_port, lost_after=hub_yaml.lost_after
-            ),
-            dead_timeout=hub_yaml.dead_timeout,
-            health_check_interval=hub_yaml.health_check_interval,
-            max_restarts=hub_yaml.max_restarts,
-            restart_window=hub_yaml.restart_window,
-            stop_timeout=hub_yaml.stop_timeout,
         )
 
     def _log_startup(self, config: AgentServerConfig, hub: Hub) -> None:

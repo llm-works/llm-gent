@@ -22,7 +22,6 @@ from __future__ import annotations
 import itertools
 import threading
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
@@ -47,11 +46,9 @@ from ..bus.protocol import (
     UnregisterRequest,
     UnregisterResponse,
 )
-from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
+from ..bus.transport import HEARTBEAT, MEMBERSHIP, ZMQCoordinatorBus
 from ..core.agent import RunnableAgent
-from ..core.platform import Config as PlatformConfig
 from ..core.platform import Platform
-from ..mailbox import Config as MailboxConfig
 from ..runtime.asker import Asker
 from ..runtime.service import (
     AgentService,
@@ -65,6 +62,7 @@ from ..runtime.service import (
     stop_agent,
     target_of,
 )
+from .config import Config
 from .heartbeat import HeartbeatService
 from .registry import AgentEntry, AgentType, Registry
 from .runs import RunSpawner, RunsService
@@ -78,35 +76,17 @@ if TYPE_CHECKING:
 _TURN_SECS = 0.1
 
 
-@dataclass
-class HubConfig:
-    """Configuration for the swarm hub."""
-
-    # For whoever makes the hub's bus: the hub is given it
-    bus: CoordinatorBusConfig = field(default_factory=CoordinatorBusConfig)
-    # Limits of an injected agent's mailbox, unless its config has a "mailbox" section: with
-    # capacity requests waiting, by default 100, it is busy, and who asks tries again later
-    mailbox: MailboxConfig = field(default_factory=MailboxConfig)
-    dead_timeout: float = 90.0
-    health_check_interval: float = 30.0
-    max_restarts: int = 3
-    restart_window: float = 300.0
-    shutdown_grace_secs: float = 5.0
-    # Seconds an agent has to end after its stop; then its process is killed, a thread left running
-    stop_timeout: float = 30.0
-
-
 class Hub(Asker, Service):
     """Swarm hub coordinator, an appinfra Service: spawn it once, on the Services its bus is on.
 
     Single entry point for all agent operations: registration, lifecycle,
     communication, and monitoring. ``bus`` and ``platform`` are the program's, which
     ends them after the hub. An agent in a process of its own opens a platform there, from
-    ``platform_config``.
+    the config of ``platform``.
 
     Usage::
 
-        hub = Hub(lg, config, bus, platform, platform_config)  # before the bus runs
+        hub = Hub(lg, config, bus, platform)  # before the bus runs
         services.spawn(bus)
         services.spawn(hub).wait_ready()
         hub.start_agent("my-agent", agent_config)
@@ -122,17 +102,15 @@ class Hub(Asker, Service):
     def __init__(
         self,
         lg: Logger,
-        config: HubConfig,
+        config: Config,
         bus: ZMQCoordinatorBus,
         platform: Platform,
-        platform_config: PlatformConfig,
         variables: dict[str, str] | None = None,
         factory_module: str = "llm_gent.agents.default",
     ) -> None:
         self._lg = lg
         self._config = config
         self._platform = platform
-        self._platform_config = platform_config
         self._variables = variables or {}
         self._factory_module = factory_module
         self._bus = bus
@@ -365,7 +343,7 @@ class Hub(Asker, Service):
     def _platform_for(self, target: Target) -> Platform | OwnPlatform:
         """What an agent is built on: the hub's platform, or one of its own in its own process."""
         if target is Target.ISOLATED:
-            return OwnPlatform(self._platform_config, self._bus.link())
+            return OwnPlatform(self._platform.config, self._bus.link())
         return self._platform
 
     def _spawn_service(self, name: str, config: DotDict) -> ServiceTask:

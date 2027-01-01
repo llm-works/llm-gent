@@ -113,6 +113,7 @@ class Factory:
         )
         return Platform(
             self._lg,
+            config=settings,
             llm=router,
             saia_factory=self._saia_factory,
             trait_factory=trait_factory,

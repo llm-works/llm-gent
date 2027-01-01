@@ -17,7 +17,7 @@ from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.core.traits import BusBinding, BusTrait
 from llm_gent.core.traits import Registry as TraitRegistry
 from llm_gent.runtime import Answer
-from llm_gent.runtime.server import AgentServerConfig
+from llm_gent.runtime.server.config import AgentServerConfig
 from tests.helpers import make_platform, make_test_logger
 
 

@@ -17,7 +17,7 @@ from appinfra.service import SetupError
 from llm_gent import MemoryTrait, Platform
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.hub import Hub
-from llm_gent.runtime.server import AgentServerConfig
+from llm_gent.runtime.server.config import AgentServerConfig
 
 from ._ports import bind_on_a_free_port
 from .test_hub import _echo_config

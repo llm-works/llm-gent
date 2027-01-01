@@ -115,9 +115,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: the hub asks an injected agent through a mailbox of its own. Without a `BusTrait` it is
   not on the bus: other programs cannot ask it or see it join or leave. `ManagedAgentRunner` and
   `AgentService` take `runs` and `mailbox_config`; the runner has no `relay()`.
-- Breaking: `Hub(lg, config, bus, platform, platform_config)` is an appinfra service, spawned on the
-  `Services` of its bus, and ends neither of the two. `Hub.start()` and the `llm_config` and
-  `learn_config` of `start_agent()` are removed; `AgentService` takes `platform`.
+- Breaking: `Hub(lg, config, bus, platform)` is an appinfra service, spawned on the `Services` of
+  its bus, and ends neither of the two. `Hub.start()` and the `llm_config` and `learn_config` of
+  `start_agent()` are removed; `AgentService` takes `platform`.
+- Breaking: `HubConfig` has its bus's settings as its own, `HubConfig(router_port=5556)` in place of
+  `bus=`, and the `hub:` section of `llm-gent serve` has all of its settings (`HubConfigYAML` is
+  removed). Both refuse an unknown setting, such as the former `pub_port` and `sub_port`.
+- Breaking: `AgentServerConfig` is imported from `llm_gent.runtime.server.config`.
 - Agents with `execution: thread` share the hub's platform. A model's `rate_limit`, 60 calls a
   minute unless set, and the memory database's connections are for all of them together; before,
   each agent had its own.

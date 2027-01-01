@@ -91,6 +91,13 @@ class TestFactory:
 
         assert clients.return_value.from_config.call_args[0][0]["default"] == "local"
 
+    @pytest.mark.parametrize("given", [{"llm": {"default": "local"}}, Config(llm={"default": "x"})])
+    def test_the_platform_keeps_the_config_it_was_built_from(self, packaged, clients, given):
+        """Another process opens a platform of its own from it."""
+        platform = Factory(MagicMock()).from_config(given)
+
+        assert platform.config == Config.model_validate(given)
+
     def test_with_llm_uses_the_client_and_leaves_it_open(self, packaged, clients):
         client = MagicMock()
         base = Factory(MagicMock())
@@ -371,6 +378,7 @@ class TestTraits:
         registry.register(trait)
         platform = Platform(
             LG,
+            config=Config(),
             llm=MagicMock(),
             saia_factory=MagicMock(),
             trait_factory=MagicMock(),

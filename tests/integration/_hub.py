@@ -11,8 +11,7 @@ from contextlib import ExitStack, contextmanager
 from appinfra.runtime import Runtime
 from appinfra.service import Services
 
-from llm_gent.bus.transport import CoordinatorBusConfig, ZMQCoordinatorBus
-from llm_gent.core.platform import Config as PlatformConfig
+from llm_gent.bus.transport import ZMQCoordinatorBus
 from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.hub import Hub, HubConfig
 
@@ -26,15 +25,15 @@ def running_hub(runtime: Runtime, bus_port: int) -> Iterator[Hub]:
     The hub stops at the end of the block, then its bus and platform.
     """
     config = HubConfig(
-        bus=CoordinatorBusConfig(router_port=bus_port),
+        router_port=bus_port,
         health_check_interval=60.0,
         shutdown_grace_secs=0.0,
     )
-    lg, settings = runtime.lg, PlatformConfig()
-    bus = ZMQCoordinatorBus(lg, config.bus)
-    with PlatformFactory(lg).with_bus(bus.link()).from_config(settings) as platform:
+    lg = runtime.lg
+    bus = ZMQCoordinatorBus(lg, config.bus_config())
+    with PlatformFactory(lg).with_bus(bus.link()).from_config({}) as platform:
         bus.bind()
-        hub = Hub(lg, config, bus, platform, settings)
+        hub = Hub(lg, config, bus, platform)
         services = Services.start(runtime)
         try:
             services.spawn(bus)

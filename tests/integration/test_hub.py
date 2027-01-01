@@ -60,7 +60,7 @@ from llm_gent.core.traits import BusTrait
 from llm_gent.hub import AgentHealth, AgentType, Hub
 from llm_gent.runtime import AgentHandler, AgentRunner, Answer
 from llm_gent.runtime.link import RunStarted
-from llm_gent.runtime.server import AgentServerConfig
+from llm_gent.runtime.server.config import AgentServerConfig
 from llm_gent.runtime.service import OwnPlatform, spawn_agent, stop_agent
 from tests.integration._agents import BusAgent, HandMailbox
 from tests.integration._hub import hub_on_a_free_port

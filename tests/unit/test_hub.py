@@ -28,7 +28,6 @@ from llm_gent.bus.protocol import (
 )
 from llm_gent.bus.transport import MEMBERSHIP
 from llm_gent.core.agent import AskStep, RunnableAgent
-from llm_gent.core.platform import Config as PlatformConfig
 from llm_gent.hub import Hub, HubConfig
 from llm_gent.hub.heartbeat import HeartbeatService
 from llm_gent.hub.registry import AgentHealth, AgentType
@@ -47,7 +46,7 @@ def lg():
 
 def _hub(lg: MagicMock, config: HubConfig) -> Hub:
     """A hub as its run has begun, before setup(), with a mock of its bus and of its platform."""
-    h = Hub(lg, config, MagicMock(), MagicMock(), PlatformConfig())
+    h = Hub(lg, config, MagicMock(), MagicMock())
     h._retire = MagicMock()  # what retire() calls, set as the run begins
     return h
 
@@ -997,7 +996,7 @@ class TestHubSpawnService:
         with patch("llm_gent.hub.hub.AgentService") as mock_svc:
             make()
 
-        own = OwnPlatform(hub._platform_config, hub._bus.link.return_value)
+        own = OwnPlatform(hub._platform.config, hub._bus.link.return_value)
         given = mock_svc.call_args.kwargs["platform"]
         assert given == (hub._platform if execution == "thread" else own)
 
