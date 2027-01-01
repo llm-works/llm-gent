@@ -118,46 +118,60 @@ See the [README quick start](../README.md#quick-start) or
 
 ### Many agents in one program
 
-`PlatformService` runs a platform with agents under it, on the program's one runtime, and with them
-the hub, which asks them by name, and the bus to other programs:
+`PlatformFactory.create()` starts a platform that runs agents. It has a hub, which asks them by
+name, and a bus to other programs:
 
 ```python
-from appinfra.runtime import Runtime
-from appinfra.service import Services
-from llm_gent import AgentFactory, PlatformFactory, PlatformService, PlatformServiceConfig
+from llm_gent import AgentFactory, PlatformFactory
 
-with Runtime(lg) as runtime:
-    service = PlatformService(lg, PlatformServiceConfig(llm=llm_config), PlatformFactory(lg))
-    Services.start(runtime).spawn(service).wait_ready()
-
-    service.spawn(AgentFactory(service.platform).create("You are a writer.", name="writer"))
-    print(service.hub.ask("writer", "Hello!").response)
-
-    service.stop()
+with PlatformFactory(lg).create({"llm": llm_config}) as platform:
+    platform.spawn(AgentFactory(platform).create("You are a writer.", name="writer"))
+    print(platform.hub.ask("writer", "Hello!").response)
 ```
 
 The agents share all that the platform has, and its limits hold for all of them together. The
 packaged `rate_limit` is 60 model calls a minute, for any number of agents and for a model server
 of your own, too: `"rate_limit": {"per_minute": 600}` in `llm_config` sets another.
 
-`spawn()` takes an agent built on `service.platform`, which the service stops from then on. An agent
-that fails is started again, at most `max_restarts` times within `restart_window`. Given a function
-that builds the agent, `spawn()` calls it for each run; otherwise the same agent runs again.
+`spawn()` takes an agent built on the platform, which stops it from then on. An agent that fails is
+started again, at most `max_restarts` times within `restart_window`. Given a function that builds
+the agent, `spawn()` calls it for each run; otherwise the same agent runs again.
 
-`service.hub.start_agent(name, config)` starts an agent from its config. Without
-`"execution": "thread"` it runs in a process of its own and opens a platform there: it shares no
-client with the others, nor a limit.
+`platform.hub.start_agent(name, config)` starts an agent from its config. Without
+`"execution": "thread"` it runs in a process of its own and opens a platform there, from the same
+settings. It shares no client with the others, nor a limit, and what the factory was given in code,
+such as the client of `with_llm()`, does not reach it.
 
-`stop()` ends the agents first, then the hub, the bus and the platform. An agent has `stop_timeout`
-seconds (30) to end what it is at: a wait for its model, or for the rate limit, is not cut short
-before. The end of the runtime stops everything in the same order, but leaves the agents less time.
-A signal handler calls `service.retire()`, which begins the same stop and does not wait for it. If
-the bus or the hub ends by itself, the service stops everything and fails.
+The end of the block stops the agents first, then the hub, the bus and the platform. An agent has
+`stop_timeout` seconds (30) to end what it is at: a wait for its model, or for the rate limit, is
+not cut short before. A signal handler calls `platform.retire()`, which begins the same stop and
+does not wait for it. If the bus or the hub ends by itself, everything stops, `platform.running` is
+false, and the end of the block raises the error.
 
-The settings of the hub are `PlatformServiceConfig(hub=HubConfig(...))`, the same as in the `hub:`
-section of the config file of `llm-gent serve`; one that does not exist is refused. Its bus listens
-on port 5555 for the agents of other programs; two such programs on one machine need a port each,
-`HubConfig(router_port=5556)`.
+The `hub` section of the settings is the same as in the config file of `llm-gent serve`; a setting
+that does not exist is refused. The bus listens on port 5555 for the agents of other programs; two
+such programs on one machine need a port each, `{"hub": {"router_port": 5556}}`.
+
+The platform runs on an appinfra `Runtime` of its own. A program that has one passes it,
+`create(config, runtime)`, or it ends up with two. The start blocks, so a coroutine leaves it to
+another thread:
+
+```python
+async with await asyncio.to_thread(PlatformFactory(lg).create, {"llm": llm_config}) as platform:
+    ...
+```
+
+A program that runs appinfra services of its own can have the platform as one of them.
+`PlatformService` is the service behind `create()`, with the same `hub` and `spawn()`:
+
+```python
+service = PlatformService(lg, PlatformServiceConfig(llm=llm_config), PlatformFactory(lg))
+services.spawn(service).wait_ready()
+service.spawn(AgentFactory(service.platform).create("You are a writer.", name="writer"))
+```
+
+`service.stop()` ends it as the end of the block does. The end of its runtime keeps the same order,
+but leaves the agents less time.
 
 ### Agents that ask each other
 

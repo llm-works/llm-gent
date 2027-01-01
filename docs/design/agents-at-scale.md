@@ -63,7 +63,8 @@ it with the prefix (`PlatformFactory`, `AgentFactory`, `TraitFactory`). `Platfor
 |---|---|
 | platform `Factory(lg).from_config(config)` | Builds the shared clients, the trait factory (through `TraitFactory`) and the tool factory, and injects them into a `Platform` with ownership, with an empty trait registry and the `SAIAFactory` given by `with_saia_factory()`. Reads the platform `Config`. |
 | `Platform` | Passed to agents and runners. Holds references, builds one SAIA per role on first use, and closes what it owns on `close()` or at the end of a `with` or `async with` block. Its constructor takes every part, so code with parts of its own builds one without the factory. |
-| `PlatformService(lg, config)` | Runs a platform with the bus, the hub and the agents, as one appinfra service (section 7). Its `PlatformServiceConfig` is the platform's `Config` with the hub's settings. |
+| platform `Factory(lg).create(config, runtime=None)` | Starts a `RunningPlatform`: a `Platform` with a hub and agents under it, until it is closed (section 7). Reads `PlatformServiceConfig`, which is the platform's `Config` with the hub's settings. |
+| `PlatformService(lg, config, platforms)` | The same as one appinfra service, for a program that runs it among its own. `platforms` is the `Factory` that builds the platform. |
 | `TraitFactory` | Builds traits from injected clients; holds no reference to the platform. |
 | `AgentFactory(platform)` | Builds agents that reference the platform: `create(prompt, name=, tools=)` one that is ready to ask, `from_config(config)` one its caller starts and stops. Stops the agents it created on `close()` or at the end of a `with` block. Subclassed per agent type (`agent_class`, `required_traits`, `default_tools`). The top-level export of `agents.default.Factory`; `agent.Factory` is its base, for agents without a model of their own. |
 | flow `Factory(lg)` | Builds flows: structure only (state factory, flow class, declared resources). |
@@ -355,11 +356,12 @@ the run through the frame they are handed.
 
 ## 7. Runtime
 
-The main program creates the one appinfra `Runtime`; llm-gent creates none. `PlatformService` is a
-service on it and runs all else under itself:
+A program has one appinfra `Runtime`. It passes the one it has to `PlatformFactory.create()`, which
+otherwise makes one that ends with the platform. `PlatformService` is a service on it and runs all
+else under itself:
 
 ```
-Runtime            the main program's
+Runtime            the program's, or the platform's own
    ▼
 PlatformService    opens the platform, and closes it once the services under it have ended
    ▼
@@ -370,9 +372,10 @@ agents             each a service of the hub, on the service's platform
 ```
 
 What is stopped last is what others use: the agents end before the hub, the hub before the bus, the
-bus before the platform. That holds for `PlatformService.stop()`, for the end of the runtime, for a
-start that fails halfway and for a bus or hub that ends by itself, which fails the service. An agent
-that stops or is restarted closes nothing of the platform's.
+bus before the platform. That holds for the end of the platform's `with` block, for
+`PlatformService.stop()`, for the end of the runtime, for a start that fails halfway and for a bus
+or hub that ends by itself, which fails the service. An agent that stops or is restarted closes
+nothing of the platform's.
 
 An idle agent is a coroutine and holds no thread. While it works on a request or a cycle it has a
 thread, with an event loop for its model calls. Two things follow until agents can be coroutines
@@ -405,6 +408,14 @@ Without Flow:
 with AgentFactory(llm="http://localhost:8000/v1") as factory:
     agent = factory.create("You are a concise assistant.")
     print(agent.ask("Say hello.").content)
+```
+
+With many agents, asked by name:
+
+```python
+with PlatformFactory(lg).create({"llm": llm_config}) as platform:
+    platform.spawn(AgentFactory(platform).create("You are a writer.", name="writer"))
+    print(platform.hub.ask("writer", "Say hello.").response)
 ```
 
 With Flow:

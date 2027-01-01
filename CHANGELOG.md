@@ -38,9 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   functions as they are. For a coroutine function its `execute()` returns an awaitable, which
   `Tool.execute()` now allows: code that calls tools itself has to await it.
 - `agent.session()` opens a conversation to ask in, `agent.session(id)` reopens a saved one.
-- `PlatformService`: an appinfra service that runs a platform with the bus, the hub and the agents
-  under it, and ends them in order. `spawn(agent)`, also on the `Hub`, starts an agent built on its
-  platform. See "Many agents in one program" in the docs.
+- `PlatformFactory.create(config)` starts a platform with a hub, and agents under it, and stops them
+  in order at the end of its `with` block. `platform.spawn(agent)`, also on the `Hub`, starts an
+  agent built on it. `PlatformService` is the same as an appinfra service. See "Many agents in one
+  program" in the docs.
 
 ### Changed
 
