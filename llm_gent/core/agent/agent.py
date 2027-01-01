@@ -12,6 +12,8 @@ and never see the runner abstracts.
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
@@ -27,7 +29,7 @@ from ..traits.registry import Registry as TraitRegistry
 if TYPE_CHECKING:
     # Circular at runtime: the platform package imports the builtin traits,
     # whose HTTP trait imports the runtime, which imports the agent.
-    from ..platform import Platform
+    from .._platform import Platform
     from .identity import Identity
 
 TraitT = TypeVar("TraitT", bound=TraitBinding)
@@ -102,6 +104,8 @@ class Agent:
         self._cycles = Latest(0)
         self._cycle_listeners: list[Callable[[int], None]] = []
         self._stop_listeners: list[Callable[[], None]] = []
+        self._in_run = threading.Lock()
+        self._turn = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -123,18 +127,48 @@ class Agent:
         """The number of execution cycles completed, to wait on as it changes."""
         return self._cycles
 
-    def on_cycle(self, listener: Callable[[int], None]) -> None:
-        """Call ``listener`` with the count as each cycle is completed, on the cycle's thread."""
+    def on_cycle(self, listener: Callable[[int], None]) -> Callable[[], None]:
+        """Call ``listener`` with the count as each cycle is completed, on the cycle's thread.
+
+        Returns a function that ends this.
+        """
         self._cycle_listeners.append(listener)
+
+        def remove() -> None:
+            with contextlib.suppress(ValueError):  # removed already
+                self._cycle_listeners.remove(listener)
+
+        return remove
 
     def on_stop(self, listener: Callable[[], None]) -> None:
         """Call ``listener`` each time the agent has stopped, on the thread that stopped it."""
         self._stop_listeners.append(listener)
 
+    @property
+    def turn(self) -> threading.Lock:
+        """What a run's runner holds as it works on an ask or a cycle, which may outlive the run."""
+        return self._turn
+
+    def begin_run(self) -> None:
+        """Take the agent for a run, until :meth:`end_run`.
+
+        Raises:
+            RuntimeError: It is in a run, or an ask or cycle of its last one goes on.
+        """
+        if self._in_run.acquire(blocking=False):
+            if not self._turn.locked():
+                return
+            self._in_run.release()
+        raise RuntimeError(f"agent {self.name} has a run that has not ended")
+
+    def end_run(self) -> None:
+        """Free the agent for its next run."""
+        self._in_run.release()
+
     def _count_cycle(self) -> None:
         """Count a completed cycle: a runnable subclass calls it as it completes one."""
         self._cycles.set(self._cycles.get() + 1)
-        for listener in self._cycle_listeners:
+        for listener in tuple(self._cycle_listeners):  # one may be removed meanwhile
             listener(self._cycles.get())
 
     @property

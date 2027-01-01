@@ -21,9 +21,9 @@ from appinfra.runtime import Inbox
 if TYPE_CHECKING:
     from ...bus.protocol import Response as BusResponse
     from ...core.traits.builtin.memory import MemoryConfig
-    from ...hub import Hub, HubConfig
-    from ...runtime.server import AgentServerConfig
-    from ...runtime.server.config import HubConfigYAML
+    from ...hub import Hub
+    from ...platform import PlatformServiceConfig, RunningPlatform
+    from ...runtime.server.config import AgentServerConfig
     from ...runtime.server.protocol.base import Request, Response
     from ...runtime.server.protocol.management import AskAgentRequest
 
@@ -65,24 +65,35 @@ class ServeTool(Tool):
         return env_vars
 
     def run(self, **kwargs: Any) -> int:
-        from ...runtime.server import AgentServerConfig
+        from ...runtime.server.config import AgentServerConfig
 
         raw_config = self.app.config or DotDict()
         config = AgentServerConfig.from_dict(raw_config)
         self._apply_cli_overrides(config)
 
-        learn_config = self._create_learn_config(config)
-        hub = self._create_hub(config, learn_config)
-        hub.start()
-
-        try:
-            self._start_agents(hub, config)
-            self._log_startup(config, hub)
-            self._run_server(config, hub)
-        finally:
-            hub.stop()
+        with self._create_platform(config) as platform:
+            self._start_agents(platform.hub, config)
+            self._log_startup(config, platform.hub)
+            self._run_server(config, platform)
 
         return 0
+
+    def _create_platform(self, config: AgentServerConfig) -> RunningPlatform:
+        """The platform that the agents run on, started."""
+        from ...platform import Factory as PlatformFactory
+
+        return PlatformFactory(self.lg).create(self._platform_config(config))
+
+    def _platform_config(self, config: AgentServerConfig) -> PlatformServiceConfig:
+        """The platform's settings, with the command line's variables for its agents' configs."""
+        from ...platform import PlatformServiceConfig
+
+        return PlatformServiceConfig(
+            llm=config.llm,
+            memory=self._create_learn_config(config),
+            hub=config.hub,
+            variables=self._parse_env_vars(),
+        )
 
     def _create_learn_config(self, config: AgentServerConfig) -> MemoryConfig | None:
         """Build the platform learn-block dict from server configuration.
@@ -105,40 +116,9 @@ class ServeTool(Tool):
             embedder_model=config.learn.embedder_model,
             embedder_timeout=config.learn.embedder_timeout,
             training=config.learn.training,
-            schema=config.learn.schema,
+            schema=config.learn.schema_,
             adapters=config.learn.adapters,
             # Note: identity is set per-agent in factory
-        )
-
-    def _create_hub(self, config: AgentServerConfig, learn_config: MemoryConfig | None) -> Hub:
-        """Create and configure the swarm hub."""
-        from appinfra import DotDict
-
-        from ...hub import Hub
-
-        return Hub(
-            lg=self.lg,
-            config=self._hub_config(config.hub),
-            llm_config=DotDict(config.llm),
-            learn_config=learn_config,
-            variables=self._parse_env_vars(),
-        )
-
-    @staticmethod
-    def _hub_config(hub_yaml: HubConfigYAML) -> HubConfig:
-        """The hub's settings from the server config's ``hub`` section."""
-        from ...bus.transport import CoordinatorBusConfig
-        from ...hub import HubConfig
-
-        return HubConfig(
-            bus=CoordinatorBusConfig(
-                router_port=hub_yaml.router_port, lost_after=hub_yaml.lost_after
-            ),
-            dead_timeout=hub_yaml.dead_timeout,
-            health_check_interval=hub_yaml.health_check_interval,
-            max_restarts=hub_yaml.max_restarts,
-            restart_window=hub_yaml.restart_window,
-            stop_timeout=hub_yaml.stop_timeout,
         )
 
     def _log_startup(self, config: AgentServerConfig, hub: Hub) -> None:
@@ -157,16 +137,18 @@ class ServeTool(Tool):
     def _run_server(
         self,
         config: AgentServerConfig,
-        hub: Hub,
+        platform: RunningPlatform,
     ) -> None:
-        """Run the server with signal handling."""
-
+        """Run the server until a signal, its own end or that of ``platform``, which ends with it."""
+        hub = platform.hub  # before a signal can end it
         shutdown_state = {"requested": False}
 
         def do_shutdown() -> None:
+            """Have the platform end, without waiting: a signal handler calls this."""
+            # Once, and set first: a second signal may come in the middle of the retire()
             if not shutdown_state["requested"]:
                 shutdown_state["requested"] = True
-                hub.stop()
+                platform.retire()
 
         self._install_signal_handlers(do_shutdown)
         server = self._build_server(config)
@@ -175,7 +157,8 @@ class ServeTool(Tool):
             server.start_subprocess()
 
             def is_shutdown() -> bool:
-                return shutdown_state["requested"] or not server.is_running
+                requested = shutdown_state["requested"]
+                return requested or not (server.is_running and platform.running)
 
             assert server.inbox is not None  # as _build_server() gives it IPC
             self._ipc_loop(hub, server.inbox, config.server.response_timeout, is_shutdown)
@@ -184,7 +167,7 @@ class ServeTool(Tool):
             do_shutdown()
 
     def _install_signal_handlers(self, do_shutdown: Callable[[], None]) -> None:
-        """Have SIGTERM and SIGINT call ``do_shutdown``, bounded as ``Hub.stop()`` is."""
+        """Have SIGTERM and SIGINT call ``do_shutdown``."""
 
         def shutdown_handler(signum: int, frame: Any) -> None:
             self.lg.info("shutdown signal received")

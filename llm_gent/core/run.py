@@ -5,7 +5,7 @@
 
 A run executes in a task of its own; the caller awaits it for its result,
 holds it, or halts it. Every run reports to a logger, runs on a
-:class:`~llm_gent.core.Platform` and may track its cost on a tracker of
+:class:`~llm_gent.platform.Platform` and may track its cost on a tracker of
 its own. What else it carries is its
 kind's: a flow run (:class:`llm_gent.flow.FlowRun`) adds its signals, its
 history writer and its scopes.
@@ -20,8 +20,8 @@ from typing import Any
 
 from appinfra.log import Logger
 
+from ._platform import Platform
 from .cost import Tracker as CostTracker
-from .platform import Platform
 
 
 @dataclass(eq=False, kw_only=True)

@@ -56,8 +56,8 @@ from typing import Any, ParamSpec, Self, TypeVar
 
 from appinfra.log import Logger
 
-from ..core.platform import Platform
 from ..core.role import Role
+from ..platform import Platform
 from ._node_id import iter_flows
 from ._shortcut import Shortcut, check_shortcut
 from ._validation import (

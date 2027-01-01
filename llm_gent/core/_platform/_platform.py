@@ -6,7 +6,7 @@
 A :class:`Platform` holds the shared model router, the factories (how
 roles become SAIA instances, how traits and tools are built), the trait
 registry, one SAIA per role, and the clients it was told it owns. Anyone may build one: the platform
-:class:`~llm_gent.core.platform.Factory` builds it from config, and code
+:class:`~llm_gent.platform.Factory` builds it from config, and code
 that has its own parts passes them to the constructor. Runs that share a
 platform share its SAIA instances. That is safe because a SAIA holds
 configuration only (backend, tools and their executor, system prompt,
@@ -18,7 +18,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 from types import TracebackType
-from typing import Any, Protocol
+from typing import Any, Protocol, Self
 
 from appinfra.log import Logger
 from llm_infer.client import ChatClient
@@ -27,6 +27,7 @@ from ..role import Role
 from ..tools.factory import Factory as ToolFactory
 from ..traits.factory import Factory as TraitFactory
 from ..traits.registry import Registry as TraitRegistry
+from .config import Config
 
 
 class SAIAFactory(Protocol):
@@ -104,6 +105,7 @@ class Platform:
         self,
         lg: Logger,
         *,
+        config: Config,
         llm: ChatClient,
         saia_factory: SAIAFactory,
         trait_factory: TraitFactory,
@@ -115,6 +117,7 @@ class Platform:
 
         Args:
             lg: Platform logger.
+            config: What an agent in a process of its own opens its platform from.
             llm: The shared model router.
             saia_factory: Builds the SAIA for a role, once per role.
             trait_factory: Builds traits on the shared clients.
@@ -123,6 +126,7 @@ class Platform:
             owned: Resources the platform closes, in order, on :meth:`close`.
         """
         self._lg = lg
+        self._config = config
         self._llm = llm
         self._saia_factory = saia_factory
         self._trait_factory = trait_factory
@@ -137,6 +141,11 @@ class Platform:
     def logger(self) -> Logger:
         """Platform logger."""
         return self._lg
+
+    @property
+    def config(self) -> Config:
+        """The settings that an agent in a process of its own opens its platform from."""
+        return self._config
 
     @property
     def llm(self) -> ChatClient:
@@ -205,22 +214,26 @@ class Platform:
         self._closed = True
         self._stop_traits()
         try:
-            for resource in self._owned:
-                aclose = getattr(resource, "aclose", None)
-                if aclose is None:
-                    continue
-                try:
-                    await aclose()
-                except Exception as e:
-                    self._lg.warning(
-                        "platform resource aclose failed",
-                        extra={"resource": type(resource).__name__, "exception": e},
-                    )
+            await self._aclose_owned()
         finally:
             close_resources(self._lg, self._owned)
             self._lg.debug("platform closed", extra={"closed": len(self._owned)})
 
-    def __enter__(self) -> Platform:
+    async def _aclose_owned(self) -> None:
+        """Close the owned resources' async clients; a failure is logged and the rest still close."""
+        for resource in self._owned:
+            aclose = getattr(resource, "aclose", None)
+            if aclose is None:
+                continue
+            try:
+                await aclose()
+            except Exception as e:
+                self._lg.warning(
+                    "platform resource aclose failed",
+                    extra={"resource": type(resource).__name__, "exception": e},
+                )
+
+    def __enter__(self) -> Self:
         """Use the platform in a ``with`` block; it closes at the end."""
         return self
 
@@ -233,7 +246,7 @@ class Platform:
         """Close the owned resources."""
         self.close()
 
-    async def __aenter__(self) -> Platform:
+    async def __aenter__(self) -> Self:
         """Use the platform in an ``async with`` block; it closes at the end."""
         return self
 

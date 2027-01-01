@@ -24,7 +24,7 @@ from typing import Any
 
 from appinfra.log import quick_console_logger
 
-from ...core.platform import Factory as PlatformFactory
+from ...platform import Factory as PlatformFactory
 from ..run.runner import Runner as FlowRunner
 from ..run.start import Resume
 

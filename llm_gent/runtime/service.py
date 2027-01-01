@@ -5,19 +5,21 @@
 
 It is a coroutine, in this process (``Target.LOCAL``) or in one of its own
 (``Target.ISOLATED``), where setup() builds the agent. What may block, such as
-an ask or a cycle, runs on a thread meanwhile.
+an ask or a cycle, runs on a thread meanwhile. An agent built already, which
+cannot be sent to another process, runs in this one.
 """
 
 from __future__ import annotations
 
 import math
 import threading
+from abc import abstractmethod
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import Chan, FlatTimeout, Target, this_task
+from appinfra.runtime import Chan, FlatTimeout, StoppedError, Target, this_task
 from appinfra.service import (
     AsyncService,
     DuplicateServiceError,
@@ -27,9 +29,11 @@ from appinfra.service import (
 )
 
 from ..bus.client import Link
+from ..core._platform import Config as PlatformConfig
+from ..core._platform import Factory as PlatformFactory
+from ..core._platform import Platform
+from ..core.agent import RunnableAgent
 from ..core.errors import ConfigError
-from ..core.platform import Factory as PlatformFactory
-from ..core.platform import Platform
 from ..core.traits.builtin.bus import BusTrait
 from ..mailbox import Config as MailboxConfig
 from .link import RunStarted
@@ -60,7 +64,7 @@ def mailbox_config_of(config: DotDict, default: MailboxConfig) -> MailboxConfig:
 
 def spawn_agent(
     services: Services,
-    service: AgentService | Callable[[], AgentService],
+    service: BaseAgentService | Callable[[], BaseAgentService],
     *,
     target: Target,
     restart: RestartPolicy | None,
@@ -108,17 +112,32 @@ def end_agent(services: Services, name: str, timeout: float) -> ServiceTask | No
     return task
 
 
-class AgentService(AsyncService):
-    """Wraps agent creation and execution as an appinfra AsyncService.
+@dataclass(frozen=True)
+class OwnPlatform:
+    """The platform an agent in a process of its own opens there: a built one cannot be sent to it.
 
-    ``runs`` is where a run tells the hub that it can be asked, through a mailbox with the limits
-    of ``mailbox_config``. An agent with a ``BusTrait`` joins the bus that ``bus`` leads to.
+    Its agent can use the bus that ``bus`` leads to.
+    """
+
+    config: PlatformConfig
+    bus: Link
+
+    def open(self, lg: Logger) -> Platform:
+        """Build the platform, which is the caller's to close."""
+        return PlatformFactory(lg).with_bus(self.bus).from_config(self.config)
+
+
+class BaseAgentService(AsyncService):
+    """Runs an agent as an appinfra AsyncService; a subclass says where a run's agent comes from.
+
+    ``config`` is the agent's. ``runs`` is where a run tells the hub that it can be asked, through a
+    mailbox with the limits of ``mailbox_config``.
 
     Lifecycle:
-    - setup(): Create platform, factory, agent, start agent, tell the hub, then join the bus if the
-      agent has a BusTrait (ready after both)
+    - setup(): Get the agent, start it, tell the hub, then join the platform's bus if the agent has
+      a BusTrait (ready after both)
     - run(): Serve the agent through its runner until the service is cancelled or retired
-    - finalize(): Close the mailbox, stop the agent, close the platform
+    - finalize(): Close the mailbox, stop the agent
     """
 
     def __init__(
@@ -126,34 +145,27 @@ class AgentService(AsyncService):
         lg: Logger,
         agent_name: str,
         config: DotDict,
-        llm_config: Any,
         runs: Chan[RunStarted],
         mailbox_config: MailboxConfig,
-        bus: Link,
-        learn_config: Any | None = None,
-        variables: dict[str, str] | None = None,
-        factory_module: str = "llm_gent.agents.default",
     ) -> None:
         self._lg = lg
         self._agent_name = agent_name
         self._config = config
-        self._llm_config = llm_config
         self._runs = runs
         self._mailbox_config = mailbox_config
-        self._bus = bus
-        self._learn_config = learn_config
-        self._variables = variables or {}
-        self._factory_module = factory_module
         self._agent: Any = None
         self._runner: ManagedAgentRunner | None = None
-        self._platform: Platform | None = None
 
     @property
     def name(self) -> str:
         return self._agent_name
 
+    @abstractmethod
+    def _make_agent(self) -> RunnableAgent:
+        """The agent of this run, called on a thread; what it raises fails the run."""
+
     async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
-        """Create platform, load factory, create and start agent, tell the hub it can be asked."""
+        """Get and start the agent, tell the hub it can be asked."""
         await this_task().call(self._set_up)
 
     async def run(self) -> None:
@@ -163,7 +175,7 @@ class AgentService(AsyncService):
         await self._runner.serve()
 
     async def finalize(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
-        """Disconnect the runner, stop the agent, then close the platform."""
+        """Disconnect the runner, then stop the agent."""
         await this_task().call(self._release)
 
     def retire(self) -> None:
@@ -177,12 +189,10 @@ class AgentService(AsyncService):
         # The run's logger: in a process of its own, the one whose records reach the parent
         self._lg = this_task().lg
         schedule_interval = self._extract_schedule()  # a bad one fails before anything is built
-        platforms = PlatformFactory(self._lg).with_bus(self._bus)
-        self._platform = platforms.from_config(
-            {"llm": self._llm_config or {}, "memory": self._learn_config}
-        )
         try:
-            self._agent = self._create_agent(self._platform)
+            self._agent = self._make_agent()
+            if self.stopping.is_set():  # the stop may be over by now: nobody expects a start
+                raise StoppedError(f"agent {self._agent_name} was stopped as it started")
             self._agent.start()
             self._runner = ManagedAgentRunner(
                 lg=self._lg,
@@ -199,16 +209,6 @@ class AgentService(AsyncService):
             raise
         self._lg.info("agent service setup complete", extra={"agent": self._agent_name})
 
-    def _create_agent(self, platform: Platform) -> Any:
-        """The agent its factory makes of the config; ConfigError if that gives it another name."""
-        agent = self._load_factory(platform).from_config(self._config, variables=self._variables)
-        if agent.name != self._agent_name:  # another agent's, perhaps: it would be asked as that
-            raise ConfigError(
-                f"agent {self._agent_name} has identity.name {agent.name!r} in its config; "
-                "the two must be the same"
-            )
-        return agent
-
     def _join_bus(self, runner: ManagedAgentRunner) -> None:
         """Have others ask the agent too, if it has a BusTrait; it leaves the bus as it stops."""
         bus = self._agent.get(BusTrait)
@@ -216,15 +216,13 @@ class AgentService(AsyncService):
             bus.join(runner.client(), self.stopping)
 
     def _release(self) -> None:
-        """Disconnect the runner, stop the agent (a no-op unless it started, or once
-        stopped), then close the platform."""
+        """Disconnect the runner, then stop the agent (a no-op unless it started, or once stopped)."""
         self._disconnect_runner()
         if self._agent is not None:
             try:
                 self._agent.stop()
             except Exception as e:
                 self._lg.warning("agent stop failed", extra={"exception": e})
-        self._close_platform()
 
     def _disconnect_runner(self) -> None:
         """End the agent's mailbox, if a runner was made; a failure is logged."""
@@ -236,23 +234,6 @@ class AgentService(AsyncService):
             self._lg.warning(
                 "runner disconnect failed", extra={"agent": self._agent_name, "exception": e}
             )
-
-    def _close_platform(self) -> None:
-        """Close the platform's shared clients."""
-        if self._platform is not None:
-            self._platform.close()
-            self._platform = None
-
-    def _load_factory(self, platform: Any) -> Any:
-        """Load agent factory from module."""
-        import importlib
-
-        module = self._config.get("module", self._factory_module)
-        try:
-            mod = importlib.import_module(module)
-            return mod.Factory(platform=platform)
-        except (ImportError, AttributeError) as e:
-            raise RuntimeError(f"Failed to load factory from {module}: {e}") from e
 
     def _extract_schedule(self) -> float | None:
         """Extract schedule interval from config.
@@ -276,3 +257,108 @@ class AgentService(AsyncService):
                     )
                 return value
         return None
+
+
+class AgentService(BaseAgentService):
+    """Runs an agent that a factory builds from its config, where the service runs.
+
+    It is built on ``platform``, which stays its owner's to close; an :class:`OwnPlatform` is opened
+    and closed here.
+    """
+
+    def __init__(
+        self,
+        lg: Logger,
+        agent_name: str,
+        config: DotDict,
+        platform: Platform | OwnPlatform,
+        runs: Chan[RunStarted],
+        mailbox_config: MailboxConfig,
+        variables: dict[str, str] | None = None,
+        factory_module: str = "llm_gent.agents.default",
+    ) -> None:
+        super().__init__(lg, agent_name, config, runs, mailbox_config)
+        self._platform = platform
+        self._variables = variables or {}
+        self._factory_module = factory_module
+        self._opened: Platform | None = None
+
+    def _make_agent(self) -> RunnableAgent:
+        """The agent its factory makes of the config; ConfigError if that gives it another name."""
+        factory = self._load_factory(self._open_platform())
+        agent: RunnableAgent = factory.from_config(self._config, variables=self._variables)
+        if agent.name != self._agent_name:  # another agent's, perhaps: it would be asked as that
+            raise ConfigError(
+                f"agent {self._agent_name} has identity.name {agent.name!r} in its config; "
+                "the two must be the same"
+            )
+        return agent
+
+    def _open_platform(self) -> Platform:
+        """The platform given, or one of this run's own, for _release() to close."""
+        if not isinstance(self._platform, OwnPlatform):
+            return self._platform
+        self._opened = self._platform.open(self._lg)
+        return self._opened
+
+    def _load_factory(self, platform: Any) -> Any:
+        """Load agent factory from module."""
+        import importlib
+
+        module = self._config.get("module", self._factory_module)
+        try:
+            mod = importlib.import_module(module)
+            return mod.Factory(platform=platform)
+        except (ImportError, AttributeError) as e:
+            raise RuntimeError(f"Failed to load factory from {module}: {e}") from e
+
+    def _release(self) -> None:
+        """As the base's, then close the platform if this run has opened it."""
+        super()._release()
+        if self._opened is not None:
+            self._opened.close()
+            self._opened = None
+
+
+class BuiltAgentService(BaseAgentService):
+    """Runs an agent built in this process, on ``platform``, there.
+
+    ``build`` gives a run its agent: the same one each time, or a new one.
+    """
+
+    def __init__(
+        self,
+        lg: Logger,
+        agent_name: str,
+        config: DotDict,
+        platform: Platform,
+        build: Callable[[], RunnableAgent],
+        runs: Chan[RunStarted],
+        mailbox_config: MailboxConfig,
+    ) -> None:
+        super().__init__(lg, agent_name, config, runs, mailbox_config)
+        self._platform = platform
+        self._build = build
+
+    def _make_agent(self) -> RunnableAgent:
+        """The agent built; ValueError if it has another name or platform than the first."""
+        agent = self._build()
+        agent.begin_run()  # before it is this run's to stop: it may be in another, left running
+        self._agent = agent  # from here on one that is refused is stopped
+        require_platform(agent, self._platform)
+        if agent.name != self._agent_name:
+            raise ValueError(f"agent {self._agent_name} was built again as {agent.name}")
+        return agent
+
+    def _release(self) -> None:
+        """As the base's, then free the agent for its next run."""
+        super()._release()
+        if self._agent is not None:
+            self._agent.end_run()
+            self._agent = None
+
+
+def require_platform(agent: RunnableAgent, platform: Platform) -> None:
+    """ValueError unless ``agent`` was built on ``platform``, which outlives it."""
+    if agent.platform is not platform:
+        raise ValueError(f"agent {agent.name} was built on another platform")

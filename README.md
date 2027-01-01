@@ -114,6 +114,9 @@ llm-gent serve
 llm-gent --config path/to/config.yaml serve
 ```
 
+The packaged config keeps the agents' memory in PostgreSQL, on `127.0.0.1:25432`, and the server
+does not start without it. A config without a `learn` section needs no database.
+
 ## Related Projects
 
 - [llm-infer](https://github.com/llm-works/llm-infer) - LLM inference server and client

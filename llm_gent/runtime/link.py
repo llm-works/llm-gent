@@ -9,7 +9,20 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
 
-from appinfra.runtime import Chan, ChanClosedError, ChanReply, Runtime, Target
+from appinfra.runtime import (
+    Chan,
+    ChanClosedError,
+    ChanRecv,
+    ChanReply,
+    Promise,
+    Scope,
+    StoppedError,
+    StopSignal,
+    Target,
+    Task,
+    TaskDone,
+    select,
+)
 
 from ..bus.client import callers_stop
 from ..bus.delivery import deliver, is_final, new_reply
@@ -40,12 +53,12 @@ class RunStarted:
 
 
 class Run:
-    """A run of agent ``name``, as the hub, whose ``runtime`` it is, asks it."""
+    """A run of agent ``name``, as the hub asks it, with a task in ``scope`` for each request."""
 
-    def __init__(self, name: str, client: Client, runtime: Runtime) -> None:
+    def __init__(self, name: str, client: Client, scope: Scope[Task]) -> None:
         self._name = name
         self._client = client
-        self._runtime = runtime
+        self._scope = scope
 
     def stream(self, request: Request, timeout: float | None) -> Iterator[Response]:
         """Send ``request``, again later while the agent is busy; its reply chunk by chunk.
@@ -59,14 +72,35 @@ class Run:
         """
         reply, stop, final = new_reply(), callers_stop(), False
         call = (deliver, self._name, self._client.ask, request, reply)
-        asking = self._runtime.spawn(*call, name=f"ask-{self._name}", target=Target.LOCAL)
         try:
-            while not final:
-                chunk = reply.recv(timeout, stop=stop)
-                final = is_final(chunk)
-                yield chunk
+            asking = self._scope.spawn(*call, name=f"ask-{self._name}", target=Target.LOCAL)
+        except StoppedError:  # the scope's, not the caller's: the hub has stopped
+            yield self._stopped(request)
+            return
+        try:
+            with asking.ended() as end:
+                while not final:
+                    chunk = _next_chunk(reply, end, timeout, stop)
+                    final = is_final(chunk)
+                    yield chunk
         except ChanClosedError:  # the hub has stopped, and so the asking
-            yield Response(id=request.id, success=False, error=f"agent {self._name} has stopped")
+            yield self._stopped(request)
         finally:
             reply.close()
             asking.cancel()
+
+    def _stopped(self, request: Request) -> Response:
+        """What is answered in the agent's place once its run has ended."""
+        return Response(id=request.id, success=False, error=f"agent {self._name} has stopped")
+
+
+def _next_chunk(
+    reply: Chan[Response], end: Promise[TaskDone], timeout: float | None, stop: StopSignal | None
+) -> Response:
+    """The next chunk of ``reply``; ChanClosedError if its task, which ``end`` is of, left none."""
+    ready, received = select(ChanRecv(reply), ChanRecv(end), timeout=timeout, stop=stop)
+    if ready == 1:
+        reply.close()  # a task cancelled before its first step has not closed it
+        return reply.recv(0)
+    chunk: Response = received
+    return chunk

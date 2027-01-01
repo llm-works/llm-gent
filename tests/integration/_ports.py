@@ -48,13 +48,22 @@ def bind_on_a_free_port(bind: Callable[[int], T], attempts: int = 5) -> T:
     One whose bind fails must leave nothing bound (as ``ZMQCoordinatorBus.bind`` does).
 
     Raises:
-        zmq.ZMQError: Every attempt found its port in use (the last error),
-            or ``bind`` failed otherwise.
+        Exception: The last attempt's, when every one found its port in use, or the first that
+            failed otherwise.
     """
-    for attempt in range(attempts):
+    for _ in range(attempts - 1):
         try:
             return bind(free_port())
-        except zmq.ZMQError as e:
-            if e.errno != errno.EADDRINUSE or attempt == attempts - 1:
+        except Exception as e:
+            if not _port_in_use(e):
                 raise
-    raise AssertionError("unreachable: attempts must be >= 1")
+    return bind(free_port())
+
+
+def _port_in_use(error: BaseException | None) -> bool:
+    """Whether ``error`` is a bus's for a port in use, or has one as its cause."""
+    while error is not None:
+        if isinstance(error, zmq.ZMQError) and error.errno == errno.EADDRINUSE:
+            return True
+        error = error.__cause__
+    return False

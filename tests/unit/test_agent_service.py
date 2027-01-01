@@ -14,14 +14,17 @@ from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 from appinfra import DotDict
-from appinfra.runtime import FlatTimeout, StopSignal, Target
+from appinfra.runtime import FlatTimeout, StoppedError, StopSignal, Target
 from appinfra.service import DuplicateServiceError
 
 from llm_gent.core.errors import ConfigError
 from llm_gent.core.traits import BusTrait
 from llm_gent.mailbox import Config as MailboxConfig
+from llm_gent.platform import Config as PlatformConfig
 from llm_gent.runtime.service import (
     AgentService,
+    BuiltAgentService,
+    OwnPlatform,
     mailbox_config_of,
     spawn_agent,
     stop_agent,
@@ -63,19 +66,15 @@ def config():
 
 
 @pytest.fixture
-def llm_config():
+def platform():
+    """The platform of the hub's program."""
     return MagicMock()
 
 
 @pytest.fixture
-def link():
-    """What the service is given for its hub to reach the agent."""
-    return {"runs": MagicMock(), "mailbox_config": MagicMock(), "bus": MagicMock()}
-
-
-def _on_the_bus(platform_factory: MagicMock) -> MagicMock:
-    """What ``platform_factory``'s factory gives once it has the bus: the one that builds."""
-    return platform_factory.return_value.with_bus.return_value
+def given(platform):
+    """What the hub gives the service: its platform, and how to reach the agent."""
+    return {"platform": platform, "runs": MagicMock(), "mailbox_config": MagicMock()}
 
 
 def _named(agent: MagicMock, service: AgentService) -> MagicMock:
@@ -85,14 +84,8 @@ def _named(agent: MagicMock, service: AgentService) -> MagicMock:
 
 
 @pytest.fixture
-def service(lg, config, llm_config, link):
-    svc = AgentService(
-        lg=lg,
-        agent_name="test-agent",
-        config=config,
-        llm_config=llm_config,
-        **link,
-    )
+def service(lg, config, given):
+    svc = AgentService(lg=lg, agent_name="test-agent", config=config, **given)
     svc.stopping = StopSignal()  # as the runtime sets it before setup()
     return svc
 
@@ -103,30 +96,26 @@ def service(lg, config, llm_config, link):
 
 
 class TestInit:
-    def test_stores_all_args(self, lg, llm_config, link):
+    def test_stores_all_args(self, lg, given):
         cfg = DotDict({"key": "val"})
         svc = AgentService(
             lg=lg,
             agent_name="my-agent",
             config=cfg,
-            llm_config=llm_config,
-            **link,
-            learn_config="lc",
+            **given,
             variables={"v": "1"},
             factory_module="my.module",
         )
         assert svc._agent_name == "my-agent"
         assert svc._config is cfg
-        assert svc._llm_config is llm_config
-        assert (svc._runs, svc._mailbox_config) == (link["runs"], link["mailbox_config"])
-        assert svc._learn_config == "lc"
+        assert svc._platform is given["platform"]
+        assert (svc._runs, svc._mailbox_config) == (given["runs"], given["mailbox_config"])
         assert svc._variables == {"v": "1"}
         assert svc._factory_module == "my.module"
 
     def test_defaults(self, service):
         assert service._runner is None
         assert service._variables == {}
-        assert service._learn_config is None
         assert service._factory_module == "llm_gent.agents.default"
 
 
@@ -148,12 +137,7 @@ class TestName:
 class TestSetup:
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
-    def test_creates_platform_factory_agent_runner(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
-    ):
-        mock_platform = _on_the_bus(mock_platform_factory).from_config.return_value
-
+    def test_creates_factory_agent_runner(self, mock_load_factory, mock_runner_cls, service):
         mock_factory = MagicMock()
         mock_agent = _named(MagicMock(), service)
         mock_factory.from_config.return_value = mock_agent
@@ -161,12 +145,8 @@ class TestSetup:
 
         asyncio.run(service.setup())
 
-        mock_platform_factory.assert_called_once_with(service._lg)
         assert mock_runner_cls.call_args.kwargs["lg"] is service._lg
-        _on_the_bus(mock_platform_factory).from_config.assert_called_once_with(
-            {"llm": service._llm_config, "memory": service._learn_config}
-        )
-        mock_load_factory.assert_called_once_with(mock_platform)
+        mock_load_factory.assert_called_once_with(service._platform)
         mock_factory.from_config.assert_called_once_with(
             service._config, variables=service._variables
         )
@@ -176,23 +156,19 @@ class TestSetup:
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
-    def test_logs_with_its_tasks_logger(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service, task_lg
-    ):
+    def test_logs_with_its_tasks_logger(self, mock_load_factory, mock_runner_cls, service, task_lg):
         """In a process of its own, only the task's logger reaches the parent's handlers."""
         _named(mock_load_factory.return_value.from_config.return_value, service)
 
         asyncio.run(service.setup())
 
         assert service.lg is task_lg
-        mock_platform_factory.assert_called_once_with(task_lg)
+        assert mock_runner_cls.call_args.kwargs["lg"] is task_lg
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
     def test_the_runner_gets_the_service_it_runs_in(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+        self, mock_load_factory, mock_runner_cls, service
     ):
         """It stops on the service's signal, and ends the service on a shutdown."""
         _named(mock_load_factory.return_value.from_config.return_value, service)
@@ -206,41 +182,41 @@ class TestSetup:
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
-    def test_failed_agent_build_closes_platform(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
-    ):
-        mock_platform = _on_the_bus(mock_platform_factory).from_config.return_value
-        mock_load_factory.return_value.from_config.side_effect = RuntimeError("bad config")
-
-        with pytest.raises(RuntimeError, match="bad config"):
-            asyncio.run(service.setup())
-
-        mock_platform.close.assert_called_once()
-        mock_runner_cls.assert_not_called()
-
-    @patch("llm_gent.runtime.service.ManagedAgentRunner")
-    @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
-    def test_failed_runner_build_stops_agent_then_closes_platform(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
-    ):
+    def test_failed_runner_build_stops_agent(self, mock_load_factory, mock_runner_cls, service):
         order = MagicMock()
-        _on_the_bus(mock_platform_factory).from_config.return_value = order.platform
         mock_load_factory.return_value.from_config.return_value = _named(order.agent, service)
         mock_runner_cls.side_effect = RuntimeError("bad runner")
 
         with pytest.raises(RuntimeError, match="bad runner"):
             asyncio.run(service.setup())
 
-        assert [c[0] for c in order.mock_calls] == ["agent.start", "agent.stop", "platform.close"]
+        assert [c[0] for c in order.mock_calls] == ["agent.start", "agent.stop"]
         assert service._runner is None
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
+    def test_an_agent_stopped_as_it_is_made_is_not_started(
+        self, mock_load_factory, mock_runner_cls, service
+    ):
+        """That may take longer than the stop waits, which has returned by then."""
+        agent = _named(MagicMock(), service)
+
+        def make(*_: Any, **__: Any) -> Any:
+            service.stopping.set()
+            return agent
+
+        mock_load_factory.return_value.from_config.side_effect = make
+
+        with pytest.raises(StoppedError, match="agent test-agent was stopped as it started"):
+            asyncio.run(service.setup())
+
+        agent.start.assert_not_called()
+        mock_runner_cls.assert_not_called()
+
+    @patch("llm_gent.runtime.service.ManagedAgentRunner")
+    @patch("llm_gent.runtime.service.AgentService._load_factory")
     def test_setup_connects_the_runner_so_ready_means_it_can_be_asked(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+        self, mock_load_factory, mock_runner_cls, service
     ):
         _named(mock_load_factory.return_value.from_config.return_value, service)
 
@@ -250,13 +226,11 @@ class TestSetup:
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
-    def test_a_failed_connect_disconnects_stops_the_agent_and_closes_the_platform(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+    def test_a_failed_connect_disconnects_and_stops_the_agent(
+        self, mock_load_factory, mock_runner_cls, service
     ):
         """No finalize() follows a failed setup(): it undoes what it did."""
         order = MagicMock()
-        _on_the_bus(mock_platform_factory).from_config.return_value = order.platform
         mock_load_factory.return_value.from_config.return_value = _named(order.agent, service)
         mock_runner_cls.return_value = order.runner
         order.runner.connect.side_effect = TimeoutError("no hub")
@@ -270,14 +244,12 @@ class TestSetup:
             "runner.connect",
             "runner.disconnect",
             "agent.stop",
-            "platform.close",
         ]
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
     def test_an_agent_with_a_bus_trait_joins_once_the_hub_knows_it(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+        self, mock_load_factory, mock_runner_cls, service
     ):
         """Whoever hears that it has joined may ask it at once."""
         order = MagicMock()
@@ -286,7 +258,6 @@ class TestSetup:
 
         asyncio.run(service.setup())
 
-        mock_platform_factory.return_value.with_bus.assert_called_once_with(service._bus)
         order.agent.get.assert_called_once_with(BusTrait)
         joined = call.agent.get().join(order.runner.client.return_value, service.stopping)
         assert order.mock_calls[-1] == joined
@@ -294,9 +265,8 @@ class TestSetup:
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
     def test_an_agent_without_one_stays_off_the_bus(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+        self, mock_load_factory, mock_runner_cls, service
     ):
         agent = _named(mock_load_factory.return_value.from_config.return_value, service)
         agent.get.return_value = None
@@ -307,9 +277,8 @@ class TestSetup:
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
     def test_a_refused_join_fails_the_setup_and_undoes_it(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
+        self, mock_load_factory, mock_runner_cls, service
     ):
         agent = _named(mock_load_factory.return_value.from_config.return_value, service)
         agent.get.return_value.join.side_effect = RuntimeError("registration refused")
@@ -322,17 +291,13 @@ class TestSetup:
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
-    def test_passes_schedule_interval(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, lg, llm_config, link
-    ):
+    def test_passes_schedule_interval(self, mock_load_factory, mock_runner_cls, lg, given):
         cfg = DotDict({"schedule": {"interval": "30"}})
         svc = AgentService(
             lg=lg,
             agent_name="a",
             config=cfg,
-            llm_config=llm_config,
-            **link,
+            **given,
         )
         svc.stopping = StopSignal()
         _named(mock_load_factory.return_value.from_config.return_value, svc)
@@ -345,15 +310,12 @@ class TestSetup:
     @pytest.mark.parametrize("interval", ["inf", "nan", "-1", 1e12])
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
     def test_an_interval_no_wait_can_take_fails_the_setup(
         self,
-        mock_platform_factory,
         mock_load_factory,
         mock_runner_cls,
         lg,
-        llm_config,
-        link,
+        given,
         interval,
     ):
         """Past threading.TIMEOUT_MAX the runner's wait would raise OverflowError on every run."""
@@ -361,16 +323,14 @@ class TestSetup:
             lg=lg,
             agent_name="a",
             config=DotDict({"schedule": {"interval": interval}}),
-            llm_config=llm_config,
-            **link,
+            **given,
         )
         svc.stopping = StopSignal()
 
         with pytest.raises(ValueError, match="schedule interval"):
             asyncio.run(svc.setup())
 
-        mock_platform_factory.assert_not_called()  # refused before anything is built
-        mock_load_factory.assert_not_called()
+        mock_load_factory.assert_not_called()  # refused before anything is built
         mock_runner_cls.assert_not_called()
 
 
@@ -427,69 +387,134 @@ class TestRetire:
 
 
 class TestFinalize:
-    def test_closes_platform(self, service):
-        platform = MagicMock()
-        service._platform = platform
-
+    def test_without_a_setup_does_nothing(self, service, platform):
         asyncio.run(service.finalize())
 
-        platform.close.assert_called_once_with()
-        assert service._platform is None
+        assert platform.mock_calls == []
 
-    def test_without_a_platform_does_nothing(self, service):
-        asyncio.run(service.finalize())
-
-        assert service._platform is None
-
-    def test_stops_an_agent_that_never_ran_before_closing_its_platform(self, service):
+    def test_stops_an_agent_that_never_ran(self, service):
         """Stopped during setup(), run() is never called: finalize() stops the agent itself."""
-        order = MagicMock()
-        service._agent = order.agent
-        service._platform = order.platform
+        service._agent = MagicMock()
 
         asyncio.run(service.finalize())
 
-        assert [c[0] for c in order.mock_calls] == ["agent.stop", "platform.close"]
+        service._agent.stop.assert_called_once_with()
 
     def test_disconnects_the_runner_before_stopping_the_agent(self, service):
         order = MagicMock()
         service._runner = order.runner
         service._agent = order.agent
-        service._platform = order.platform
 
         asyncio.run(service.finalize())
 
-        calls = [c[0] for c in order.mock_calls]
-        assert calls == ["runner.disconnect", "agent.stop", "platform.close"]
+        assert [c[0] for c in order.mock_calls] == ["runner.disconnect", "agent.stop"]
 
-    def test_a_failed_disconnect_still_stops_the_agent_and_closes_the_platform(self, service):
+    def test_a_failed_disconnect_still_stops_the_agent(self, service):
         order = MagicMock()
         service._runner = order.runner
         service._agent = order.agent
-        service._platform = order.platform
         error = RuntimeError("zmq gone")
         order.runner.disconnect.side_effect = error
 
         asyncio.run(service.finalize())
 
-        calls = [c[0] for c in order.mock_calls]
-        assert calls == ["runner.disconnect", "agent.stop", "platform.close"]
+        assert [c[0] for c in order.mock_calls] == ["runner.disconnect", "agent.stop"]
         service.lg.warning.assert_called_once_with(
             "runner disconnect failed", extra={"agent": service.name, "exception": error}
         )
 
     @patch("llm_gent.runtime.service.ManagedAgentRunner")
     @patch("llm_gent.runtime.service.AgentService._load_factory")
-    @patch("llm_gent.runtime.service.PlatformFactory")
-    def test_setup_keeps_the_agent_it_started(
-        self, mock_platform_factory, mock_load_factory, mock_runner_cls, service
-    ):
+    def test_setup_keeps_the_agent_it_started(self, mock_load_factory, mock_runner_cls, service):
         agent = _named(mock_load_factory.return_value.from_config.return_value, service)
 
         asyncio.run(service.setup())
 
         agent.start.assert_called_once_with()
         assert service._agent is agent
+
+
+# =============================================================================
+# The platform: given, or the service's own
+# =============================================================================
+
+
+class TestPlatform:
+    """The platform a service is given is its owner's to close; an OwnPlatform is the service's."""
+
+    @pytest.fixture
+    def order(self):
+        """The calls of the platform opened, the agent and the runner, as they come."""
+        return MagicMock()
+
+    @pytest.fixture(autouse=True)
+    def load_factory(self, order, service):
+        """Has the service make its agent and its runner of mocks."""
+        module = "llm_gent.runtime.service"
+        with (
+            patch(f"{module}.AgentService._load_factory") as load_factory,
+            patch(f"{module}.ManagedAgentRunner", return_value=order.runner),
+        ):
+            load_factory.return_value.from_config.return_value = _named(order.agent, service)
+            yield load_factory
+
+    @pytest.fixture
+    def platform_factory(self, order):
+        """What an OwnPlatform is opened with."""
+        with patch("llm_gent.runtime.service.PlatformFactory") as factory:
+            factory.return_value.with_bus.return_value.from_config.return_value = order.platform
+            yield factory
+
+    @pytest.fixture
+    def own(self, service, platform_factory):
+        """The service's platform, now one that it opens."""
+        service._platform = OwnPlatform(PlatformConfig(llm={"default": "x"}), MagicMock())
+        return service._platform
+
+    def test_one_given_is_used_and_left_open(self, service, platform, load_factory):
+        asyncio.run(service.setup())
+        asyncio.run(service.finalize())
+
+        load_factory.assert_called_once_with(platform)
+        platform.close.assert_not_called()
+
+    def test_a_failed_setup_leaves_one_given_open(self, service, platform, load_factory):
+        """Other agents are on it."""
+        load_factory.return_value.from_config.side_effect = RuntimeError("bad config")
+
+        with pytest.raises(RuntimeError, match="bad config"):
+            asyncio.run(service.setup())
+
+        platform.close.assert_not_called()
+
+    def test_its_own_is_built_of_the_config_with_the_bus(
+        self, service, own, platform_factory, load_factory, order, task_lg
+    ):
+        asyncio.run(service.setup())
+
+        platform_factory.assert_called_once_with(task_lg)
+        with_bus = platform_factory.return_value.with_bus
+        with_bus.assert_called_once_with(own.bus)
+        with_bus.return_value.from_config.assert_called_once_with(own.config)
+        load_factory.assert_called_once_with(order.platform)
+        order.platform.close.assert_not_called()
+
+    def test_its_own_closes_once_the_agent_has_stopped(self, service, own, order):
+        asyncio.run(service.setup())
+        order.reset_mock()
+
+        asyncio.run(service.finalize())
+
+        calls = [c[0] for c in order.mock_calls]
+        assert calls == ["runner.disconnect", "agent.stop", "platform.close"]
+
+    def test_a_failed_setup_closes_its_own(self, service, own, load_factory, order):
+        load_factory.return_value.from_config.side_effect = RuntimeError("bad config")
+
+        with pytest.raises(RuntimeError, match="bad config"):
+            asyncio.run(service.setup())
+
+        assert [c[0] for c in order.mock_calls] == ["platform.close"]
 
 
 # =============================================================================
@@ -625,14 +650,13 @@ class TestLoadFactory:
         fake_factory_cls.assert_called_once_with(platform=platform)
         assert result is fake_factory_cls.return_value
 
-    def test_uses_module_from_config(self, lg, llm_config, link):
+    def test_uses_module_from_config(self, lg, given):
         cfg = DotDict({"module": "custom.agents"})
         svc = AgentService(
             lg=lg,
             agent_name="a",
             config=cfg,
-            llm_config=llm_config,
-            **link,
+            **given,
         )
         fake_module = types.ModuleType("custom_agents")
         fake_module.Factory = MagicMock()
@@ -665,55 +689,119 @@ class TestLoadFactory:
 
 
 class TestExtractSchedule:
-    def _make_service(self, cfg, lg, llm_config, link):
+    def _make_service(self, cfg, lg, given):
         """Create AgentService with the given config and standard defaults."""
         return AgentService(
             lg=lg,
             agent_name="a",
             config=cfg,
-            llm_config=llm_config,
-            **link,
+            **given,
         )
 
-    def test_valid_interval(self, lg, llm_config, link):
-        svc = self._make_service(DotDict({"schedule": {"interval": 60}}), lg, llm_config, link)
+    def test_valid_interval(self, lg, given):
+        svc = self._make_service(DotDict({"schedule": {"interval": 60}}), lg, given)
         assert svc._extract_schedule() == 60.0
 
-    def test_string_interval(self, lg, llm_config, link):
+    def test_string_interval(self, lg, given):
         svc = self._make_service(
             DotDict({"schedule": {"interval": "45"}}),
             lg,
-            llm_config,
-            link,
+            given,
         )
         assert svc._extract_schedule() == 45.0
 
     def test_no_schedule(self, service):
         assert service._extract_schedule() is None
 
-    def test_schedule_without_interval(self, lg, llm_config, link):
+    def test_schedule_without_interval(self, lg, given):
         svc = self._make_service(
             DotDict({"schedule": {"other": "value"}}),
             lg,
-            llm_config,
-            link,
+            given,
         )
         assert svc._extract_schedule() is None
 
-    def test_non_numeric_interval(self, lg, llm_config, link):
+    def test_non_numeric_interval(self, lg, given):
         svc = self._make_service(
             DotDict({"schedule": {"interval": "not-a-number"}}),
             lg,
-            llm_config,
-            link,
+            given,
         )
         assert svc._extract_schedule() is None
 
-    def test_schedule_not_dict(self, lg, llm_config, link):
+    def test_schedule_not_dict(self, lg, given):
         svc = self._make_service(
             DotDict({"schedule": "cron-string"}),
             lg,
-            llm_config,
-            link,
+            given,
         )
         assert svc._extract_schedule() is None
+
+
+# =============================================================================
+# BuiltAgentService
+# =============================================================================
+
+
+class TestBuiltAgentService:
+    """The service of an agent that the program has built."""
+
+    @pytest.fixture
+    def agent(self, platform):
+        agent = MagicMock(platform=platform)
+        agent.name = "test-agent"
+        return agent
+
+    @pytest.fixture
+    def service(self, lg, config, given, agent):
+        svc = BuiltAgentService(lg, "test-agent", config, build=lambda: agent, **given)
+        svc.stopping = StopSignal()
+        return svc
+
+    @pytest.fixture(autouse=True)
+    def runner_cls(self):
+        with patch("llm_gent.runtime.service.ManagedAgentRunner") as runner_cls:
+            yield runner_cls
+
+    def test_it_runs_the_agent_built_and_leaves_the_platform_open(
+        self, service, agent, platform, runner_cls
+    ):
+        asyncio.run(service.setup())
+        asyncio.run(service.finalize())
+
+        assert runner_cls.call_args.kwargs["agent"] is agent
+        platform.close.assert_not_called()
+
+    def test_one_stopped_as_it_is_built_is_not_started_and_is_free_again(self, service, agent):
+        """As it waits for an ask of its last run, too."""
+
+        def build() -> Any:
+            service.stopping.set()
+            return agent
+
+        service._build = build
+
+        with pytest.raises(StoppedError, match="agent test-agent was stopped as it started"):
+            asyncio.run(service.setup())
+
+        agent.start.assert_not_called()
+        agent.end_run.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        ("other", "refused"),
+        [
+            ({"platform": MagicMock()}, "agent test-agent was built on another platform"),
+            ({"name": "b"}, "agent test-agent was built again as b"),
+        ],
+    )
+    def test_one_that_does_not_fit_is_stopped_without_a_run(
+        self, service, agent, runner_cls, other, refused
+    ):
+        """What a function builds for a restart may be another than at first."""
+        agent.configure_mock(**other)
+
+        with pytest.raises(ValueError, match=refused):
+            asyncio.run(service.setup())
+
+        runner_cls.assert_not_called()
+        agent.stop.assert_called_once_with()

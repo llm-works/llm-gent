@@ -12,9 +12,10 @@ from typing import Any, Literal
 
 from appinfra import DotDict
 from appinfra.app.fastapi.config import ApiConfig
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ...core.traits.builtin.directive import Directive
+from ...hub import HubConfig
 
 
 class LearnBackendConfig(BaseModel):
@@ -23,6 +24,8 @@ class LearnBackendConfig(BaseModel):
     Note: profile_id is deprecated. Each agent now specifies its own
     identity configuration in agent YAML (name and optional context_key).
     """
+
+    model_config = {"populate_by_name": True}
 
     db: dict[str, Any]
     """Database configuration dict (url, extensions, etc.)."""
@@ -36,10 +39,12 @@ class LearnBackendConfig(BaseModel):
     """Training configuration (default profiles, etc.)."""
     adapters: dict[str, Any] | None = None
     """Adapter configuration (lora base_path, etc.)."""
+    schema_: dict[str, Any] | None = Field(default=None, alias="schema")
+    """The memory's database schema, ``name`` and ``enforce``; ``schema`` is pydantic's own name."""
 
 
-class TaskConfigYAML(BaseModel):
-    """Task configuration from YAML."""
+class TaskConfig(BaseModel):
+    """An agent's task: what it is to do, and its limits."""
 
     description: str
     output_schema: dict[str, Any] | None = None
@@ -49,8 +54,8 @@ class TaskConfigYAML(BaseModel):
     """Maximum seconds for task execution. 0 means no limit."""
 
 
-class ScheduleConfigYAML(BaseModel):
-    """Schedule configuration from YAML."""
+class ScheduleConfig(BaseModel):
+    """When an agent runs by itself."""
 
     interval: int
     """Seconds between automatic executions."""
@@ -73,8 +78,8 @@ class EventHandlerConfig(BaseModel):
     """Prompt composition layers (identity, method, context, task/question)."""
 
 
-class AgentConfigYAML(BaseModel):
-    """Configuration for a single agent from YAML.
+class AgentConfig(BaseModel):
+    """Configuration of a single agent: an entry of the server's ``agents`` section.
 
     Example:
         codebase-explorer:
@@ -122,13 +127,13 @@ class AgentConfigYAML(BaseModel):
     method: str | None = None
     """Agent's operational method - how it works."""
 
-    task: TaskConfigYAML
+    task: TaskConfig
     """Primary task configuration."""
 
     tools: dict[str, dict[str, Any]] = {}
     """Tool configurations keyed by tool type."""
 
-    schedule: ScheduleConfigYAML | None = None
+    schedule: ScheduleConfig | None = None
     """Optional automatic execution schedule."""
 
     chat: dict[str, Any] | None = None
@@ -196,56 +201,6 @@ class AgentConfigYAML(BaseModel):
             config["schedule"] = self.schedule.model_dump()
 
 
-class HubConfigYAML(BaseModel):
-    """Hub/bus configuration from YAML.
-
-    Controls the bus's port and health monitoring settings.
-    The hub is always enabled — the ``enabled`` field is reserved for
-    future use.
-
-    Example::
-
-        hub:
-          router_port: 5555
-          lost_after: 15
-          dead_timeout: 90
-          health_check_interval: 30
-          max_restarts: 3
-          restart_window: 300
-          stop_timeout: 30
-    """
-
-    router_port: int = Field(default=5555, ge=1, le=65535)
-    """The port the buses of other programs connect to."""
-
-    lost_after: float = Field(default=15.0, gt=0)
-    """Seconds without a word on a request to another program before that is taken for gone.
-
-    Also how long a connection may be silent, or take for one message, before it is given up. A
-    program that gets its bus config from ``GET /bus/config`` has the same.
-    """
-
-    dead_timeout: float = Field(default=90.0, gt=0)
-    """Seconds without a heartbeat before another program's agent is unhealthy; dead after twice."""
-
-    health_check_interval: float = Field(default=30.0, gt=0)
-    """Seconds between health check sweeps."""
-
-    max_restarts: int = Field(default=3, ge=0)
-    """Restarts of a failed injected agent allowed within ``restart_window``; then it is given up."""
-
-    restart_window: float = Field(default=300.0, gt=0)
-    """Seconds in which ``max_restarts`` restarts are counted."""
-
-    stop_timeout: float = Field(default=30.0, gt=0)
-    """Seconds an agent has to end after its stop.
-
-    Past them its process is killed; a thread is left running. A stop over REST is answered
-    only once the agent has ended or its time is up: keep ``server.response_timeout`` higher.
-    A service manager's stop limit for the server should be at least 10 seconds higher, too.
-    """
-
-
 class AgentServerConfig(BaseModel):
     """Complete server configuration.
 
@@ -281,11 +236,19 @@ class AgentServerConfig(BaseModel):
     learn: LearnBackendConfig | None = None
     """Optional learn backend for memory/feedback."""
 
-    hub: HubConfigYAML = Field(default_factory=HubConfigYAML)
+    hub: HubConfig = Field(default_factory=HubConfig)
     """Hub/bus configuration."""
 
-    agents: dict[str, AgentConfigYAML] = {}
+    agents: dict[str, AgentConfig] = {}
     """Agent definitions keyed by name."""
+
+    @field_validator("hub")
+    @classmethod
+    def _port_is_fixed(cls, hub: HubConfig) -> HubConfig:
+        """Refuse any free port: ``GET /bus/config`` tells other programs the one that is set."""
+        if hub.router_port == 0:
+            raise ValueError("router_port must not be 0: the server tells other programs the port")
+        return hub
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> AgentServerConfig:

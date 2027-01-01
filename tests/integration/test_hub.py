@@ -12,7 +12,9 @@ import signal
 import threading
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from typing import Any, ClassVar
+from unittest.mock import MagicMock
 
 import pytest
 from appinfra import DotDict
@@ -48,39 +50,27 @@ from llm_gent.bus.protocol import (
 )
 from llm_gent.bus.transport import (
     HEARTBEAT,
-    CoordinatorBusConfig,
     WorkerBusConfig,
     ZMQWorkerBus,
 )
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.core.agent import AskStep, ChatAnswer, ExecutionResult, OnAskStep
-from llm_gent.core.platform import Factory as PlatformFactory
 from llm_gent.core.traits import BusTrait
-from llm_gent.hub import AgentHealth, AgentType, Hub, HubConfig
+from llm_gent.hub import AgentHealth, AgentType, Hub
+from llm_gent.platform import Factory as PlatformFactory
 from llm_gent.runtime import AgentHandler, AgentRunner, Answer
 from llm_gent.runtime.link import RunStarted
-from llm_gent.runtime.server import AgentServerConfig
-from llm_gent.runtime.service import spawn_agent, stop_agent
+from llm_gent.runtime.server.config import AgentServerConfig
+from llm_gent.runtime.service import OwnPlatform, spawn_agent, stop_agent
 from tests.integration._agents import BusAgent, HandMailbox
-from tests.integration._ports import bind_on_a_free_port, serve_on_a_free_port
+from tests.integration._hub import hub_on_a_free_port
+from tests.integration._ports import serve_on_a_free_port
 from tests.integration._zmq import holds, send_until
 from tests.unit.test_runner import MockHandler
 
 
 # A deadlock fails its test, by ending the test process: a stuck thread could not be ended
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
-
-
-def _start_hub(lg: Any, bus_port: int) -> tuple[Hub, int]:
-    """A started Hub bound to ``bus_port``; no shutdown grace (these tests run no agents)."""
-    hub_config = HubConfig(
-        bus=CoordinatorBusConfig(router_port=bus_port),
-        health_check_interval=60.0,
-        shutdown_grace_secs=0.0,
-    )
-    hub = Hub(lg, hub_config)
-    hub.start()
-    return hub, bus_port
 
 
 def _start_server(bus_port: int) -> tuple[Server, str]:
@@ -97,11 +87,17 @@ def _start_server(bus_port: int) -> tuple[Server, str]:
 
 
 @pytest.fixture
-def hub_on_port(test_logger):
+def runtime(test_logger):
+    """The runtime of the hub's program."""
+    with Runtime(test_logger) as rt:
+        yield rt
+
+
+@pytest.fixture
+def hub_on_port(runtime):
     """A started hub, and its bus's port."""
-    hub, port = bind_on_a_free_port(lambda p: _start_hub(test_logger, p))
-    yield hub, port
-    hub.stop()
+    with hub_on_a_free_port(runtime) as started:
+        yield started
 
 
 @pytest.fixture
@@ -197,6 +193,16 @@ class TestAgentsOfAnotherProgram:
             services.spawn(AgentRunner(test_logger, MockHandler(), "a", bus)).wait_ready()
 
             assert hub.ask("a", "hi", timeout=10.0).response == "test answer"
+
+    def test_none_joins_a_hub_that_has_stopped(self, hub, program, program_services, test_logger):
+        """It would run on for good: the hub has told those it knew that it stops."""
+        hub.end()
+
+        runner = program_services.spawn(AgentRunner(test_logger, MockHandler(), "a", program))
+
+        with pytest.raises(NotReadyError) as refused:
+            runner.wait_ready(10.0)
+        assert "the hub is stopping" in str(refused.value.__cause__)
 
 
 def _agent_config(execution: str) -> DotDict:
@@ -497,7 +503,7 @@ class TestTheTimeOfAStop:
             else:
                 send_until(lambda: None, holds(lambda: entry.stats.ticks == 1))
 
-            stop = threads.submit(hub.stop) if whole_hub else threads.submit(hub.stop_agent, "a")
+            stop = threads.submit(hub.end) if whole_hub else threads.submit(hub.stop_agent, "a")
 
             limit = hub._config.stop_timeout + RuntimeConfig().kill_timeout
             assert given.get(timeout=20.0) == limit
@@ -568,12 +574,12 @@ def test_the_cycles_of_an_agent_show_in_the_registry(hub, execution, loop):
 
 
 @pytest.mark.parametrize(("execution", "coroutines"), [("thread", 3), ("process", 0)])
-def test_an_idle_agent_is_one_coroutine_where_it_runs(hub, execution, coroutines):
+def test_an_idle_agent_is_one_coroutine_where_it_runs(runtime, hub, execution, coroutines):
     async def count() -> int:
         return len(asyncio.all_tasks())
 
     def running() -> int:
-        return hub._runtime.spawn(count, target=Target.LOCAL).wait(10.0)
+        return runtime.spawn(count, target=Target.LOCAL).wait(10.0)
 
     for service in ("hub-agents", "hub-heartbeat"):
         hub._services.wait_ready(service, 10.0)
@@ -857,7 +863,7 @@ def test_a_hub_stop_ends_a_join_that_waits(threads, hub, monkeypatch):
     send_until(lambda: None, holds(lambda: hub.bus._joining["a"] == 1), timeout=20.0)
     task = hub._services.current("a", timeout=5.0)
 
-    hub.stop()
+    hub.end()
 
     assert task.process.detail().exitcode == 0
     with pytest.raises(NotReadyError):
@@ -964,6 +970,67 @@ class TestInjectedAgentService:
         assert task.state is TaskState.STOPPED
         assert hub._services.current("svc-agent", timeout=1.0) is None
 
+    def test_agents_on_a_thread_share_a_platform_that_outlives_each(self, hub, monkeypatch):
+        """None opens one of its own."""
+        monkeypatch.setattr(OwnPlatform, "open", MagicMock(side_effect=AssertionError))
+        hub.start_agent("a", _echo_config("a", "thread"))
+        hub.start_agent("b", _echo_config("b", "thread"))
+
+        hub.stop_agent("a")
+
+        assert not hub._platform._closed
+        assert hub.ask("b", "hello", timeout=20.0).response == "b: hello"
+
+    def test_hub_stop_leaves_the_programs_bus_and_platform_running(self, hub, program):
+        hub.start_agent("a", _echo_config("a", "thread"))
+
+        hub.end()
+
+        assert not hub._platform._closed
+        response = program.client("b").submit("a", AskRequest(question="hello"), 5.0)
+        assert response.error == "agent a is not on the bus"  # which the bus itself answers
+
+    def test_hub_stop_fails_the_ask_of_an_agent_that_works_on(self, threads, hub):
+        """Its thread is left running, and has the request."""
+        hub._config.stop_timeout = 0.05
+        _Echo.release.clear()
+        hub.start_agent("a", _echo_config("a", "thread"))
+        try:
+            asked = hub.ask_stream("a", "hold")
+            next(asked)
+
+            hub.end()
+
+            answer = threads.submit(next, asked)
+            with pytest.raises(RuntimeError, match="agent a has stopped"):
+                answer.result(10.0)
+        finally:
+            _Echo.release.set()
+
+    def test_hub_stop_ends_an_ask_whose_reply_is_not_read_on(self, hub, monkeypatch):
+        """Its task waits to send the last chunk, on a runtime that runs on after the hub."""
+        monkeypatch.setattr("llm_gent.bus.delivery._MAX_UNREAD", 1)
+        full = threading.Event()
+
+        def ask(agent: _Echo, question: str, session: str | None = None, *, on_step: OnAskStep):
+            on_step(AskStep("read", {}))
+            on_step(AskStep("unread", {}))
+            full.set()
+            on_step(AskStep("waits for room", {}))
+            return ChatAnswer(True, "done", session=agent.session("s"))
+
+        monkeypatch.setattr(_Echo, "ask", ask)
+        hub.start_agent("a", _echo_config("a", "thread"))
+        with closing(hub.ask_stream("a", "hello")) as asked:
+            assert next(asked) == AskStep("read", {})
+            assert full.wait(10.0)
+            asks = hub.registry.get("a").run._scope
+            assert [task.name for task in asks.tasks] == ["ask-a"]
+
+            hub.end()
+
+            assert asks.tasks == ()
+
     def test_process_agent_ends_on_its_signal(self, hub):
         """The isolated agent's run returns once stopped: its process exits 0, not by a signal."""
         hub.start_agent("svc-agent", _agent_config("process"))
@@ -979,12 +1046,12 @@ class TestInjectedAgentService:
 
     @pytest.mark.parametrize("execution", ["thread", "process"])
     def test_hub_stop_ends_a_running_agent_and_cleans_it_up(self, hub, execution):
-        """stop() ends the agent through the Services, then unregisters it."""
+        """It ends the agent through the Services, then unregisters it."""
         hub.start_agent("svc-agent", _agent_config(execution))
         task = hub._services.current("svc-agent", timeout=1.0)
         assert task is not None
 
-        hub.stop()
+        hub.end()
 
         assert task.state is TaskState.STOPPED
         assert hub.registry.get("svc-agent") is None
@@ -997,7 +1064,7 @@ class TestInjectedAgentService:
         )
         hub._injected["deaf"] = object()
 
-        hub.stop()
+        hub.end()
 
         assert task.process.detail().exitcode == -signal.SIGKILL
 

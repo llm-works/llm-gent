@@ -1,22 +1,25 @@
 # Design: agents at scale
 
-How llm-gent runs many agents in one process with nothing duplicated per agent: what is shared,
+How llm-gent runs many agents in one program with nothing duplicated per agent: what is shared,
 what each agent holds, and how flows run for agents.
 
-Status: the target design, built in steps. Implemented: the `Platform` (one per process, built
+Status: the target design, built in steps. Implemented: the `Platform` (one per program, built
 by the platform `Factory` from `Config`) shared by agents and runs, with the shared clients
-injected into traits; scoped platform traits with a per-agent `TraitBinding` (memory, rating)
+injected into traits; the `PlatformService` that runs it with the bus, the hub and the agents
+(section 7); scoped platform traits with a per-agent `TraitBinding` (memory, rating)
 and a shared platform trait with no binding (training); the scope a flow runs in as a fold of
 its declarations, the generic run, flow runs started by a runner, and the run's own cost
-tracker (section 6). Not yet: a default `SAIAFactory` the platform builds over its router,
-moving the remaining traits onto the platform where their data is shared, a run's identity,
-agents supplying a run's identity and platform, and the API in section 8.
+tracker (section 6). Not yet: agents in other processes on the program's platform, agents that
+hold no thread while they wait for their model, a default `SAIAFactory` the platform builds over
+its router (the example with Flow in section 8 raises without it), moving the remaining traits onto
+the platform where their data is shared, a run's identity, and agents supplying a run's identity and
+platform.
 
 ## 1. Goals
 
 - An agent costs its own data and a few references: no per-agent model client, connection pool,
   trait copy, thread, process or socket. Ten thousand agents in one process is a routine case.
-- Everything shared exists once per worker process.
+- Everything shared exists once per program, and its limits hold for all agents together.
 - Creating an agent reads the same with and without Flow.
 - Defaults live in factory config models (Pydantic), not in code paths.
 - The model keeps later distribution across processes and machines, and routing across many
@@ -27,7 +30,7 @@ agents supplying a run's identity and platform, and the API in section 8.
 
 | | Holds | Instances |
 |---|---|---|
-| Platform | The shared clients (model router, database pool, memory clients), the trait and tool factories, the trait registry, the `SAIAFactory` and one SAIA per role | One per process |
+| Platform | The shared clients (model router, database pool, memory clients), the trait and tool factories, the trait registry, the `SAIAFactory` and one SAIA per role | One per program |
 | Trait | Shared logic and resources | One per trait type, used by every thread and event loop |
 | Flow | Structure: what happens to state | One per definition, shared by every run |
 | Run | One execution: its identity, halt, cost, history, signals, live scopes and cursors | Many per process |
@@ -39,7 +42,7 @@ structure and shared wiring, built once; runs and their contexts are state, chea
 Ownership is a tree of three levels, by lifetime:
 
 ```
-Platform   one per process: clients, factories, the trait registry, one SAIA per role
+Platform   one per program: clients, factories, the trait registry, one SAIA per role
    ▼
 Run        one execution: identity, halt, cost, history, signals, scopes, cursors
    ▼
@@ -55,12 +58,14 @@ Factories build; the platform they produce is passed around and builds nothing b
 role. A class is named without its package's name inside the package (`platform.Factory`,
 `agents.default.Factory`, `traits.Factory`); flat namespaces such as the top-level package export
 it with the prefix (`PlatformFactory`, `AgentFactory`, `TraitFactory`). `Platform` is exported by
-`llm_gent.core` and `llm_gent`.
+`llm_gent.platform` and `llm_gent`.
 
 | Object | Role |
 |---|---|
 | platform `Factory(lg).from_config(config)` | Builds the shared clients, the trait factory (through `TraitFactory`) and the tool factory, and injects them into a `Platform` with ownership, with an empty trait registry and the `SAIAFactory` given by `with_saia_factory()`. Reads the platform `Config`. |
 | `Platform` | Passed to agents and runners. Holds references, builds one SAIA per role on first use, and closes what it owns on `close()` or at the end of a `with` or `async with` block. Its constructor takes every part, so code with parts of its own builds one without the factory. |
+| platform `Factory(lg).create(config, runtime=None)` | Starts a `RunningPlatform`: a `Platform` with a hub and agents under it, until it is closed (section 7). Reads `PlatformServiceConfig`, which is the platform's `Config` with the hub's settings. |
+| `PlatformService(lg, config, platforms)` | The same as one appinfra service, for a program that runs it among its own. `platforms` is the `Factory` that builds the platform. |
 | `TraitFactory` | Builds traits from injected clients; holds no reference to the platform. |
 | `AgentFactory(platform)` | Builds agents that reference the platform: `create(prompt, name=, tools=)` one that is ready to ask, `from_config(config)` one its caller starts and stops. Stops the agents it created on `close()` or at the end of a `with` block. Subclassed per agent type (`agent_class`, `required_traits`, `default_tools`). The top-level export of `agents.default.Factory`; `agent.Factory` is its base, for agents without a model of their own. |
 | flow `Factory(lg)` | Builds flows: structure only (state factory, flow class, declared resources). |
@@ -69,10 +74,10 @@ it with the prefix (`PlatformFactory`, `AgentFactory`, `TraitFactory`). `Platfor
 A platform requires its factories, not instances: its trait registry may be empty, and a SAIA
 factory builds nothing until a step asks for a role.
 
-`AgentFactory(platform)` does not own the platform: several agent types share one worker, and the
-platform's lifecycle belongs to the worker. Factories build clients and inject them; a receiver
-closes only what it is told it owns. A program that needs nothing but a model has no platform to
-share: `AgentFactory(llm=url)` opens one of its own and closes it with its agents.
+`AgentFactory(platform)` does not own the platform: several agent types share it, and it belongs to
+the program that opened it, or to its `PlatformService`. Factories build clients and inject them; a
+receiver closes only what it is told it owns. A program that needs nothing but a model has no
+platform to share: `AgentFactory(llm=url)` opens one of its own and closes it with its agents.
 
 Models are wired in two ways:
 
@@ -115,7 +120,7 @@ An agent costs only the state objects of the traits it uses.
 
 SAIA is not a trait: the platform's `SAIAFactory` builds one SAIA per role, with the role taken
 from the agent's directive and the tools from the agent's tool names. HTTP is not a trait: the
-runtime runs one server per worker, routed by agent name.
+runtime runs one server per program, routed by agent name.
 
 ### Conversations
 
@@ -339,7 +344,9 @@ its `Context`.
 ### Packages
 
 ```
-core/       what any run has and runs on: Run, Platform, Role, SAIAFactory
+core/       what any run has: Run, Role
+platform/   what it runs on: Platform, its Factory and service, SAIAFactory. What the hub needs of
+            it is in core/_platform, as the service needs the hub
 flow/       structure: the builder and its read-only tree, nodes, verbs, state, the declaration
             type (Decl), Context and Loop
 flow/run/   execution: the runner (FlowRunner) and Start, Scope and Position, the frame, the
@@ -352,16 +359,49 @@ the run through the frame they are handed.
 
 ## 7. Runtime
 
-Each agent is an appinfra `AsyncService` on its worker's `LoopHost`: one task per agent, no thread
-held while it waits. All agents in a worker share one `Platform`; the hub maps an agent name to
-its runner.
+A program has one appinfra `Runtime`. It passes the one it has to `PlatformFactory.create()`, which
+otherwise makes one that ends with the platform. `PlatformService` is a service on it and runs all
+else under itself:
 
-Measured with `tests/performance/test_flow_runs.py` at 10,000 and 100,000 concurrent runs of a
-small flow (a scripted model answering in 50-500 ms): one event loop handles about 2,200-2,800
-model calls per second at about 50 KB per run in flight, linear in the number of runs. SAIA and
-llm-infer take about three quarters of the CPU, the flow walk about an eighth. More event loops on
-threads of one process add no throughput under the GIL; more processes do, so a host scales by
-running one worker process per core.
+```
+Runtime            the program's, or the platform's own
+   ▼
+PlatformService    opens the platform, and closes it once the services under it have ended
+   ▼
+bus                the program's only connection to the agents of others
+hub                depends on the bus: starts agents, asks them by name, restarts them
+   ▼
+agents             each a service of the hub, on the service's platform
+```
+
+What is stopped last is what others use: the agents end before the hub, the hub before the bus, the
+bus before the platform. That holds for the end of the platform's `with` block, for
+`PlatformService.stop()`, for the end of the runtime, for a start that fails halfway and for a bus
+or hub that ends by itself, which fails the service. An agent that stops or is restarted closes
+nothing of the platform's.
+
+An idle agent is a coroutine and holds no thread. While it works on a request or a cycle it has a
+thread, with an event loop for its model calls. Two things follow until agents can be coroutines
+throughout: an agent that waits for its model, or for the rate limit, is not interrupted by a stop,
+which waits up to `stop_timeout` for it, and each ask opens a connection to the model server, as
+llm-infer's client keeps its connections by event loop.
+
+An agent with `execution: process` runs in a process of its own. It cannot reach the program's
+platform there yet and opens another, with clients and limits of its own.
+
+Measured with 1,000 agents of `AgentFactory.create()` in one program, Python 3.12 on Linux:
+
+- An idle agent takes 26 KB, the second thousand as much as the first, and no thread or socket. One
+  asked once takes another 29 KB, its session included.
+- Asked all at once with the packaged limit of 60 calls a minute, they made 41 calls in 40 s; with
+  a limit of 600, 201 calls in 20 s.
+
+Flow runs, measured with `tests/performance/test_flow_runs.py` at 10,000 and 100,000 concurrent
+runs of a small flow (a scripted model answering in 50-500 ms): one event loop handles about
+2,200-2,800 model calls per second at about 50 KB per run in flight, linear in the number of runs.
+SAIA and llm-infer take about three quarters of the CPU, the flow walk about an eighth. More event
+loops on threads of one process add no throughput under the GIL; more processes do, so a host
+scales by running one worker process per core.
 
 ## 8. API
 
@@ -371,6 +411,14 @@ Without Flow:
 with AgentFactory(llm="http://localhost:8000/v1") as factory:
     agent = factory.create("You are a concise assistant.")
     print(agent.ask("Say hello.").content)
+```
+
+With many agents, asked by name:
+
+```python
+with PlatformFactory(lg).create({"llm": llm_config}) as platform:
+    platform.spawn(AgentFactory(platform).create("You are a writer.", name="writer"))
+    print(platform.hub.ask("writer", "Say hello.").response)
 ```
 
 With Flow:

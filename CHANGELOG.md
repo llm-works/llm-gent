@@ -38,6 +38,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   functions as they are. For a coroutine function its `execute()` returns an awaitable, which
   `Tool.execute()` now allows: code that calls tools itself has to await it.
 - `agent.session()` opens a conversation to ask in, `agent.session(id)` reopens a saved one.
+- `PlatformFactory.create(config)` starts a platform with a hub, and agents under it, and stops them
+  in order at the end of its `with` block. `platform.spawn(agent)`, also on the `Hub`, starts an
+  agent built on it. `PlatformService` is the same as an appinfra service. See "Many agents in one
+  program" in the docs.
 
 ### Changed
 
@@ -71,8 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ctx.platform`; `PlatformFactory.with_saia_factory()` sets how roles become SAIAs. Removed:
   `saia_factory=` / `traits=` on `Flow` and `Factory`, `Factory.with_saia_factory` /
   `with_traits` and `Flow.traits`; `Flow.dispatch` requires `platform=`.
-- Breaking: `Role` and `SAIAFactory` move to `llm_gent.core`; `llm_gent.flow` no longer exports
-  them.
+- Breaking: `Role` moves to `llm_gent.core` and `SAIAFactory` to `llm_gent.platform`;
+  `llm_gent.flow` no longer exports them.
 - Breaking: runs keep their histories in the runner's store, `FlowRunner(lg, platform=, store=)`.
   Removed: `checkpoint_store=` on `Flow` and `Factory`, `Factory.with_checkpoint_store`.
   `build_canonical_flow` takes `checkpointed=` for `store=`; `resume_in_subprocess` flow builders
@@ -111,8 +115,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `server.create_app`.
 - Breaking: the hub asks an injected agent through a mailbox of its own. Without a `BusTrait` it is
   not on the bus: other programs cannot ask it or see it join or leave. `ManagedAgentRunner` and
-  `AgentService` take `runs` and `mailbox_config`, the latter also `bus`; the runner has no
-  `relay()`.
+  `AgentService` take `runs` and `mailbox_config`; the runner has no `relay()`.
+- Breaking: `Hub(lg, config, bus, platform)` is an appinfra service, spawned on the `Services` of
+  its bus, and ends neither of the two. `Hub.start()` and the `llm_config` and `learn_config` of
+  `start_agent()` are removed; `AgentService` takes `platform`.
+- Breaking: `Hub.stop()` is removed: `hub.retire()`, or the end of its `Services`, stops its agents
+  and then the hub. While it stops it starts no agent and refuses those of other programs.
+- Breaking: `HubConfig` has its bus's settings as its own, `HubConfig(router_port=5556)` in place of
+  `bus=`, and the `hub:` section of `llm-gent serve` has all of its settings (`HubConfigYAML` is
+  removed). Both refuse an unknown setting, such as the former `pub_port`, `sub_port` and `enabled`.
+- Breaking: `AgentServerConfig` is imported from `llm_gent.runtime.server.config`. In that module,
+  `AgentConfigYAML`, `TaskConfigYAML` and `ScheduleConfigYAML` are `AgentConfig`, `TaskConfig` and
+  `ScheduleConfig`.
+- Agents with `execution: thread` share the hub's platform. A model's `rate_limit`, 60 calls a
+  minute unless set, and the memory database's connections are for all of them together; before,
+  each agent had its own.
+- `llm-gent serve` does not start if its memory database cannot be reached; before, it started and
+  each of its agents failed.
 - Breaking: an injected agent's `identity.name` must be the name the hub starts it under; otherwise
   its start fails.
 - Breaking: `Hub.broadcast()` reaches the agents of other programs only, not the hub's own.
@@ -123,13 +142,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   constructor: they are what the agent has reported, and how its run has ended.
 - Breaking: an agent with its own `run_once()` calls `_count_cycle()` for each cycle it completes,
   in place of raising `_cycle_count`; `Agent.cycles` is the count as a `Latest`, to wait on, and
-  `Agent.on_cycle()` has a function called with it at each.
+  `Agent.on_cycle()` has a function called with it at each, and returns one that ends this.
 - A failed injected agent is restarted at most `max_restarts` times within the new hub setting
   `restart_window` (default 300 s), each run on a fresh service.
 - A stopped agent has the new hub setting `stop_timeout` (default 30 s) to end; then its process is
   killed, a thread left running. An agent's start has no time limit.
-- `Hub.stop()` ends the shutdown grace period as soon as every agent has unregistered; the hub's
-  heartbeat runs as a service on its `Services`.
+- The hub's stop ends its grace period as soon as every agent has unregistered; the hub's heartbeat
+  runs as a service on its `Services`.
 - Breaking: an agent runs as a coroutine, with a thread only while it works on a request or a
   cycle: one at a time, each perhaps on another thread, so nothing an agent or a `Handler` keeps
   may be bound to one. Its own `run()` has one until it returns, which it must once
@@ -216,8 +235,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only the hub's shutdown did.
 - `llm-gent serve` answers `GET /bus/config`, which a program outside the hub asks for how to join;
   a bus it discovers connects to the host of the hub's URL, not to `localhost`.
-- `llm-gent serve` no longer logs a failed shutdown notice when it stops: a second `Hub.stop()` does
-  nothing.
+- `llm-gent serve` no longer logs a failed shutdown notice when it stops, and ends with an error if
+  its bus or hub has ended; before, it ran on without.
 - `AtomicFactsBackend.get_unrated_count`, and so `llm-gent rate`, failed on Postgres with a
   `GROUP BY` error: the count kept the listing's `ORDER BY`.
 - Structured output keeps a reply that already matches the schema; a schema with defaulted fields
@@ -229,6 +248,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passed the IPC channel the request id where it takes the request.
 - `Hub.start_agent()` returns once the agent can be asked, and refuses a name already running
   instead of taking down the agent that holds it.
+- `llm-gent serve` uses the `schema` of its `learn` section (`name`, `enforce`); before, it was
+  ignored, and with a `learn` section opening the memory failed.
 - `llm-gent stop` waits for the gateway's reply instead of reporting a failed connection after 30 s.
 - `llm-gent serve` applies `server.response_timeout` to a route's wait for the hub, before always
   60 s, and gives an agent as long to answer an ask or take feedback.

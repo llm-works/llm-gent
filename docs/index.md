@@ -116,6 +116,65 @@ the factory of agents without a model of their own, or subclass
 See the [README quick start](../README.md#quick-start) or
 `llm_gent/examples/quickstart.py` for a runnable end-to-end example.
 
+### Many agents in one program
+
+`PlatformFactory.create()` starts a platform that runs agents. It has a hub, which asks them by
+name, and a bus to other programs:
+
+```python
+from llm_gent import AgentFactory, PlatformFactory
+
+with PlatformFactory(lg).create({"llm": llm_config}) as platform:
+    platform.spawn(AgentFactory(platform).create("You are a writer.", name="writer"))
+    print(platform.hub.ask("writer", "Hello!").response)
+```
+
+The agents share all that the platform has, and its limits hold for all of them together. The
+packaged `rate_limit` is 60 model calls a minute, for any number of agents and for a model server
+of your own, too: `"rate_limit": {"per_minute": 600}` in `llm_config` sets another.
+
+`spawn()` takes an agent built on the platform, which stops it from then on. An agent that fails is
+started again, at most `max_restarts` times within `restart_window`. Given a function that builds
+the agent, `spawn()` calls it for each run; otherwise the same agent runs again, once an ask or a
+cycle that it is still at has ended.
+
+`platform.hub.start_agent(name, config)` starts an agent from its config. Without
+`"execution": "thread"` it runs in a process of its own and opens a platform there, from the same
+settings. It shares no client with the others, nor a limit, and what the factory was given in code,
+such as the client of `with_llm()`, does not reach it.
+
+The end of the block stops the agents first, then the hub, the bus and the platform. An agent has
+`stop_timeout` seconds (30) to end what it is at: a wait for its model, or for the rate limit, is
+not cut short before. Ctrl-C in the block begins this stop; once more, and the agents still at work
+are given up and the rest is closed. A signal handler calls `platform.retire()`, which begins the
+same stop and does not wait for it. If the bus or the hub ends by itself, everything stops,
+`platform.running` is false, and the end of the block raises the error.
+
+The `hub` section of the settings is the same as in the config file of `llm-gent serve`; a setting
+that does not exist is refused. The bus listens on port 5555 for the agents of other programs; two
+such programs on one machine need a port each, `{"hub": {"router_port": 5556}}`.
+
+The platform runs on an appinfra `Runtime` of its own. A program that has one passes it,
+`create(config, runtime)`, or it ends up with two. The start blocks, so a coroutine leaves it to
+another thread:
+
+```python
+async with await asyncio.to_thread(PlatformFactory(lg).create, {"llm": llm_config}) as platform:
+    ...
+```
+
+A program that runs appinfra services of its own can have the platform as one of them.
+`PlatformService` is the service behind `create()`, with the same `hub` and `spawn()`:
+
+```python
+service = PlatformService(lg, PlatformServiceConfig(llm=llm_config), PlatformFactory(lg))
+services.spawn(service).wait_ready()
+service.spawn(AgentFactory(service.platform).create("You are a writer.", name="writer"))
+```
+
+`service.stop()` ends it as the end of the block does. The end of its runtime keeps the same order,
+but leaves the agents less time.
+
 ### Agents that ask each other
 
 An agent of a hub is on the bus if it has a `BusTrait`: it asks other agents by name, and they can
@@ -276,8 +335,9 @@ free — the state is already there.
 
 A run runs on its runner's platform, not on anything of the flow's:
 `FlowRunner(lg, platform=platform)`, with `platform` built once per process by
-`PlatformFactory(lg).with_saia_factory(saia_factory).from_config({})` (both from
-`llm_gent.core`); steps read it as `ctx.platform`. A verb's `ctx.saia` is the SAIA
+`PlatformFactory(lg).with_saia_factory(saia_factory).from_config({})`; steps read it
+as `ctx.platform`. `PlatformFactory` is in `llm_gent`, `SAIAFactory` in
+`llm_gent.platform`. A verb's `ctx.saia` is the SAIA
 its role's `SAIAFactory.build(role)` returned, built once per role and shared by
 every run on the platform. Sharing is safe because the factory keeps run data
 out of it: a SAIA holds configuration only (backend, tools, system prompt), and a

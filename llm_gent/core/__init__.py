@@ -11,8 +11,8 @@ This package contains the core abstractions for building agents:
 - errors: Core exceptions
 - factory: Factory classes for creating traits and tools
 - task: Task definitions and results
-- platform, role, run: what a process's agents and runs share (Platform), how
-  roles become SAIA instances (Role, SAIAFactory), and what a run is (Run)
+- role, run: what a step asks a SAIA instance for (Role), and what a run is (Run);
+  what runs share, the platform, is in llm_gent.platform
 - traits: Composable agent behaviors (SAIA, LLM, HTTP, Learn, etc.)
 - tools: Tool definitions and registry
 - llm: LLM backend abstractions
@@ -36,9 +36,6 @@ from .errors import (
     TraitError,
     TraitNotFoundError,
 )
-from .platform import Config as PlatformConfig
-from .platform import Factory as PlatformFactory
-from .platform import Platform, SAIAFactory
 from .role import Role
 from .run import Run
 from .runnable import Runnable
@@ -60,11 +57,6 @@ __all__ = [
     "DuplicateTraitError",
     "TraitError",
     "TraitNotFoundError",
-    # Platform
-    "Platform",
-    "PlatformConfig",
-    "PlatformFactory",
-    "SAIAFactory",
     # Factories
     "ToolFactory",
     "TraitFactory",

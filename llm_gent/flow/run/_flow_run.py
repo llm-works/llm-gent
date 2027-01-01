@@ -19,7 +19,7 @@ from appinfra.cas import Store
 from appinfra.log import Logger
 
 from ...core.cost import Tracker as CostTracker
-from ...core.platform import Platform
+from ...platform import Platform
 from ..checkpoint import Retention
 from ..flow import Flow
 from ..hooks import Decision, HookDenied, RunOutcome

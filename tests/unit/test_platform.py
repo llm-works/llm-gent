@@ -8,15 +8,16 @@ from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from appinfra import DotDict
+from pydantic import ValidationError
 
 from llm_gent.core import Role
-from llm_gent.core.platform import Config, Factory, Platform
-from llm_gent.core.platform.factory import _start_traits
+from llm_gent.core._platform.factory import _start_traits
 from llm_gent.core.traits import Registry as TraitRegistry
 from llm_gent.core.traits import TraitName
 from llm_gent.core.traits.builtin.memory import MemoryTrait
 from llm_gent.core.traits.builtin.rating import RatingTrait
 from llm_gent.core.traits.builtin.training import TrainingTrait
+from llm_gent.platform import Config, Factory, Platform
 from tests.helpers import make_platform, make_test_logger
 
 
@@ -37,14 +38,14 @@ PACKAGED = {
 @pytest.fixture
 def packaged():
     """The packaged router config, without reading the file."""
-    with patch("llm_gent.core.platform.config.packaged_llm_config", return_value=PACKAGED):
+    with patch("llm_gent.core._platform.config.packaged_llm_config", return_value=PACKAGED):
         yield
 
 
 @pytest.fixture
 def clients():
     """llm-infer's client factory as the platform factory uses it."""
-    with patch("llm_gent.core.platform.factory.LLMClientFactory") as factory:
+    with patch("llm_gent.core._platform.factory.LLMClientFactory") as factory:
         yield factory
 
 
@@ -90,6 +91,19 @@ class TestFactory:
         Factory(MagicMock()).from_config(config)
 
         assert clients.return_value.from_config.call_args[0][0]["default"] == "local"
+
+    @pytest.mark.parametrize("section", ["learn", "hub", "memroy"])
+    def test_an_unknown_section_is_refused_by_its_name(self, packaged, clients, section):
+        """Dropped, the platform would have no memory, or no hub, and nothing would say so."""
+        with pytest.raises(ValidationError, match=section):
+            Factory(MagicMock()).from_config({section: {}})
+
+    @pytest.mark.parametrize("given", [{"llm": {"default": "local"}}, Config(llm={"default": "x"})])
+    def test_the_platform_keeps_the_config_it_was_built_from(self, packaged, clients, given):
+        """Another process opens a platform of its own from it."""
+        platform = Factory(MagicMock()).from_config(given)
+
+        assert platform.config == Config.model_validate(given)
 
     def test_with_llm_uses_the_client_and_leaves_it_open(self, packaged, clients):
         client = MagicMock()
@@ -149,7 +163,7 @@ def database():
     """The kelt Database and client the platform builds for memory; no connection is made."""
     with (
         patch("appinfra.db.pg.PG") as pg,
-        patch("llm_gent.core.platform.factory.Database") as database,
+        patch("llm_gent.core._platform.factory.Database") as database,
         patch("llm_gent.core.traits.builtin.memory.KeltClient") as kelt,
     ):
         yield {"pg": pg, "database": database, "kelt": kelt}
@@ -371,6 +385,7 @@ class TestTraits:
         registry.register(trait)
         platform = Platform(
             LG,
+            config=Config(),
             llm=MagicMock(),
             saia_factory=MagicMock(),
             trait_factory=MagicMock(),

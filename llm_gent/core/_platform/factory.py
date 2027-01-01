@@ -6,8 +6,8 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import Any, Self, TypeVar
 
 from appinfra import DotDict
 from appinfra.log import Logger
@@ -26,6 +26,9 @@ from ..traits.factory import Factory as TraitFactory
 from ..traits.registry import Registry as TraitRegistry
 from ._platform import Closeable, Platform, SAIAFactory, close_resources, stop_traits
 from .config import Config
+
+
+PlatformT = TypeVar("PlatformT", bound=Platform)
 
 
 class Factory:
@@ -64,13 +67,13 @@ class Factory:
         self._saia_factory: SAIAFactory = _NoSAIAFactory()
         self._bus: Link | None = None
 
-    def with_bus(self, link: Link) -> Factory:
+    def with_bus(self, link: Link) -> Self:
         """A copy of this factory whose platforms' agents can use the bus ``link`` leads to."""
         factory = copy.copy(self)
         factory._bus = link
         return factory
 
-    def with_llm(self, client: ChatClient) -> Factory:
+    def with_llm(self, client: ChatClient) -> Self:
         """A copy of this factory whose platforms use ``client`` as their model router.
 
         The caller keeps ownership: the platform does not close ``client``.
@@ -79,7 +82,7 @@ class Factory:
         factory._llm = client
         return factory
 
-    def with_saia_factory(self, saia_factory: SAIAFactory) -> Factory:
+    def with_saia_factory(self, saia_factory: SAIAFactory) -> Self:
         """A copy of this factory whose platforms build their SAIAs with ``saia_factory``."""
         factory = copy.copy(self)
         factory._saia_factory = saia_factory
@@ -95,6 +98,10 @@ class Factory:
             The platform, owning the clients built here.
         """
         settings = config if isinstance(config, Config) else Config.model_validate(config)
+        return self._build(settings, Platform)
+
+    def _build(self, settings: Config, platform_class: Callable[..., PlatformT]) -> PlatformT:
+        """A ``platform_class`` of the parts that ``settings`` describe."""
         router_config = settings.router_config()
         owned: list[Closeable] = []
         try:
@@ -111,8 +118,9 @@ class Factory:
             "platform built",
             extra={"default": router_config.get("default"), "memory": memory is not None},
         )
-        return Platform(
+        return platform_class(
             self._lg,
+            config=settings,
             llm=router,
             saia_factory=self._saia_factory,
             trait_factory=trait_factory,

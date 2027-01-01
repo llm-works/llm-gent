@@ -8,7 +8,7 @@ structure (the logger, the state factory, the flow class, declared
 resources), so construction sites read as ``f.create("grade").call(...)``.
 What a run may use (SAIA factory, traits) and where it keeps its history
 are not structure: they are the runner's (its
-:class:`~llm_gent.core.Platform` and its store).
+:class:`~llm_gent.platform.Platform` and its store).
 """
 
 from __future__ import annotations

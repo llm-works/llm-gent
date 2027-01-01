@@ -3,7 +3,7 @@
 
 """Shared scaffolding for the Flow-substrate examples.
 
-Two scripted stub :class:`~llm_gent.core.SAIAFactory` implementations so the examples
+Two scripted stub :class:`~llm_gent.platform.SAIAFactory` implementations so the examples
 run deterministically without contacting a real LLM backend:
 
 * :class:`StubSAIAFactory` — the minimal ``.answer(prompt) -> str``

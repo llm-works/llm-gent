@@ -9,8 +9,8 @@ from typing import Any
 import pytest
 
 from llm_gent.core import Role
-from llm_gent.core.platform import Factory, Platform
-from llm_gent.core.platform.config import packaged_llm_config
+from llm_gent.core._platform.config import packaged_llm_config
+from llm_gent.platform import Factory, Platform
 from tests.helpers import make_platform, make_test_logger
 
 

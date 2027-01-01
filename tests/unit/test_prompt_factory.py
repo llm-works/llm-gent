@@ -11,10 +11,10 @@ import pytest
 from appinfra import DotDict
 
 from llm_gent.agents.default import Factory
-from llm_gent.core.platform import Platform
 from llm_gent.core.traits import TraitName
 from llm_gent.core.traits.builtin.directive import DirectiveTrait, MethodTrait
 from llm_gent.core.traits.builtin.memory import MemoryTrait
+from llm_gent.platform import Platform
 from tests.helpers import make_platform
 
 

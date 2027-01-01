@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import threading
 from abc import ABC
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -255,18 +254,16 @@ class ManagedAgentRunner(BaseAgentRunner):
         self._activity: Chan[Activity] = Chan(None)  # the hub takes its close for the run's end
         self._newest: Activity | None = None
         self._due = True  # _tell() is to be called: first by serve(), which has the event loop
-        agent.on_cycle(self._report)
+        self._cycles_before = agent.cycle_count  # of its earlier runs
+        self._end_reports = agent.on_cycle(self._report)
         self._service = service
-        self._turn = threading.Lock()  # a request and a scheduled cycle take turns
+        self._turn = agent.turn  # a request and a scheduled cycle take turns
         self._schedule_interval = schedule_interval
         self._cycles_failed = False
 
         if schedule_interval is not None and schedule_interval > 0:
             self._ticker: Ticker | None = Ticker(
-                lg,
-                secs=schedule_interval,
-                mode=TickerMode.FLEX,
-                initial=True,
+                lg, secs=schedule_interval, mode=TickerMode.FLEX, initial=True
             )
         else:
             self._ticker = None
@@ -305,6 +302,7 @@ class ManagedAgentRunner(BaseAgentRunner):
 
     def disconnect(self) -> None:
         """Fail the requests that came too late, and stop the agent: the service's finalize."""
+        self._end_reports()
         self._mailbox.close()
         self._activity.close()
         self._on_stopped()
@@ -312,9 +310,11 @@ class ManagedAgentRunner(BaseAgentRunner):
     def _report(self, cycles: int) -> None:
         """Tell the hub that the agent has completed a cycle, its ``cycles``-th; waits for nothing.
 
-        Of the cycles completed before the event loop's next turn, it hears of the last only.
+        Of the cycles completed before the event loop's next turn, it hears of the last only. It is
+        told how many this run has completed.
         """
-        self._newest = Activity(AgentStats(ticks=cycles), last_run=datetime.now(UTC))
+        stats = AgentStats(ticks=cycles - self._cycles_before)
+        self._newest = Activity(stats, last_run=datetime.now(UTC))
         if not self._due:  # looked at after the above, and _tell() clears it before it reads that
             self._due = True
             with contextlib.suppress(RuntimeError):  # a thread left running outlives the loop

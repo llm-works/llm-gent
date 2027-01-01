@@ -4,7 +4,8 @@
 """Swarm hub -- coordinator for agent orchestration."""
 
 from ..bus.protocol import AgentStats
-from .hub import Hub, HubConfig
+from .config import Config as HubConfig
+from .hub import Hub
 from .registry import AgentEntry, AgentHealth, AgentType, Registry
 
 

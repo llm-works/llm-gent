@@ -18,12 +18,12 @@ from llm_infer.client import ChatClient
 from llm_infer.client import Factory as LLMClientFactory
 from llm_kelt.conversation import DbSessionStorage, SessionStorage
 
+from ...core._platform import Closeable, Platform, close_resources
+from ...core._platform import Factory as PlatformFactory
 from ...core.agent import Agent as CoreAgent
 from ...core.agent import Factory as BaseFactory
 from ...core.errors import ConfigError
 from ...core.llm.caller import Caller
-from ...core.platform import Closeable, Platform, close_resources
-from ...core.platform import Factory as PlatformFactory
 from ...core.tools import FunctionTool, Tool
 from ...core.tools.names import ToolName
 from ...core.traits import TraitName

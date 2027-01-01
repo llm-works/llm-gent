@@ -675,6 +675,12 @@ class ZMQCoordinatorBus(_Bus):
             raise
         self._socket = sock
 
+    def unbind(self) -> None:
+        """Give the port back if the bus has not run and never will; its end does so otherwise."""
+        if self._socket is not None:
+            self._socket.context.destroy(linger=0)
+            self._socket = None
+
     async def setup(self) -> None:  # type: ignore[override]  # a coroutine, as AsyncService's
         """Check that the port is bound."""
         self._check_not_ended()

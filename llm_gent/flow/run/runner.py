@@ -18,7 +18,7 @@ from appinfra.cas import Store
 from appinfra.log import Logger
 
 from ...core.cost import Tracker as CostTracker
-from ...core.platform import Platform
+from ...platform import Platform
 from ..checkpoint import Retention
 from ..flow import Flow
 from ..nodes import UNSET
@@ -32,7 +32,7 @@ class Runner:
 
     Exported as :class:`llm_gent.flow.FlowRunner`. ``lg`` is the logger
     every run it starts reports to; ``platform`` is the
-    :class:`~llm_gent.core.Platform` every one of them runs on
+    :class:`~llm_gent.platform.Platform` every one of them runs on
     (``ctx.platform``, ``ctx.saia``, ``ctx.traits``), and runs sharing it
     share its SAIA instances, one per role. ``store`` is the
     :class:`appinfra.cas.Store` the runs keep their histories in, each in

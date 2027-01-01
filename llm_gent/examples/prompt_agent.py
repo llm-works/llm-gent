@@ -49,9 +49,8 @@ from llm_infer.client import Factory as LLMInferFactory
 from llm_infer.schemas.openai import FunctionCall, ToolCall
 
 import llm_gent
+from llm_gent import Platform, PlatformFactory
 from llm_gent.agents.default import Factory
-from llm_gent.core.platform import Factory as PlatformFactory
-from llm_gent.core.platform import Platform
 from llm_gent.runtime.server.config import AgentServerConfig
 
 

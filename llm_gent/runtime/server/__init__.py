@@ -6,14 +6,15 @@
 Provides:
 - HTTPServer: FastAPI server with subprocess IPC
 - Management routes for agent lifecycle
+
+The server's settings are in :mod:`.config`, which cannot be imported here: it needs the hub,
+whose agents may have an HTTP trait, which needs this package.
 """
 
-from .config import AgentServerConfig
 from .http import HTTPServer, HTTPServerConfig
 
 
 __all__ = [
-    "AgentServerConfig",
     "HTTPServer",
     "HTTPServerConfig",
 ]
