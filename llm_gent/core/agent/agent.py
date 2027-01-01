@@ -146,7 +146,7 @@ class Agent:
 
     @property
     def turn(self) -> threading.Lock:
-        """What an ask or a cycle holds while it is worked on, which may outlive its run."""
+        """What a run's runner holds as it works on an ask or a cycle, which may outlive the run."""
         return self._turn
 
     def begin_run(self) -> None:

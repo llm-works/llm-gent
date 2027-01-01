@@ -25,7 +25,7 @@ from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import FlatTimeout, Scope, Target, this_task
+from appinfra.runtime import FlatTimeout, Scope, StoppedError, Target, this_task
 from appinfra.service import RestartPolicy, Service, Services, ServiceTask
 
 from ..bus.client import HUB
@@ -72,7 +72,8 @@ if TYPE_CHECKING:
     from appinfra.log import Logger
 
 
-#: Seconds a stop waits for its turn before it ends, again if need be, the start that has it.
+#: Seconds a stop waits for its turn before it ends, again if need be, the start that has it; and
+#: a restart for the agent's work under way, before it looks whether it is stopped.
 _TURN_SECS = 0.1
 
 #: What the agents of other programs are told once the hub's stop has begun.
@@ -296,8 +297,11 @@ class Hub(Asker, Service):
             self._lg.warning(
                 "agent still at work, restarted after that", extra={"agent": agent.name}
             )
-        with agent.turn:
-            return agent
+        while not agent.turn.acquire(timeout=_TURN_SECS):
+            if this_task().stop.is_set():  # else the agent would be started once the stop is over
+                raise StoppedError(f"agent {agent.name} was stopped as it waited to restart")
+        agent.turn.release()
+        return agent
 
     @staticmethod
     def _discard(agent: RunnableAgent) -> None:

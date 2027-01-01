@@ -223,9 +223,9 @@ class TestSpawn:
             finally:
                 built[0].go.set()
 
-    def test_the_same_one_is_back_once_an_ask_of_its_last_run_has_ended(self, service, monkeypatch):
-        """Its restart waits for that: a refused one would be tried again, and use up another."""
-        agent = _HeldUpFactory(service.platform).build()
+    @pytest.fixture
+    def waits(self, service, monkeypatch) -> threading.Event:
+        """Set once the hub tells that a restart waits for the agent's last ask."""
         waits = threading.Event()
 
         def warn(message: str, **_: Any) -> None:
@@ -233,6 +233,30 @@ class TestSpawn:
                 waits.set()
 
         monkeypatch.setattr(service.hub._lg, "warning", warn)
+        return waits
+
+    def test_a_stop_ends_the_wait_of_a_restart_for_the_last_ask(self, service, waits):
+        """Left waiting, it would start the agent after the stop."""
+        agent, stops = _HeldUpFactory(service.platform).build(), []
+        agent.on_stop(lambda: stops.append(agent))
+        service.spawn(agent)
+        with ThreadPoolExecutor(2) as pool:
+            pool.submit(service.hub.ask, "a", "hello", timeout=LIMIT)
+            try:
+                assert agent.asked.wait(LIMIT)
+                agent.failure.send(RuntimeError("asked to"), timeout=LIMIT)
+                assert waits.wait(LIMIT)
+
+                pool.submit(service.hub.stop_agent, "a").result(LIMIT)
+            finally:
+                agent.go.set()
+
+        send_until(lambda: None, holds(lambda: self._is_spawned(service, agent)))
+        assert (len(stops), agent._started) == (1, True)
+
+    def test_the_same_one_is_back_once_an_ask_of_its_last_run_has_ended(self, service, waits):
+        """Its restart waits for that: a refused one would be tried again, and use up another."""
+        agent = _HeldUpFactory(service.platform).build()
         entry = service.spawn(agent)
         with ThreadPoolExecutor(1) as pool:
             pool.submit(service.hub.ask, "a", "hello", timeout=LIMIT)
