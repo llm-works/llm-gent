@@ -11,8 +11,9 @@ and a shared platform trait with no binding (training); the scope a flow runs in
 its declarations, the generic run, flow runs started by a runner, and the run's own cost
 tracker (section 6). Not yet: agents in other processes on the program's platform, agents that
 hold no thread while they wait for their model, a default `SAIAFactory` the platform builds over
-its router, moving the remaining traits onto the platform where their data is shared, a run's
-identity, agents supplying a run's identity and platform, and the API in section 8.
+its router (the example with Flow in section 8 raises without it), moving the remaining traits onto
+the platform where their data is shared, a run's identity, and agents supplying a run's identity and
+platform.
 
 ## 1. Goals
 
