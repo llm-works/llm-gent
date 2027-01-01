@@ -3,15 +3,17 @@
 
 """The web service answering requests from the HTTP process: the agent's reply, as is."""
 
+from collections.abc import Iterable, Iterator
 from unittest.mock import MagicMock
 
 import pytest
 from appinfra.app.fastapi import ApiConfig
-from appinfra.runtime import StoppedError
+from appinfra.runtime import Chan, StoppedError
 
 from llm_gent.bus.protocol import AskProgress, AskRequest, AskResponse
 from llm_gent.bus.protocol import Response as BusResponse
-from llm_gent.hub import HubConfig
+from llm_gent.hub import AgentEntry, AgentType, HubConfig
+from llm_gent.runtime.link import Activity
 from llm_gent.server.protocol.management import (
     FailedResponse,
     ForwardRequest,
@@ -70,6 +72,12 @@ def _ask() -> ForwardRequest:
     return ForwardRequest(agent_name="a", request=ask)
 
 
+def _failing(error: Exception, chunks: Iterable[AskProgress] = ()) -> Iterator[AskProgress]:
+    """A reply of ``chunks`` that fails after them."""
+    yield from chunks
+    raise error
+
+
 class TestToAnAgent:
     """An ask, feedback and a request for a route of the agent's own all go the same way."""
 
@@ -86,12 +94,27 @@ class TestToAnAgent:
         hub.forward.assert_called_once_with("a", req.request, RESPONSE_TIMEOUT)
 
     def test_one_that_does_not_answer_over_http_is_not_asked(self, web, hub):
-        hub.registry.get.return_value.http = False
+        entry = hub.registry.get.return_value = AgentEntry("a", AgentType.INJECTED)
+        entry.run_started(MagicMock(), Chan(None), http=False)
 
         [reply] = _answer(web, _ask())
 
         assert (reply.id, reply.status) == ("r-1", 404)
         assert reply.error == "agent a does not answer over HTTP: it has no HTTPTrait"
+        hub.forward.assert_not_called()
+
+    @pytest.mark.parametrize("had_a_run", [False, True])
+    def test_one_between_its_runs_is_not_running(self, web, hub, had_a_run):
+        """Nor before its first, when nothing has told yet whether it answers over HTTP."""
+        entry = hub.registry.get.return_value = AgentEntry("a", AgentType.INJECTED)
+        if had_a_run:
+            activity: Chan[Activity] = Chan(None)
+            entry.run_started(MagicMock(), activity, http=True)
+            activity.close()
+
+        [reply] = _answer(web, _ask())
+
+        assert reply == FailedResponse(id="r-1", status=503, error="agent a is not running")
         hub.forward.assert_not_called()
 
     def test_a_caller_that_leaves_ends_the_agents_reply(self, web, hub):
@@ -116,16 +139,30 @@ class TestToAnAgent:
 
         assert _answer(web, _ask()) == [NOT_FOUND]
 
-    def test_a_failure_while_the_agent_replies_is_its_last_chunk(self, web, hub):
-        def failing():
-            yield AskProgress(id="r-1", name="model_call")
-            raise TimeoutError("no reply")
+    @pytest.mark.parametrize("steps", [[], [AskProgress(id="r-1", name="model_call")]])
+    def test_one_that_falls_silent_is_a_timeout(self, web, hub, steps):
+        """The hub may see it before the web server does, whose limit is the same."""
+        hub.forward.return_value = _failing(TimeoutError("no case ready"), steps)
 
-        hub.forward.return_value = failing()
+        late = FailedResponse(id="r-1", status=504, error="no answer in time")
+        assert _answer(web, _ask()) == [*steps, late]
 
-        replies = _answer(web, _ask())
+    def test_an_unexpected_failure_is_logged_and_not_told(self, web, hub):
+        """It is not the agent's, whose own are failed responses."""
+        failure = RuntimeError("secret")
+        hub.forward.return_value = _failing(failure)
+        inbox = MagicMock()
 
-        assert replies[-1] == BusResponse(id="r-1", success=False, error="no reply")
+        web._answer(inbox, "key", _ask())
+
+        inbox.reply.assert_called_once_with("key", FAILED)
+        assert web._lg.error.call_args.kwargs["extra"] == {"exception": failure}
+
+    def test_the_agents_own_failure_goes_to_the_caller(self, web, hub):
+        failed = BusResponse(id="r-1", success=False, error="no such session")
+        hub.forward.return_value = iter([failed])
+
+        assert _answer(web, _ask()) == [failed]
 
 
 class TestOtherRequests:

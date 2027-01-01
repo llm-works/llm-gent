@@ -8,10 +8,8 @@ from __future__ import annotations
 from collections.abc import Generator
 from typing import Any
 
-from appinfra.runtime import StoppedError
-
 from ..bus import protocol as bus
-from ..hub import AgentEntry, Hub
+from ..hub import AgentEntry, AgentType, Hub
 from .protocol.base import Request, Response
 from .protocol.management import (
     FailedResponse,
@@ -56,18 +54,15 @@ class Dispatcher:
         """The agent's reply to the request that ``request`` carries, if it answers over HTTP."""
         name = request.agent_name
         entry = self._hub.registry.get(name)
-        if entry is not None and not entry.http:
-            error = f"agent {name} does not answer over HTTP: it has no HTTPTrait"
-            yield FailedResponse(id=request.id, status=404, error=error)
+        if entry is not None and (refusal := _refusal(request.id, entry)) is not None:
+            yield refusal
             return
         try:
             yield from self._hub.forward(name, request.request, self._timeout)
-        except StoppedError:
-            raise
         except KeyError:
             yield _not_found(request.id, name)
-        except Exception as e:
-            yield bus.Response(id=request.id, success=False, error=str(e))
+        except TimeoutError:
+            yield FailedResponse(id=request.id, status=504, error="no answer in time")
 
     def _reply(self, request: Request) -> Response:
         """The one response to any other request."""
@@ -104,6 +99,17 @@ class Dispatcher:
         except KeyError:
             return _not_found(request.id, name)
         return StopAgentResponse(id=request.id, name=name, status="stopped")
+
+
+def _refusal(request_id: str, entry: AgentEntry) -> FailedResponse | None:
+    """The response for an agent that cannot be asked over HTTP, or not now; None if it can."""
+    # First, as only a run tells whether the agent answers over HTTP
+    if entry.agent_type is AgentType.INJECTED and entry.run is None:
+        return FailedResponse(id=request_id, status=503, error=f"agent {entry.id} is not running")
+    if not entry.http:
+        error = f"agent {entry.id} does not answer over HTTP: it has no HTTPTrait"
+        return FailedResponse(id=request_id, status=404, error=error)
+    return None
 
 
 def _not_found(request_id: str, name: str) -> FailedResponse:

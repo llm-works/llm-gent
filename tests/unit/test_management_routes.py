@@ -390,7 +390,7 @@ class TestAskStreamRoute:
         [
             (StoppedError("the server is stopping"), "the server is stopping"),
             (BacklogError("too slow"), "too slow"),
-            (TimeoutError(), "no answer in time"),
+            (TimeoutError("channel not ready"), "no answer in time"),
         ],
     )
     async def test_a_reply_that_breaks_off_after_a_step_is_one_too(
@@ -500,13 +500,43 @@ class TestAnAgentsOwnRoutes:
 
         assert mock_ipc_channel.submit.call_args[0][0].request.body is None
 
-    async def test_a_body_that_is_no_json_is_refused(self, client, mock_ipc_channel, reply):
-        for body in (b"hi", b"\xff"):
-            response = await client.post("/agents/test/notes", content=body)
+    @pytest.mark.parametrize(
+        "body",
+        [b"hi", b"\xff", b"[" * 5000 + b"]" * 5000, b'{"text": "\\ud800"}'],
+        ids=["text", "no UTF-8", "too deep", "half a character pair"],
+    )
+    async def test_a_body_that_is_no_json_is_refused(self, client, mock_ipc_channel, reply, body):
+        """Nor does one reach the agent that could not be sent on, or back, as JSON."""
+        headers = {"Content-Type": "application/json"}
+        response = await client.post("/agents/test/notes", content=body, headers=headers)
 
-            assert response.status_code == 422
-            assert response.json()["detail"].startswith("the body is not JSON: ")
+        assert response.status_code == 422
+        assert response.json()["detail"].startswith("the body is not JSON: ")
         mock_ipc_channel.submit.assert_not_called()
+
+    @pytest.mark.parametrize("kind", ["text/plain", "application/x-www-form-urlencoded", None])
+    async def test_json_that_is_not_sent_as_such_is_refused(
+        self, client, mock_ipc_channel, reply, kind
+    ):
+        """As it is at the platform's routes, such as the one for feedback."""
+        headers = {"Content-Type": kind} if kind else {}
+        for path in ("/agents/test/feedback", "/agents/test/notes"):
+            response = await client.post(path, content=b'{"message": "hi"}', headers=headers)
+
+            assert response.status_code == 422, path
+        assert (kind or "no Content-Type") in response.json()["detail"]
+        mock_ipc_channel.submit.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "kind", ["application/json; charset=utf-8", "Application/JSON", "application/vnd.api+json"]
+    )
+    async def test_every_kind_of_json_goes_to_the_agent(
+        self, client, mock_ipc_channel, reply, kind
+    ):
+        headers = {"Content-Type": kind}
+        await client.post("/agents/test/notes", content=b'{"text": "hi"}', headers=headers)
+
+        assert mock_ipc_channel.submit.call_args[0][0].request.body == {"text": "hi"}
 
     async def test_an_agent_that_is_not_there(self, client, mock_ipc_channel):
         mock_ipc_channel.submit.return_value = NOT_FOUND

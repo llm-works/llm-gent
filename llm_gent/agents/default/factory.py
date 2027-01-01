@@ -232,6 +232,7 @@ class Factory(BaseFactory):
         Raises:
             ConfigError: The ``http`` section has settings.
         """
+        _check_http_section(config)
         if "required" in config.get("traits", {}):
             return super()._determine_required_traits(config)
         traits = [name for section, name in _SECTION_TRAITS if config.get(section)]
@@ -393,13 +394,17 @@ def _session_storage(platform: Platform) -> SessionStorage | None:
     return DbSessionStorage(platform.logger, database.session)
 
 
-def _opt_ins(config: DotDict) -> list[TraitName]:
-    """The traits that a section attaches by being there; ConfigError if ``http`` has settings."""
+def _check_http_section(config: DotDict) -> None:
+    """ConfigError if the ``http`` section has settings."""
     if config.get("http"):  # a port, say, where nothing would answer
         raise ConfigError(
             "an agent's http section has no settings: http: {} has it answer at the platform's "
             "address"
         )
+
+
+def _opt_ins(config: DotDict) -> list[TraitName]:
+    """The traits that a section attaches by being there."""
     sections = (("bus", TraitName.BUS), ("http", TraitName.HTTP))
     return [name for section, name in sections if config.get(section) is not None]
 

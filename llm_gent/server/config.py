@@ -237,7 +237,8 @@ class AgentServerConfig(BaseModel):
             ...
     """
 
-    model_config = {"arbitrary_types_allowed": True}
+    # extra holds for the keys of ApiConfig and what is in it too, as they are dataclasses
+    model_config = {"arbitrary_types_allowed": True, "extra": "forbid"}
 
     server: ApiConfig
     """HTTP server settings (appinfra ApiConfig)."""
@@ -275,25 +276,12 @@ class AgentServerConfig(BaseModel):
         Raises:
             ValidationError: If config is invalid.
         """
-        from appinfra.app.fastapi.config import IPCConfig, UvicornConfig
-
-        # Parse server config into ApiConfig
-        server_raw = raw.get("server", {})
-        uvicorn_raw = server_raw.get("uvicorn", {})
-        ipc_raw = server_raw.get("ipc", {})
-
-        server = ApiConfig(
-            host=server_raw.get("host", "0.0.0.0"),
-            port=server_raw.get("port", 8080),
-            response_timeout=server_raw.get("response_timeout", 60.0),
-            uvicorn=UvicornConfig(**uvicorn_raw) if uvicorn_raw else UvicornConfig(),
-            ipc=IPCConfig(**ipc_raw) if ipc_raw else None,
-        )
-
-        return cls(
-            server=server,
-            llm=raw.get("llm", {}),
-            learn=raw.get("learn"),
-            hub=raw.get("hub", {}),
-            agents=raw.get("agents", {}),
+        return cls.model_validate(
+            {
+                "server": {"port": 8080, **(raw.get("server") or {})},
+                "llm": raw.get("llm", {}),
+                "learn": raw.get("learn"),
+                "hub": raw.get("hub", {}),
+                "agents": raw.get("agents", {}),
+            }
         )

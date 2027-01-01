@@ -7,7 +7,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
-from appinfra.app.fastapi import ApiConfig, Lazy, Server
+from appinfra.app.fastapi import ApiConfig, Lazy, Server, UvicornConfig
 from pydantic import ValidationError
 
 from llm_gent.cli.tools.serve import ServeTool
@@ -71,6 +71,26 @@ def test_the_server_section_is_the_address_that_the_platform_serves_at():
     assert (http.host, http.port) == ("127.0.0.1", 8123)
 
 
+def test_every_setting_of_the_server_section_reaches_the_platform():
+    section = {"auto_restart": False, "max_restarts": 1, "uvicorn": {"backlog": 9}}
+
+    http = _platform_config({"server": section}).http
+
+    assert http == ApiConfig(
+        port=8080, auto_restart=False, max_restarts=1, uvicorn=UvicornConfig(backlog=9)
+    )
+
+
+def test_a_server_setting_that_is_not_known_is_refused():
+    with pytest.raises(ValidationError, match=r"server\.prot"):
+        _platform_config({"server": {"prot": 1}})
+
+
+@pytest.mark.parametrize("raw", [{}, {"server": {}}, {"server": None}])
+def test_the_default_port_is_the_one_that_the_cli_asks_at(raw):
+    assert _platform_config(raw).http.port == 8080
+
+
 def test_a_port_that_nothing_would_tell_is_refused():
     with pytest.raises(ValidationError, match="port must not be 0"):
         _platform_config({"server": {"port": 0}})
@@ -80,6 +100,29 @@ def test_response_timeout_is_how_long_a_route_waits_for_the_hub():
     server = _web_server(_platform_config({"server": {"response_timeout": 77.0}}))
 
     assert server.config.ipc.response_timeout == 77.0
+
+
+def test_a_response_timeout_that_would_be_ignored_is_refused():
+    """The one of ``ipc`` is the web server's own, which the one next to it sets."""
+    with pytest.raises(ValidationError, match=r"set response_timeout, not ipc\.response_timeout"):
+        _platform_config({"server": {"ipc": {"response_timeout": 300.0}}})
+
+
+def test_the_same_response_timeout_twice_is_taken():
+    section = {"response_timeout": 77.0, "ipc": {"response_timeout": 77.0}}
+
+    assert _platform_config({"server": section}).http.response_timeout == 77.0
+
+
+def test_a_limit_of_requests_that_would_end_the_only_worker_for_good_is_refused():
+    with pytest.raises(ValidationError, match=r"uvicorn\.workers of 2 or more"):
+        _platform_config({"server": {"uvicorn": {"limit_max_requests": 2}}})
+
+
+def test_a_limit_of_requests_is_taken_where_workers_stand_in_for_each_other():
+    section = {"uvicorn": {"limit_max_requests": 2, "workers": 2}}
+
+    assert _platform_config({"server": section}).http.uvicorn.limit_max_requests == 2
 
 
 @pytest.mark.parametrize(("section", "limit"), [({"ipc": {"max_pending": 7}}, 7), ({}, 100)])

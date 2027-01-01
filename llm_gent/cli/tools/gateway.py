@@ -27,21 +27,17 @@ class GatewayTool(Tool):
         path: str,
         *,
         timeout: float | httpx.Timeout,
-        agent: str | None = None,
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Send ``method`` ``path`` to the gateway: its JSON reply, or ``None`` once the error is printed.
 
-        A 404 reports ``agent`` as not found; other errors print the gateway's ``detail``.
+        An error is printed with the gateway's ``detail``, which says what it is about.
         """
         server = self.args.server.rstrip("/")
         try:
             response = httpx.request(method, f"{server}{path}", json=body, timeout=timeout)
-            if response.status_code == 404 and agent is not None:
-                print(f"Error: Agent '{agent}' not found")
-                return None
-            if response.status_code == 400:
-                print(f"Error: {response.json().get('detail', 'Unknown error')}")
+            if response.status_code in (400, 404):
+                print(f"Error: {_detail(response) or 'Unknown error'}")
                 return None
             response.raise_for_status()
             return dict(response.json())

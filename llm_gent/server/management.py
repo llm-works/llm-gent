@@ -20,6 +20,7 @@ from appinfra.runtime import BacklogError, StoppedError
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from pydantic_core import from_json
 
 from ..bus import protocol as bus
 from ..core.traits.builtin.http import METHODS
@@ -247,8 +248,10 @@ async def _sse(first: Any, rest: AsyncGenerator[Any]) -> AsyncIterator[str]:
         yield _chunk_event(first)
         async for chunk in rest:
             yield _chunk_event(chunk)
-    except (StoppedError, TimeoutError, BacklogError) as e:  # the rest does not come
-        yield _event("error", {"detail": str(e) or "no answer in time"})
+    except TimeoutError:
+        yield _event("error", {"detail": "no answer in time"})
+    except (StoppedError, BacklogError) as e:  # the rest does not come
+        yield _event("error", {"detail": str(e)})
     finally:
         await rest.aclose()
 
@@ -288,10 +291,22 @@ async def _agent_route(name: str, path: str, request: Request) -> JSONResponse:
 async def _json_body(request: Request) -> Any:
     """The JSON value that ``request`` brings; None if it brings nothing."""
     body = await request.body()
+    if not body:
+        return None
+    sent_as = request.headers.get("content-type", "")
+    if not _is_json(sent_as):
+        detail = f"the body is not JSON: it was sent as {sent_as or 'no Content-Type'}"
+        raise HTTPException(status_code=422, detail=detail)
     try:
-        return json.loads(body) if body else None
+        return from_json(body)  # refuses, unlike json.loads(), what could not be sent on as JSON
     except ValueError as e:
         raise HTTPException(status_code=422, detail=f"the body is not JSON: {e}") from None
+
+
+def _is_json(content_type: str) -> bool:
+    """Whether a body of ``content_type`` is JSON, as FastAPI has it for the other routes."""
+    kind, _, subtype = content_type.partition(";")[0].strip().lower().partition("/")
+    return kind == "application" and (subtype == "json" or subtype.endswith("+json"))
 
 
 # ============================================================================

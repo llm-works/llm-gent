@@ -14,7 +14,7 @@ from functools import partial
 from types import TracebackType
 from typing import Any
 
-from appinfra.app.fastapi import ApiConfig
+from appinfra.app.fastapi import ApiConfig, IPCConfig
 from appinfra.log import Logger
 from appinfra.runtime import (
     ChanRecv,
@@ -57,6 +57,25 @@ class PlatformServiceConfig(Config):
         if http is not None and http.port == 0:
             raise ValueError("port must not be 0: nothing would tell which port is served")
         return http
+
+    @field_validator("http")
+    @classmethod
+    def _one_response_timeout(cls, http: ApiConfig | None) -> ApiConfig | None:
+        """Refuse one in ``ipc``, which ``response_timeout`` replaces."""
+        if http is None or http.ipc is None:
+            return http
+        # Its default is no one's choice, as far as can be told here
+        if http.ipc.response_timeout not in (IPCConfig.response_timeout, http.response_timeout):
+            raise ValueError("set response_timeout, not ipc.response_timeout: it has no effect")
+        return http
+
+    @field_validator("http")
+    @classmethod
+    def _ended_workers_are_replaced(cls, http: ApiConfig | None) -> ApiConfig | None:
+        """Refuse a limit at which the only worker ends for good, and the platform with it."""
+        if http is None or http.uvicorn.limit_max_requests is None or http.uvicorn.workers > 1:
+            return http
+        raise ValueError("uvicorn.limit_max_requests needs uvicorn.workers of 2 or more")
 
 
 class RunningPlatform(Platform):

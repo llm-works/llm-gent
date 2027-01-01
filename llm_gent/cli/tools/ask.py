@@ -42,7 +42,6 @@ class AskTool(GatewayTool):
             "POST",
             f"/agents/{name}/ask",
             timeout=60.0,  # Longer timeout for LLM responses
-            agent=name,
             body=body,
         )
         if data is None:

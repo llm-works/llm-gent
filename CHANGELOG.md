@@ -113,7 +113,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Breaking: chat is opt-in. `ask` moves from `Runnable` to the `Chat` mixin; a prompt agent with a
   `chat` section (the sessions' settings, replacing `conversation`) is a `ChatAgent`, and the
   runtime refuses an ask to an agent without chat. `kwargs` on the bus, REST and `Hub` ask pass the
-  agent's own `ask` keywords; `Handler.on_ask` takes them and `on_step`.
+  agent's own `ask` keywords.
+- Breaking: `Handler.on_ask(question, session, kwargs, on_step)` returns an `Answer`
+  (`llm_gent.core.agent`); before, it took the question and returned a text.
 - Breaking: injected agents run as services of an appinfra `Services`, `execution: process` in a
   process of their own (`Target.ISOLATED`); `ManagedAgentRunner` requires the `service` it runs in.
 - Breaking: `Hub` alone starts and manages agents. Removed from `llm_gent.runtime`: `Core`,
@@ -231,7 +233,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   answer 404. A prompt agent gets it from `http: {}` in its config, any other from
   `traits.required`, one outside the hub from `AgentRunner(..., http=)`.
 - Breaking: a prompt agent's own routes move from `/v1/` to `/agents/{name}/v1/`. Bodies need no
-  `id`, replies have only the result, and `/v1/health` is removed.
+  `id`, replies have only the result, and `/v1/health` is removed. A call waits while the agent is
+  at work on an ask or a cycle.
 - Breaking: `GET /agents/{name}/insights` is a prompt agent's own route, so it needs the
   `HTTPTrait`. Its results have no `parsed`.
 - `llm-gent serve` answers requests side by side; before, an agent at work on an ask held up all
@@ -240,6 +243,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   then stops the agents. A service manager has to allow it 75 s with the default settings.
 - Breaking: `llm-gent serve` ends with an error once its web server is down for good, before with
   exit code 0, and refuses `server.port: 0`.
+- Breaking: `llm-gent serve` applies every setting of its `server` section and refuses unknown ones.
+  Before, all but `host`, `port`, `response_timeout` and `uvicorn` were ignored. It also refuses
+  `uvicorn.limit_max_requests` with a single worker, which would end for good at the limit.
+- Breaking: `llm-gent serve` opens its API first and then starts its agents, before the other way
+  round. So `/health` does not tell that they are up, but the `status` in `GET /agents/{name}` does.
 
 ### Fixed
 

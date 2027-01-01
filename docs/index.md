@@ -154,7 +154,8 @@ false, and the end of the block raises the error.
 
 The `hub` section of the settings is the same as in the config file of `llm-gent serve`; a setting
 that does not exist is refused. The bus listens on port 5555 for the agents of other programs; two
-such programs on one machine need a port each, `{"hub": {"router_port": 5556}}`.
+such programs on one machine need a port each, `{"hub": {"router_port": 5556}}`. With 0 it takes any
+free port, for a platform that no other program is to join; `llm-gent serve` refuses that.
 
 The platform runs on an appinfra `Runtime` of its own. A program that has one passes it,
 `create(config, runtime)`, or it ends up with two. The start blocks, so a coroutine leaves it to
@@ -265,13 +266,18 @@ platform under `if __name__ == "__main__":`.
 | `POST /agents/{name}/ask/stream` | The same as server-sent events: each `step`, then `answer` or `error` |
 | `POST /agents/{name}/feedback` | Gives the agent feedback, `message` |
 | anything else under `/agents/{name}/` | The agent's own routes |
-| `GET /bus/config` | How a program outside the hub joins its bus |
+| `GET /bus/config` | How a program outside the hub joins its bus; not there if `hub.router_port` is 0 |
+
+The API is up before the agents, and `/health` does not tell whether they are: `llm-gent serve`
+starts those of its config one after another, and one whose start is yet to come is a 404. A client
+that needs an agent waits until `GET /agents/{name}` has the `status` `healthy`.
 
 All agents are listed and can be stopped there. Only one with an `HTTPTrait` can be asked, be given
 feedback and have routes of its own; for any other these answer 404. A prompt agent gets the trait
 from an `http: {}` section in its config, any other agent from `traits: {required: [http]}` or, in
-code, `agent.use(HTTPTrait)` before it is started. For an agent outside the hub, its runner is told:
-`AgentRunner(..., http=agent.require(HTTPTrait))`.
+code, `agent.use(HTTPTrait)` before it is started. Where a prompt agent's config has
+`traits.required`, that list counts in place of the sections, so it has to name `http`. For an agent
+outside the hub, its runner is told: `AgentRunner(..., http=agent.require(HTTPTrait))`.
 
 An agent's class defines its own routes in `define_routes()`. Other code adds them with
 `agent.require(HTTPTrait).route(...)`:
@@ -294,10 +300,11 @@ class Editor(ChatAgent):
 ```
 
 This one is at `POST /agents/editor/reviews/letter`. `call.args` has the parameters of the path and
-the query, as strings, and `call.body` the JSON value that was sent; `args_as()` and `body_as()`
-check them against a pydantic model, and answer 422 if they do not fit. What the function returns is
-sent as JSON with a 200. A call takes its turn with the agent's asks and cycles, so it may wait for
-one. An agent that needs more, such as files or a socket, runs a web server of its own.
+the query, as strings, and `call.body` the JSON value that was sent, as `application/json`;
+`args_as()` and `body_as()` check them against a pydantic model, and answer 422 if they do not fit.
+What the function returns is sent as JSON with a 200. A call takes its turn with the agent's asks
+and cycles, so it may wait for one. An agent that needs more, such as files or a socket, runs a web
+server of its own.
 
 A prompt agent has these routes:
 
@@ -321,7 +328,7 @@ A failed request has a `detail` that says why:
 | 404 | No such agent, or it does not answer over HTTP, or has no such route |
 | 422 | The request does not fit the route |
 | 500 | The server, or one of the agent's own routes, has failed; the log has the cause |
-| 503 | `ipc.max_pending` requests (100) are under way, or the server is stopping |
+| 503 | The agent is not running, such as one that still starts; `ipc.max_pending` requests (100) are under way; or the server is stopping |
 | 504 | The agent has said nothing for `response_timeout` seconds (60) |
 
 The API has no authentication: whoever reaches the address can ask the agents, and stop them. The

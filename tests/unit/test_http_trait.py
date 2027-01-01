@@ -252,10 +252,15 @@ class TestConfig:
     def test_the_section_binds_it(self, sections, used):
         assert self._agent(**sections).has(HTTPTrait) is used
 
-    def test_the_section_has_no_settings(self):
+    @pytest.mark.parametrize(
+        "sections",
+        [{}, {"traits": {"required": []}}, {"traits": {"required": ["http"]}}],
+        ids=["alone", "trait not required", "trait required"],
+    )
+    def test_the_section_has_no_settings(self, sections):
         """An address in it would be ignored: it is the web server's."""
         with pytest.raises(ConfigError, match="http section has no settings"):
-            self._agent(http={"port": 8081})
+            self._agent(http={"port": 8081}, **sections)
 
     @pytest.mark.parametrize("kind", ["prompt", "programmatic"])
     def test_the_server_passes_the_section_on(self, kind):

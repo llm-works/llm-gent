@@ -35,7 +35,6 @@ class FeedbackTool(GatewayTool):
             "POST",
             f"/agents/{name}/feedback",
             timeout=10.0,
-            agent=name,
             body={"message": self.args.message},
         )
         if data is None:

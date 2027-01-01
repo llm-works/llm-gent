@@ -30,7 +30,7 @@ class StopTool(GatewayTool):
         name = self.args.name
         # The gateway limits its wait for the agent to end, by settings not known here
         timeout = httpx.Timeout(10.0, read=None)
-        data = self._request("POST", f"/agents/{name}/stop", timeout=timeout, agent=name)
+        data = self._request("POST", f"/agents/{name}/stop", timeout=timeout)
         if data is None:
             return 1
 
