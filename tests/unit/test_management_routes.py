@@ -519,8 +519,15 @@ class TestAnAgentsOwnRoutes:
 
     @pytest.mark.parametrize(
         "body",
-        [b"hi", b"\xff", b"[" * 5000 + b"]" * 5000, b'{"text": "\\ud800"}'],
-        ids=["text", "no UTF-8", "too deep", "half a character pair"],
+        [
+            b"hi",
+            b"\xff",
+            b"[" * 5000 + b"]" * 5000,
+            b'{"text": "\\ud800"}',
+            b'{"n": NaN}',
+            b"[-Infinity]",
+        ],
+        ids=["text", "no UTF-8", "too deep", "half a character pair", "not a number", "infinite"],
     )
     async def test_a_body_that_is_no_json_is_refused(self, client, mock_ipc_channel, reply, body):
         """Nor does one reach the agent that could not be sent on, or back, as JSON."""

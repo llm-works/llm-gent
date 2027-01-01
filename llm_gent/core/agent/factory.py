@@ -25,7 +25,8 @@ The factory builds agents on a :class:`~llm_gent.platform.Platform`:
 traits use the platform's shared clients, and agent-config keys override the
 platform's defaults. Every agent reaches models through the platform's
 router; an agent refuses an ``llm`` key (models are configured on the
-platform) and ``kelt.schema`` (the memory schema is the platform's).
+platform), ``kelt.schema`` (the memory schema is the platform's) and settings
+in ``http`` (so is the web server).
 """
 
 from __future__ import annotations
@@ -116,8 +117,8 @@ class Factory:
 
         Raises:
             ConfigError: If agent_class not set, or the agent refuses the
-                config (missing ``identity.name``, an ``llm`` key or
-                ``kelt.schema``).
+                config (missing ``identity.name``, an ``llm`` key,
+                ``kelt.schema`` or settings in ``http``).
         """
         if self.agent_class is None:
             raise ConfigError(f"{self.__class__.__name__} must set agent_class class variable")

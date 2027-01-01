@@ -96,6 +96,16 @@ def test_an_empty_uvicorn_section_means_the_defaults():
     assert _platform_config({"server": {"uvicorn": None}}).http.uvicorn == UvicornConfig()
 
 
+@pytest.mark.parametrize("value", [False, [], "off"], ids=repr)
+@pytest.mark.parametrize("name", ["server", "server.uvicorn"])
+def test_a_server_section_that_is_no_section_is_refused(name, value):
+    """Not taken for an empty one: ``server: false`` would serve at the default address."""
+    raw = {"server": value if name == "server" else {"uvicorn": value}}
+
+    with pytest.raises(ValidationError, match=rf"\n{name}\n"):
+        _platform_config(raw)
+
+
 def test_a_port_that_nothing_would_tell_is_refused():
     with pytest.raises(ValidationError, match="port must not be 0"):
         _platform_config({"server": {"port": 0}})

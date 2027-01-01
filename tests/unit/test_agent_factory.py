@@ -12,6 +12,7 @@ from llm_gent.core.agent import Agent
 from llm_gent.core.agent import Factory as AgentFactory
 from llm_gent.core.errors import ConfigError
 from llm_gent.core.traits.builtin.directive import DirectiveTrait
+from llm_gent.core.traits.builtin.http import HTTPTrait
 from tests.helpers import make_platform
 
 
@@ -210,6 +211,14 @@ class TestPlatformTraits:
 
         with pytest.raises(ConfigError, match="kelt.schema"):
             AgentFactory(platform).from_config(config)
+
+    def test_an_address_in_the_http_section_raises(self, platform):
+        """The agent would answer at the platform's address, and nothing at this one."""
+        config = {"identity": {"name": "a"}, "traits": {"required": ["http"]}}
+        assert AgentFactory(platform).from_config({**config, "http": {}}).has(HTTPTrait)
+
+        with pytest.raises(ConfigError, match="http section has no settings"):
+            AgentFactory(platform).from_config({**config, "http": {"port": 8081}})
 
 
 class TestFromConfig:

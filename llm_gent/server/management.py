@@ -308,7 +308,8 @@ async def _json_body(request: Request) -> Any:
         detail = f"the body is not JSON: it was sent as {sent_as or 'no Content-Type'}"
         raise HTTPException(status_code=422, detail=detail)
     try:
-        return from_json(body)  # refuses, unlike json.loads(), what could not be sent on as JSON
+        # Refuses, unlike json.loads(), what could not be sent on as JSON
+        return from_json(body, allow_inf_nan=False)
     except ValueError as e:
         raise HTTPException(status_code=422, detail=f"the body is not JSON: {e}") from None
 

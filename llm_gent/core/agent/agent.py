@@ -84,8 +84,8 @@ class Agent:
 
         Raises:
             ConfigError: If ``identity.name`` is missing from config, or the
-                config sets what is the platform's: an ``llm`` key or
-                ``kelt.schema``.
+                config sets what is the platform's: an ``llm`` key,
+                ``kelt.schema`` or settings in ``http``.
         """
         self._lg = lg
         self._platform = platform
@@ -529,9 +529,9 @@ class Agent:
     def _reject_platform_settings(self) -> None:
         """Raise ``ConfigError`` for agent config that only the platform sets.
 
-        Models and the memory schema are the platform's: an agent's ``llm`` key
-        or ``kelt.schema`` would have no effect, so it is refused however the
-        agent is built.
+        Models, the memory schema and the web server's address are the platform's:
+        an agent's ``llm`` key, ``kelt.schema`` or settings in ``http`` would have
+        no effect, so they are refused however the agent is built.
         """
         if "llm" in self.config:
             raise ConfigError(
@@ -542,6 +542,11 @@ class Agent:
             raise ConfigError(
                 "agent config sets kelt.schema: the memory schema is the platform's; "
                 "set memory.schema in the platform config, or partition with identity.context_key"
+            )
+        if self.config.get("http") not in (None, {}):
+            raise ConfigError(
+                "an agent's http section has no settings: an agent with the HTTP trait answers at "
+                "the platform's address"
             )
 
     def _resolve_identity(self) -> Identity:

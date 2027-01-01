@@ -276,15 +276,22 @@ class AgentServerConfig(BaseModel):
         Raises:
             ValidationError: If config is invalid.
         """
-        # An empty section is None; for these two it means the defaults
-        server = raw.get("server") or {}
-        uvicorn = server.get("uvicorn") or {}
         return cls.model_validate(
             {
-                "server": {"port": 8080, **server, "uvicorn": uvicorn},
+                "server": _with_defaults(raw.get("server")),
                 "llm": raw.get("llm", {}),
                 "learn": raw.get("learn"),
                 "hub": raw.get("hub", {}),
                 "agents": raw.get("agents", {}),
             }
         )
+
+
+def _with_defaults(server: Any) -> Any:
+    """The ``server`` section with the defaults; what is no section stays, for the model to refuse."""
+    # An empty section is None, as is an included file's with every setting commented out
+    server = {} if server is None else server
+    if not isinstance(server, dict):
+        return server
+    uvicorn = server.get("uvicorn")
+    return {"port": 8080, **server, "uvicorn": {} if uvicorn is None else uvicorn}
