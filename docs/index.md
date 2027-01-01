@@ -324,12 +324,12 @@ A failed request has a `detail` that says why:
 
 | Status | Meaning |
 |--------|---------|
-| 400 | The agent could not do it; `detail` is its error |
+| 400 | The agent could not do it, or could not be asked, such as one that stops meanwhile; `detail` is the error |
 | 404 | No such agent, or it does not answer over HTTP, or has no such route |
 | 422 | The request does not fit the route |
 | 500 | The server, or one of the agent's own routes, has failed; the log has the cause |
 | 503 | The agent is not running, such as one that still starts; `ipc.max_pending` requests (100) are under way; or the server is stopping |
-| 504 | The agent has said nothing for `response_timeout` seconds (60) |
+| 504 | The agent has said nothing for `response_timeout` seconds (60), or its process does not respond, which shows sooner |
 
 The API has no authentication: whoever reaches the address can ask the agents, and stop them. The
 default `host` is all of the machine's addresses.

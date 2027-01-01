@@ -245,7 +245,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exit code 0, and refuses `server.port: 0`.
 - Breaking: `llm-gent serve` applies every setting of its `server` section and refuses unknown ones.
   Before, all but `host`, `port`, `response_timeout` and `uvicorn` were ignored. It also refuses
-  `uvicorn.limit_max_requests` with a single worker, which would end for good at the limit.
+  `uvicorn.limit_max_requests` with a single worker or without `auto_restart`, as the server would
+  end for good at the limit.
 - Breaking: `llm-gent serve` opens its API first and then starts its agents, before the other way
   round. So `/health` does not tell that they are up, but the `status` in `GET /agents/{name}` does.
 

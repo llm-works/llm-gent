@@ -91,6 +91,11 @@ def test_the_default_port_is_the_one_that_the_cli_asks_at(raw):
     assert _platform_config(raw).http.port == 8080
 
 
+def test_an_empty_uvicorn_section_means_the_defaults():
+    """As an included file has it in which every setting is commented out."""
+    assert _platform_config({"server": {"uvicorn": None}}).http.uvicorn == UvicornConfig()
+
+
 def test_a_port_that_nothing_would_tell_is_refused():
     with pytest.raises(ValidationError, match="port must not be 0"):
         _platform_config({"server": {"port": 0}})
@@ -114,9 +119,17 @@ def test_the_same_response_timeout_twice_is_taken():
     assert _platform_config({"server": section}).http.response_timeout == 77.0
 
 
-def test_a_limit_of_requests_that_would_end_the_only_worker_for_good_is_refused():
-    with pytest.raises(ValidationError, match=r"uvicorn\.workers of 2 or more"):
-        _platform_config({"server": {"uvicorn": {"limit_max_requests": 2}}})
+@pytest.mark.parametrize(
+    "section",
+    [
+        {"uvicorn": {"limit_max_requests": 2}},
+        {"uvicorn": {"limit_max_requests": 2, "workers": 2}, "auto_restart": False},
+    ],
+    ids=["one worker", "no restarts"],
+)
+def test_a_limit_of_requests_that_would_end_the_workers_for_good_is_refused(section):
+    with pytest.raises(ValidationError, match=r"uvicorn\.workers of 2 or more, and auto_restart"):
+        _platform_config({"server": section})
 
 
 def test_a_limit_of_requests_is_taken_where_workers_stand_in_for_each_other():

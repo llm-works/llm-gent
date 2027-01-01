@@ -72,10 +72,14 @@ class PlatformServiceConfig(Config):
     @field_validator("http")
     @classmethod
     def _ended_workers_are_replaced(cls, http: ApiConfig | None) -> ApiConfig | None:
-        """Refuse a limit at which the only worker ends for good, and the platform with it."""
-        if http is None or http.uvicorn.limit_max_requests is None or http.uvicorn.workers > 1:
+        """Refuse a limit at which the workers end for good, and the platform with them."""
+        if http is None or http.uvicorn.limit_max_requests is None:
             return http
-        raise ValueError("uvicorn.limit_max_requests needs uvicorn.workers of 2 or more")
+        if http.uvicorn.workers > 1 and http.auto_restart:
+            return http
+        raise ValueError(
+            "uvicorn.limit_max_requests needs uvicorn.workers of 2 or more, and auto_restart"
+        )
 
 
 class RunningPlatform(Platform):

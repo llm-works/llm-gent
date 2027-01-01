@@ -51,8 +51,8 @@ async def deliver(
         except GoneError:
             response = Response(id=request.id, success=False, error=f"agent {name} has stopped")
         except Exception as e:
-            error = f"agent {name} did not answer: {e}"
-            response = Response(id=request.id, success=False, error=error)
+            error, late = f"agent {name} did not answer: {e}", isinstance(e, TimeoutError)
+            response = Response(id=request.id, success=False, error=error, timed_out=late)
         with contextlib.suppress(ChanClosedError):  # its reader has left
             await reply.asend(response)
     finally:

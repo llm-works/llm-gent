@@ -1144,10 +1144,11 @@ class TestAKilledProgram:
 
             process.kill()
 
-            error = asked.result(LIMIT).error
-        assert error == (
+            response = asked.result(LIMIT)
+        assert response.error == (
             "agent there did not answer: no word on it for 0.5 s: its program, or the hub, is gone"
         )
+        assert response.timed_out
 
     @pytest.mark.parametrize("asker", ["hub", "other program"])
     def test_an_ask_of_its_agent_fails(self, lost_after, swarm, start, asker):

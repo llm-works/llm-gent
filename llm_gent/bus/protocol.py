@@ -80,6 +80,8 @@ class Response(Message):
     id: str
     success: bool = True
     error: str | None = None
+    timed_out: bool = False
+    """It has failed as the agent, or its program, did not respond in time."""
 
 
 # =============================================================================

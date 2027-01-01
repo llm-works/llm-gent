@@ -24,6 +24,7 @@ from llm_gent.bus.protocol import (
     FeedbackResponse,
     HTTPRequest,
     HTTPResponse,
+    Response,
 )
 from llm_gent.core.traits.builtin.http import METHODS, PLATFORM_ROUTES
 from llm_gent.server.management import create_management_routes
@@ -423,6 +424,20 @@ class TestNoAnswer:
         mock_ipc_channel.stream, _ = _stream(error)
 
         assert (await client.post(path, json=body)).status_code == status
+
+    @pytest.mark.parametrize(("timed_out", "status"), [(True, 504), (False, 400)])
+    @pytest.mark.parametrize(("path", "body"), TO_AN_AGENT)
+    async def test_an_agent_that_does_not_respond_has_timed_out_too(
+        self, client, mock_ipc_channel, path, body, timed_out, status
+    ):
+        """The hub, or its bus, gives one up before the web server does, and says why."""
+        failed = Response(id="1", success=False, error="not accepted", timed_out=timed_out)
+        mock_ipc_channel.submit.return_value = failed
+        mock_ipc_channel.stream, _ = _stream(failed)
+
+        response = await client.post(path, json=body)
+
+        assert (response.status_code, response.json()) == (status, {"detail": "not accepted"})
 
     @pytest.mark.parametrize(("path", "body"), TO_AN_AGENT)
     async def test_past_the_limit_no_agent_is_asked(self, client, mock_ipc_channel, path, body):

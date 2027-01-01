@@ -378,7 +378,9 @@ class _Bus(AsyncService):
                 yield chunk
         except TimeoutError:
             error = f"no word on it for {limit:g} s: its program, or the hub, is gone"
-            yield call.failure(f"agent {call.to} did not answer: {error}")
+            failure = call.failure(f"agent {call.to} did not answer: {error}")
+            failure.timed_out = True
+            yield failure
         finally:
             del self._replies[asked_with]
             if peer is not None and not final and call.to != HUB:  # the hub answers at once

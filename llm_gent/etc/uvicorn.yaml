@@ -3,7 +3,7 @@
 workers: 1                    # Number of worker processes
 timeout_keep_alive: 5         # Keep-alive timeout in seconds
 limit_concurrency: null       # Max concurrent connections (null = unlimited)
-limit_max_requests: null      # Max requests before worker restart, needs 2 workers or more (null = unlimited)
+limit_max_requests: null      # Max requests before worker restart (null = unlimited); needs 2 workers or more, and auto_restart
 backlog: 2048                 # Socket backlog size
 
 # Logging

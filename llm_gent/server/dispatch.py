@@ -40,7 +40,8 @@ class Dispatcher:
     def replies(self, request: Request | ForwardRequest) -> Generator[Response | bus.Response]:
         """The reply to ``request``: an agent's chunk by chunk, as it sends it, else the one.
 
-        A failure to get it, such as an unknown agent, is its last chunk.
+        An agent that is unknown, cannot be asked or says nothing in time is a failed response, its
+        last chunk; any other failure is raised.
 
         Raises:
             StoppedError: The caller's task was stopped meanwhile.

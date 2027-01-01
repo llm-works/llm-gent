@@ -57,20 +57,21 @@ class TestDeliver:
         assert await _read(reply) == [step, last]
 
     @pytest.mark.parametrize(
-        ("raised", "error"),
+        ("raised", "error", "timed_out"),
         [
-            (GoneError("closed"), "agent a has stopped"),
-            (FailedError("oops"), "agent a did not answer: oops"),
-            (TimeoutError("not accepted"), "agent a did not answer: not accepted"),
+            (GoneError("closed"), "agent a has stopped", False),
+            (FailedError("oops"), "agent a did not answer: oops", False),
+            (TimeoutError("not accepted"), "agent a did not answer: not accepted", True),
         ],
     )
-    async def test_no_answer_is_a_failed_response(self, raised, error):
+    async def test_no_answer_is_a_failed_response(self, raised, error, timed_out):
         reply = new_reply()
 
         await deliver("a", AsyncMock(side_effect=raised), REQUEST, reply)
 
         [last] = await _read(reply)
         assert (last.id, last.success, last.error) == (REQUEST.id, False, error)
+        assert last.timed_out is timed_out
 
     async def test_a_reader_that_has_left_misses_the_response(self):
         reply = new_reply()

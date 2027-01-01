@@ -276,9 +276,12 @@ class AgentServerConfig(BaseModel):
         Raises:
             ValidationError: If config is invalid.
         """
+        # An empty section is None; for these two it means the defaults
+        server = raw.get("server") or {}
+        uvicorn = server.get("uvicorn") or {}
         return cls.model_validate(
             {
-                "server": {"port": 8080, **(raw.get("server") or {})},
+                "server": {"port": 8080, **server, "uvicorn": uvicorn},
                 "llm": raw.get("llm", {}),
                 "learn": raw.get("learn"),
                 "hub": raw.get("hub", {}),
