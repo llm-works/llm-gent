@@ -56,6 +56,9 @@ class _LoopAgent:
     name = "own-loop"
     cycle_count = 0
 
+    def __init__(self) -> None:
+        self.turn = threading.Lock()
+
     def on_cycle(self, listener: Any) -> Any:
         """It completes no cycle."""
         return lambda: None

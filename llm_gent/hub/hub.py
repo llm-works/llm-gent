@@ -282,13 +282,22 @@ class Hub(Asker, Service):
         """
         if isinstance(agent, RunnableAgent):
             built = agent
-            return self._start_built(built, lambda: built)
+            return self._start_built(built, lambda: self._once_idle(built))
         first = agent()
         try:
             return self._start_built(first, agent)
         except BaseException:
             self._discard(first)
             raise
+
+    def _once_idle(self, agent: RunnableAgent) -> RunnableAgent:
+        """*agent* for its next run, once an ask or cycle that outlives its last one has ended."""
+        if agent.turn.locked():
+            self._lg.warning(
+                "agent still at work, restarted after that", extra={"agent": agent.name}
+            )
+        with agent.turn:
+            return agent
 
     @staticmethod
     def _discard(agent: RunnableAgent) -> None:

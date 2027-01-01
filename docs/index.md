@@ -135,7 +135,8 @@ of your own, too: `"rate_limit": {"per_minute": 600}` in `llm_config` sets anoth
 
 `spawn()` takes an agent built on the platform, which stops it from then on. An agent that fails is
 started again, at most `max_restarts` times within `restart_window`. Given a function that builds
-the agent, `spawn()` calls it for each run; otherwise the same agent runs again.
+the agent, `spawn()` calls it for each run; otherwise the same agent runs again, once an ask or a
+cycle that it is still at has ended.
 
 `platform.hub.start_agent(name, config)` starts an agent from its config. Without
 `"execution": "thread"` it runs in a process of its own and opens a platform there, from the same

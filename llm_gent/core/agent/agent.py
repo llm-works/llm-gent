@@ -105,6 +105,7 @@ class Agent:
         self._cycle_listeners: list[Callable[[int], None]] = []
         self._stop_listeners: list[Callable[[], None]] = []
         self._in_run = threading.Lock()
+        self._turn = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -143,10 +144,22 @@ class Agent:
         """Call ``listener`` each time the agent has stopped, on the thread that stopped it."""
         self._stop_listeners.append(listener)
 
+    @property
+    def turn(self) -> threading.Lock:
+        """What an ask or a cycle holds while it is worked on, which may outlive its run."""
+        return self._turn
+
     def begin_run(self) -> None:
-        """Take the agent for a run, until :meth:`end_run`; RuntimeError if it is in one."""
-        if not self._in_run.acquire(blocking=False):
-            raise RuntimeError(f"agent {self.name} has a run that has not ended")
+        """Take the agent for a run, until :meth:`end_run`.
+
+        Raises:
+            RuntimeError: It is in a run, or an ask or cycle of its last one goes on.
+        """
+        if self._in_run.acquire(blocking=False):
+            if not self._turn.locked():
+                return
+            self._in_run.release()
+        raise RuntimeError(f"agent {self.name} has a run that has not ended")
 
     def end_run(self) -> None:
         """Free the agent for its next run."""

@@ -49,8 +49,8 @@ ANY_PORT = 0  # the system picks one: no other program is to connect
 class _Fails(Agent):
     """Completes a cycle at the start of each run, which fails on what comes on ``failure``."""
 
-    def __init__(self, lg: Logger, platform: Platform, config: DotDict) -> None:
-        super().__init__(lg, platform, config)
+    def __init__(self, lg: Logger, platform: Platform, config: DotDict, **parts: Any) -> None:
+        super().__init__(lg, platform, config, **parts)
         self.failure: Chan[Exception] = Chan(1)
 
     def run(self) -> None:
@@ -66,6 +66,27 @@ class _Factory(AgentFactory):
     def build(self, name: str = "a", **config: Any) -> _Fails:
         """Agent ``name``, not started yet."""
         return self.from_config({"identity": {"name": name}, **config})  # type: ignore[return-value]
+
+
+class _HeldUp(_Fails, ChatAgent):
+    """As ``_Fails``; each ask of it goes on until ``go`` is set."""
+
+    def __init__(self, lg: Logger, platform: Platform, config: DotDict, **parts: Any) -> None:
+        super().__init__(lg, platform, config, **parts)
+        self.asked, self.go = threading.Event(), threading.Event()
+
+    def ask(
+        self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
+    ) -> ChatAnswer:
+        self.asked.set()
+        assert self.go.wait(3 * LIMIT)
+        return ChatAnswer(True, question, session=self.session("s"))
+
+
+class _HeldUpFactory(_Factory):
+    """Builds agents whose asks are held up."""
+
+    agent_class = _HeldUp
 
 
 class _TellsItsModel(ChatAgent):
@@ -179,6 +200,52 @@ class TestSpawn:
         _fail(service, built[0])
 
         assert [agent._started for agent in built] == [False, True]
+        assert entry.restart_count == 1
+
+    def test_one_built_for_each_run_is_back_while_an_ask_of_its_last_run_goes_on(self, service):
+        """That ask is in the agent of its run, not in the new one."""
+        factory = _HeldUpFactory(service.platform)
+        built: list[Any] = []
+
+        def build() -> _Fails:
+            built.append(factory.build())
+            return built[-1]
+
+        service.spawn(build)
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(service.hub.ask, "a", "hello", timeout=LIMIT)
+            try:
+                assert built[0].asked.wait(LIMIT)
+                _fail(service, built[0])
+
+                built[1].go.set()
+                assert service.hub.ask("a", "again", timeout=LIMIT).response == "again"
+            finally:
+                built[0].go.set()
+
+    def test_the_same_one_is_back_once_an_ask_of_its_last_run_has_ended(self, service, monkeypatch):
+        """Its restart waits for that: a refused one would be tried again, and use up another."""
+        agent = _HeldUpFactory(service.platform).build()
+        waits = threading.Event()
+
+        def warn(message: str, **_: Any) -> None:
+            if message.startswith("agent still at work"):
+                waits.set()
+
+        monkeypatch.setattr(service.hub._lg, "warning", warn)
+        entry = service.spawn(agent)
+        with ThreadPoolExecutor(1) as pool:
+            pool.submit(service.hub.ask, "a", "hello", timeout=LIMIT)
+            try:
+                assert agent.asked.wait(LIMIT)
+                agent.failure.send(RuntimeError("asked to"), timeout=LIMIT)
+                assert waits.wait(LIMIT)
+                assert agent.cycle_count == 1
+            finally:
+                agent.go.set()
+
+        _until(lambda: agent.cycle_count == 2)
+        assert service.hub.ask("a", "again", timeout=LIMIT).response == "again"
         assert entry.restart_count == 1
 
     def test_a_function_that_returns_an_agent_at_work_is_refused_and_the_agent_kept(

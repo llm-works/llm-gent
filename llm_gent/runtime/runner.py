@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import threading
 from abc import ABC
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -258,7 +257,7 @@ class ManagedAgentRunner(BaseAgentRunner):
         self._cycles_before = agent.cycle_count  # of its earlier runs
         self._end_reports = agent.on_cycle(self._report)
         self._service = service
-        self._turn = threading.Lock()  # a request and a scheduled cycle take turns
+        self._turn = agent.turn  # a request and a scheduled cycle take turns
         self._schedule_interval = schedule_interval
         self._cycles_failed = False
 
@@ -307,11 +306,6 @@ class ManagedAgentRunner(BaseAgentRunner):
         self._mailbox.close()
         self._activity.close()
         self._on_stopped()
-
-    def wait_idle(self) -> None:
-        """Wait, once the run has ended, until no request or cycle is worked on any more."""
-        with self._turn:  # who gets it later sees the stop, and leaves the agent alone
-            pass
 
     def _report(self, cycles: int) -> None:
         """Tell the hub that the agent has completed a cycle, its ``cycles``-th; waits for nothing.

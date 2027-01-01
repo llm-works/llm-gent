@@ -349,11 +349,9 @@ class BuiltAgentService(BaseAgentService):
         return agent
 
     def _release(self) -> None:
-        """As the base's, then free the agent for its next run, once nothing of this one is in it."""
+        """As the base's, then free the agent for its next run."""
         super()._release()
         if self._agent is not None:
-            if self._runner is not None:
-                self._runner.wait_idle()  # an ask's thread is left running if it outlives the stop
             self._agent.end_run()
             self._agent = None
 
