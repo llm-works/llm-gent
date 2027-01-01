@@ -17,8 +17,7 @@ from appinfra.service import Service, Services, ServiceTask
 
 from ..hub import Hub, HubConfig
 from .dispatch import Dispatcher
-from .protocol.base import Response
-from .protocol.management import SPARE_PLACES
+from .protocol.management import SPARE_PLACES, FailedResponse
 
 
 _SERVER = "web-server"
@@ -153,4 +152,4 @@ class WebService(Service):
     def _fail(self, inbox: Inbox, key: Hashable, request: Any, error: Exception) -> None:
         """Log what a request has failed with; its caller is told no more than that it has."""
         self._lg.error("request failed", extra={"exception": error})
-        inbox.reply(key, Response(id=request.id, success=False, error="Internal server error"))
+        inbox.reply(key, FailedResponse(id=request.id, status=500, error="Internal server error"))

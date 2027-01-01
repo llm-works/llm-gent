@@ -14,13 +14,10 @@ from ..bus import protocol as bus
 from ..hub import AgentEntry, Hub
 from .protocol.base import Request, Response
 from .protocol.management import (
-    AskAgentRequest,
-    FeedbackAgentRequest,
-    FeedbackAgentResponse,
+    FailedResponse,
+    ForwardRequest,
     GetAgentRequest,
     GetAgentResponse,
-    GetInsightsRequest,
-    GetInsightsResponse,
     ListAgentsRequest,
     ListAgentsResponse,
     MgmtHealthRequest,
@@ -42,30 +39,35 @@ class Dispatcher:
         self._hub = hub
         self._timeout = timeout
 
-    def replies(self, request: Request | AskAgentRequest) -> Generator[Response | bus.Response]:
-        """The reply to ``request``: an ask's chunk by chunk, as the agent sends it, else one.
+    def replies(self, request: Request | ForwardRequest) -> Generator[Response | bus.Response]:
+        """The reply to ``request``: an agent's chunk by chunk, as it sends it, else the one.
 
         A failure to get it, such as an unknown agent, is its last chunk.
 
         Raises:
             StoppedError: The caller's task was stopped meanwhile.
         """
-        if isinstance(request, AskAgentRequest):
-            yield from self._ask(request)
+        if isinstance(request, ForwardRequest):
+            yield from self._forward(request)
         else:
             yield self._reply(request)
 
-    def _ask(self, request: AskAgentRequest) -> Generator[bus.Response]:
-        """The agent's reply to the ask that ``request`` carries."""
+    def _forward(self, request: ForwardRequest) -> Generator[Response | bus.Response]:
+        """The agent's reply to the request that ``request`` carries, if it answers over HTTP."""
         name = request.agent_name
+        entry = self._hub.registry.get(name)
+        if entry is not None and not entry.http:
+            error = f"agent {name} does not answer over HTTP: it has no HTTPTrait"
+            yield FailedResponse(id=request.id, status=404, error=error)
+            return
         try:
-            yield from self._hub.forward(name, request.ask, self._timeout)
+            yield from self._hub.forward(name, request.request, self._timeout)
         except StoppedError:
             raise
         except KeyError:
-            yield bus.AskResponse(id=request.id, success=False, error=_not_found(name))
+            yield _not_found(request.id, name)
         except Exception as e:
-            yield bus.AskResponse(id=request.id, success=False, error=str(e))
+            yield bus.Response(id=request.id, success=False, error=str(e))
 
     def _reply(self, request: Request) -> Response:
         """The one response to any other request."""
@@ -84,11 +86,6 @@ class Dispatcher:
                 return StartAgentResponse(id=request.id, success=False, error=error)
             case StopAgentRequest():
                 return self._stop_agent(request)
-            case FeedbackAgentRequest():
-                return self._feedback(request)
-            case GetInsightsRequest():
-                insights = self._hub.get_insights(request.agent_name, limit=request.limit)
-                return GetInsightsResponse(id=request.id, insights=insights)
         error = f"Unknown message type: {request.message_type}"
         return Response(id=request.id, success=False, error=error)
 
@@ -96,8 +93,7 @@ class Dispatcher:
         """What the hub knows of one agent."""
         entry = self._hub.registry.get(request.agent_name)
         if entry is None:
-            error = _not_found(request.agent_name)
-            return GetAgentResponse(id=request.id, success=False, error=error)
+            return _not_found(request.id, request.agent_name)
         return GetAgentResponse(id=request.id, **_info(entry))
 
     def _stop_agent(self, request: StopAgentRequest) -> Response:
@@ -106,26 +102,13 @@ class Dispatcher:
         try:
             self._hub.stop_agent(name)
         except KeyError:
-            return StopAgentResponse(id=request.id, success=False, error=_not_found(name))
+            return _not_found(request.id, name)
         return StopAgentResponse(id=request.id, name=name, status="stopped")
 
-    def _feedback(self, request: FeedbackAgentRequest) -> Response:
-        """Pass feedback on to an agent; answered once it has taken it."""
-        name = request.agent_name
-        try:
-            self._hub.feedback(name, request.message, timeout=self._timeout)
-        except StoppedError:
-            raise
-        except KeyError:
-            return FeedbackAgentResponse(id=request.id, success=False, error=_not_found(name))
-        except Exception as e:
-            return FeedbackAgentResponse(id=request.id, success=False, error=str(e))
-        return FeedbackAgentResponse(id=request.id)
 
-
-def _not_found(name: str) -> str:
-    """The error for an agent that the hub does not know."""
-    return f"Agent not found: {name}"
+def _not_found(request_id: str, name: str) -> FailedResponse:
+    """The response for an agent that the hub does not know."""
+    return FailedResponse(id=request_id, status=404, error=f"Agent not found: {name}")
 
 
 def _info(entry: AgentEntry) -> dict[str, Any]:

@@ -53,7 +53,7 @@ from llm_gent.bus.transport import (
     ZMQWorkerBus,
 )
 from llm_gent.core.agent import Answer, AskStep, ChatAnswer, ExecutionResult, OnAskStep
-from llm_gent.core.traits import BusTrait
+from llm_gent.core.traits import BusTrait, HTTPBinding, HTTPCall, HTTPError
 from llm_gent.hub import AgentHealth, AgentType, Hub
 from llm_gent.platform import Factory as PlatformFactory
 from llm_gent.runtime import AgentHandler, AgentRunner
@@ -177,10 +177,16 @@ def _agent_config(execution: str) -> DotDict:
 
 
 def _echo_config(name: str, execution: str) -> DotDict:
-    """The config of an :class:`_Echo` agent."""
-    return DotDict(
-        {"identity": {"name": name}, "execution": execution, "module": __name__, "echo": True}
-    )
+    """The config of an :class:`_Echo` agent, which answers over HTTP too."""
+    section = {"identity": {"name": name}, "execution": execution, "http": {}}
+    return DotDict(section | {"module": __name__, "echo": True})
+
+
+def _echo_note(call: HTTPCall) -> Any:
+    """An HTTP route: answers with what it is called with, and refuses a note "taken"."""
+    if call.body == "taken":
+        raise HTTPError(409, "there is one")
+    return {"args": call.args, "body": call.body}
 
 
 class _Echo(ChatAgent):
@@ -191,6 +197,10 @@ class _Echo(ChatAgent):
 
     release = threading.Event()
     questions: ClassVar[list[str]] = []
+
+    def define_routes(self, http: HTTPBinding) -> None:
+        super().define_routes(http)
+        http.route("PUT", "/notes/{day}", _echo_note)
 
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
@@ -572,7 +582,9 @@ def test_a_run_of_an_agent_the_hub_does_not_have_is_refused(hub):
     client = HandMailbox().client()
 
     with pytest.raises(RuntimeError, match="agent ghost is not one of the hub's"):
-        hub._runs.chan.call(lambda reply: RunStarted("ghost", client, Chan(None), reply), 10.0)
+        hub._runs.chan.call(
+            lambda reply: RunStarted("ghost", client, Chan(None), False, reply), 10.0
+        )
 
 
 class TestAKilledAgent:

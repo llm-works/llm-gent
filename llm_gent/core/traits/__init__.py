@@ -12,7 +12,9 @@ from .builtin import (
     CostTrait,
     Directive,
     DirectiveTrait,
-    HTTPConfig,
+    HTTPBinding,
+    HTTPCall,
+    HTTPError,
     HTTPTrait,
     ManifestNotFoundError,
     MemoryBinding,
@@ -88,7 +90,9 @@ __all__ = [
     "DirectiveTrait",
     "MethodTrait",
     # HTTP
-    "HTTPConfig",
+    "HTTPBinding",
+    "HTTPCall",
+    "HTTPError",
     "HTTPTrait",
     # Memory
     "MemoryBinding",

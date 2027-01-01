@@ -6,7 +6,7 @@
 from .bus import BusBinding, BusTrait
 from .cost import CostTrait
 from .directive import Directive, DirectiveTrait, MethodTrait
-from .http import HTTPConfig, HTTPTrait
+from .http import HTTPBinding, HTTPCall, HTTPError, HTTPTrait
 from .memory import MemoryBinding, MemoryConfig, MemoryTrait
 from .rating import RatingBinding, RatingConfig, RatingTrait
 from .saia import SAIAConfig, SAIATrait
@@ -25,7 +25,9 @@ __all__ = [
     "DirectiveTrait",
     "MethodTrait",
     # HTTP
-    "HTTPConfig",
+    "HTTPBinding",
+    "HTTPCall",
+    "HTTPError",
     "HTTPTrait",
     # Memory
     "MemoryBinding",

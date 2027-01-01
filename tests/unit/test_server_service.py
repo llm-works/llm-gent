@@ -10,12 +10,12 @@ from appinfra.app.fastapi import ApiConfig
 from appinfra.runtime import StoppedError
 
 from llm_gent.bus.protocol import AskProgress, AskRequest, AskResponse
+from llm_gent.bus.protocol import Response as BusResponse
 from llm_gent.hub import HubConfig
-from llm_gent.server.protocol.base import Response
 from llm_gent.server.protocol.management import (
-    AskAgentRequest,
-    FeedbackAgentRequest,
-    FeedbackAgentResponse,
+    FailedResponse,
+    ForwardRequest,
+    GetAgentRequest,
     MgmtHealthRequest,
     StopAgentRequest,
     StopAgentResponse,
@@ -26,6 +26,9 @@ from llm_gent.server.service import WebService
 pytestmark = pytest.mark.unit
 
 RESPONSE_TIMEOUT = 45.0
+
+NOT_FOUND = FailedResponse(id="r-1", status=404, error="Agent not found: a")
+FAILED = FailedResponse(id="r-1", status=500, error="Internal server error")
 
 
 @pytest.fixture
@@ -62,11 +65,14 @@ def _told(inbox: MagicMock) -> str:
     return str(error)
 
 
-def _ask() -> AskAgentRequest:
-    return AskAgentRequest(agent_name="a", ask=AskRequest(id="r-1", question="q", stream=True))
+def _ask() -> ForwardRequest:
+    ask = AskRequest(id="r-1", question="q", stream=True)
+    return ForwardRequest(agent_name="a", request=ask)
 
 
-class TestAsk:
+class TestToAnAgent:
+    """An ask, feedback and a request for a route of the agent's own all go the same way."""
+
     def test_every_chunk_of_the_agents_reply_goes_to_the_caller(self, web, hub):
         """The hub waits for each no longer than the server's caller does."""
         reply = [
@@ -77,7 +83,16 @@ class TestAsk:
         req = _ask()
 
         assert _answer(web, req) == reply
-        hub.forward.assert_called_once_with("a", req.ask, RESPONSE_TIMEOUT)
+        hub.forward.assert_called_once_with("a", req.request, RESPONSE_TIMEOUT)
+
+    def test_one_that_does_not_answer_over_http_is_not_asked(self, web, hub):
+        hub.registry.get.return_value.http = False
+
+        [reply] = _answer(web, _ask())
+
+        assert (reply.id, reply.status) == ("r-1", 404)
+        assert reply.error == "agent a does not answer over HTTP: it has no HTTPTrait"
+        hub.forward.assert_not_called()
 
     def test_a_caller_that_leaves_ends_the_agents_reply(self, web, hub):
         """The bus is told, as the reply is closed: nothing reads its further chunks."""
@@ -96,11 +111,10 @@ class TestAsk:
         closed.assert_called_once_with()
 
     def test_an_unknown_agent_is_not_found(self, web, hub):
+        hub.registry.get.return_value = None
         hub.forward.side_effect = KeyError("Agent not found: a")
 
-        [reply] = _answer(web, _ask())
-
-        assert (reply.id, reply.success, reply.error) == ("r-1", False, "Agent not found: a")
+        assert _answer(web, _ask()) == [NOT_FOUND]
 
     def test_a_failure_while_the_agent_replies_is_its_last_chunk(self, web, hub):
         def failing():
@@ -111,15 +125,16 @@ class TestAsk:
 
         replies = _answer(web, _ask())
 
-        assert replies[-1] == AskResponse(id="r-1", success=False, error="no reply")
+        assert replies[-1] == BusResponse(id="r-1", success=False, error="no reply")
 
 
 class TestOtherRequests:
-    def test_feedback_waits_no_longer_for_the_agent_than_its_caller_does(self, web, hub):
-        request = FeedbackAgentRequest(id="r-1", agent_name="a", message="ok")
+    @pytest.mark.parametrize("request_", [GetAgentRequest, StopAgentRequest])
+    def test_an_unknown_agent_is_not_found(self, web, hub, request_):
+        hub.registry.get.return_value = None
+        hub.stop_agent.side_effect = KeyError("a")
 
-        assert _answer(web, request) == [FeedbackAgentResponse(id="r-1")]
-        hub.feedback.assert_called_once_with("a", "ok", timeout=RESPONSE_TIMEOUT)
+        assert _answer(web, request_(id="r-1", agent_name="a")) == [NOT_FOUND]
 
     def test_a_stop_is_answered_once_the_agent_has_ended(self, web, hub):
         request = StopAgentRequest(id="r-1", agent_name="a")
@@ -133,20 +148,16 @@ class TestOtherRequests:
 
         web._answer(inbox, "key", StopAgentRequest(id="r-1", agent_name="a"))
 
-        reply = Response(id="r-1", success=False, error="Internal server error")
-        inbox.reply.assert_called_once_with("key", reply)
+        inbox.reply.assert_called_once_with("key", FAILED)
         assert web._lg.error.call_args.kwargs["extra"] == {"exception": failure}
 
 
 class TestTheStop:
-    @pytest.mark.parametrize(
-        "request_", [_ask(), FeedbackAgentRequest(id="r-1", agent_name="a", message="ok")]
-    )
-    def test_who_waits_for_a_request_that_it_ends_is_told(self, web, hub, request_):
-        hub.forward.side_effect = hub.feedback.side_effect = StoppedError("task 7 is stopped")
+    def test_who_waits_for_a_request_that_it_ends_is_told(self, web, hub):
+        hub.forward.side_effect = StoppedError("task 7 is stopped")
         inbox = MagicMock()
 
-        web._answer(inbox, "key", request_)
+        web._answer(inbox, "key", _ask())
 
         assert _told(inbox) == "the server is stopping"
 
@@ -201,8 +212,7 @@ def test_a_request_that_gets_no_thread_fails_alone(web):
 
     web._start(inbox, "key", MgmtHealthRequest(id="r-1"))
 
-    reply = Response(id="r-1", success=False, error="Internal server error")
-    inbox.reply.assert_called_once_with("key", reply)
+    inbox.reply.assert_called_once_with("key", FAILED)
 
 
 class TestTheEndOfTheWebServer:

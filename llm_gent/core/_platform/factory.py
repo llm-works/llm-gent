@@ -19,6 +19,7 @@ from ...bus.client import Link
 from ..role import Role
 from ..tools.factory import Factory as ToolFactory
 from ..traits.builtin.bus import BusTrait
+from ..traits.builtin.http import HTTPTrait
 from ..traits.builtin.memory import MemoryTrait
 from ..traits.builtin.rating import RatingTrait
 from ..traits.builtin.training import TrainingConfig, TrainingTrait
@@ -45,7 +46,8 @@ class Factory:
     with memory configured, the shared :class:`MemoryTrait`, whose memory
     schema is prepared here, and the :class:`RatingTrait` over it and the
     router. With :meth:`with_bus`, it holds the :class:`BusTrait` of the program's bus.
-    Each agent binds the scoped ones it uses (memory, rating, bus) and holds
+    It always holds the :class:`HTTPTrait`, for agents that answer over HTTP.
+    Each agent binds the scoped ones it uses (memory, rating, bus, HTTP) and holds
     its own binding of each; training it reaches directly.
 
     Example:
@@ -138,8 +140,9 @@ class Factory:
         return router
 
     def _traits(self, router: ChatClient, memory: MemoryTrait | None) -> TraitRegistry:
-        """The traits a platform has only with memory, or with a bus."""
+        """HTTP, and the traits a platform has only with memory, or with a bus."""
         traits = TraitRegistry(self._lg)
+        traits.register(HTTPTrait())
         if memory is not None:
             traits.register(memory)
             traits.register(RatingTrait(self._lg, router, memory))

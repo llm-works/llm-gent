@@ -211,6 +211,8 @@ class TestMessages:
             "ask_response",
             "feedback_request",
             "feedback_response",
+            "http_request",
+            "http_response",
             "shutdown_request",
             "shutdown_response",
             "shutdown_notice",

@@ -580,6 +580,7 @@ class Hub(Asker, Service):
                 AgentType.EXTERNAL,
                 capabilities=req.capabilities,
                 metadata=req.metadata,
+                http=req.http,
             )
         if entry is None:
             error = f"agent name {req.agent_id} is taken"

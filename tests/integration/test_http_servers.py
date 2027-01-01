@@ -1,33 +1,36 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Real requests to the web servers: an agent's own, and the platform's."""
+"""Real requests to a platform's web server, and through it to the agents of its hub."""
 
-import contextlib
 import os
 import signal
 import socket
 from collections.abc import Generator
-from types import SimpleNamespace
+from contextlib import ExitStack, contextmanager
+from typing import Any
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
 from appinfra import DotDict
 from appinfra.app.fastapi import StartError
+from appinfra.log import Logger
 from appinfra.runtime import Runtime
 from appinfra.service import Services
-from fastapi import APIRouter
+from llm_infer.client import ChatResponse, EmbeddingClient, EmbeddingResult
+from llm_infer.client import Factory as LLMClientFactory
 
-from llm_gent import PlatformFactory, RunningPlatform
+from llm_gent import HTTPBinding, PlatformFactory, RunningPlatform
 from llm_gent.bus.transport import ZMQWorkerBus
-from llm_gent.core.traits.builtin.http import HTTPConfig, HTTPTrait
+from llm_gent.core._platform import factory as platform_factory
 from llm_gent.runtime import AgentRunner
 from tests.unit.test_runner import MockHandler
 
-from ._ports import bind_on_a_free_port, serve_on_a_free_port
+from ._ports import bind_on_a_free_port
 from ._web import health, held_ask, served_platform
 from ._zmq import holds, send_until
-from .test_hub import _Echo, _echo_config
+from .test_hub import _Echo, _echo_config, _echo_note
 
 
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
@@ -36,66 +39,15 @@ pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
 LIMIT = 20.0
 
 
-class _Handler:
-    """Completes every query with itself; fails on "fail"."""
-
-    def complete(self, query: str, system_prompt: str | None) -> SimpleNamespace:
-        if query == "fail":
-            raise RuntimeError("no completion")
-        return SimpleNamespace(id="r-1", content=f"about {query}", model="m", tokens_used=3)
-
-
-def _own_routes() -> APIRouter:
-    """Routes an agent brings itself: "/own"."""
-    router = APIRouter()
-    router.add_api_route("/own", lambda: "its own")
-    return router
-
-
-@contextlib.contextmanager
-def _served(agent: SimpleNamespace) -> Generator[httpx.Client]:
-    """A client of the agent's server, which runs meanwhile."""
-
-    def serve(port: int) -> HTTPTrait:
-        trait = HTTPTrait(agent, HTTPConfig(port=port), _Handler())  # type: ignore[arg-type]
-        trait.on_start()
-        return trait
-
-    trait = serve_on_a_free_port(serve)
-    try:
-        with httpx.Client(base_url=trait.url or "", timeout=10.0) as client:
-            yield client
-    finally:
-        trait.on_stop()
-
-
-class TestAnAgentsServer:
-    """``HTTPTrait`` serves the agent it belongs to."""
-
-    @pytest.fixture
-    def http(self, test_logger) -> Generator[httpx.Client]:
-        """A client of the agent's server."""
-        with _served(SimpleNamespace(name="a", lg=test_logger)) as client:
-            yield client
-
-    def test_routes_of_the_agents_own_are_served(self, test_logger):
-        agent = SimpleNamespace(name="a", lg=test_logger, create_routes=_own_routes)
-
-        with _served(agent) as client:
-            assert client.get("/own").json() == "its own"
-
-    def test_its_health_names_the_agent(self, http):
-        assert http.get("/v1/health").json()["agent_name"] == "a"
-
-    def test_a_completion_is_the_handlers(self, http):
-        response = http.post("/v1/complete", json={"id": "1", "query": "cats"})
-
-        assert response.json()["content"] == "about cats"
-
-    def test_a_failed_completion_is_a_server_error(self, http):
-        response = http.post("/v1/complete", json={"id": "1", "query": "fail"})
-
-        assert (response.status_code, response.json()["detail"]) == (500, "no completion")
+@contextmanager
+def _join(lg: Logger, url: str, name: str, http: HTTPBinding | None) -> Generator[None]:
+    """An agent ``name`` of another program, which knows no more of the platform than its URL."""
+    with Runtime(lg) as rt:
+        services = Services.start(rt)
+        bus = ZMQWorkerBus.discover(lg, url)
+        services.spawn(bus)
+        services.spawn(AgentRunner(lg, MockHandler(), name, bus, http=http)).wait_ready()
+        yield
 
 
 class TestThePlatforms:
@@ -179,18 +131,102 @@ class TestThePlatforms:
             assert "event: answer" in reply
             platform.wait()
 
-    def test_an_agent_of_another_program_joins_with_no_more_than_its_url(
-        self, platform, http, test_logger
-    ):
-        with Runtime(test_logger) as rt:
-            services = Services.start(rt)
-            bus = ZMQWorkerBus.discover(test_logger, str(http.base_url))
-            services.spawn(bus)
-            services.spawn(AgentRunner(test_logger, MockHandler(), "other", bus)).wait_ready()
-
+    def test_an_agent_of_another_program_is_asked_too(self, http, test_logger):
+        with _join(test_logger, str(http.base_url), "other", HTTPBinding(test_logger)):
             response = http.post("/agents/other/ask", json={"question": "hi"})
 
         assert response.json()["response"] == "test answer"
+
+    @pytest.mark.parametrize("place", ["thread", "process", "another program"])
+    def test_an_agents_own_route_is_called_where_the_agent_is(
+        self, platform, http, test_logger, place
+    ):
+        with ExitStack() as stack:
+            if place == "another program":
+                routes = HTTPBinding(test_logger)
+                routes.route("PUT", "/notes/{day}", _echo_note)
+                stack.enter_context(_join(test_logger, str(http.base_url), "b", routes))
+            else:
+                platform.hub.start_agent("b", _echo_config("b", place))
+
+            noted = http.put("/agents/b/notes/may%201?draft=1", json={"text": "hi"})
+            refused = http.put("/agents/b/notes/monday", json="taken")
+            unknown = http.get("/agents/b/notes/monday")
+
+        called_with = {"args": {"draft": "1", "day": "may 1"}, "body": {"text": "hi"}}
+        assert (noted.status_code, noted.json()) == (200, called_with)
+        assert (refused.status_code, refused.json()) == (409, {"detail": "there is one"})
+        detail = "the agent has no route GET /notes/monday"
+        assert (unknown.status_code, unknown.json()) == (404, {"detail": detail})
+
+    @pytest.mark.parametrize("place", ["the hub's program", "another program"])
+    def test_one_without_the_trait_is_only_listed_and_stopped(
+        self, platform, http, test_logger, place
+    ):
+        with ExitStack() as stack:
+            if place == "another program":
+                stack.enter_context(_join(test_logger, str(http.base_url), "b", None))
+            else:
+                platform.hub.start_agent("b", DotDict(_echo_config("b", "thread") | {"http": None}))
+
+            answers = [
+                http.post("/agents/b/ask", json={"question": "hello"}),
+                http.post("/agents/b/ask/stream", json={"question": "hello"}),
+                http.post("/agents/b/feedback", json={"message": "well done"}),
+                http.put("/agents/b/notes/monday", json="hi"),
+            ]
+            assert {(a.status_code, a.json()["detail"]) for a in answers} == {
+                (404, "agent b does not answer over HTTP: it has no HTTPTrait")
+            }
+            assert http.get("/agents/b").json()["status"] == "healthy"
+            assert http.post("/agents/b/stop").json()["status"] == "stopped"
+
+
+@pytest.fixture
+def default_agent(
+    test_logger, pg_isolated, pg_test_config, pg_test_schema, monkeypatch
+) -> Generator[httpx.Client]:
+    """A client of a default agent, its model scripted, with a memory in which all is alike."""
+    alike = EmbeddingResult([1.0, 0.0, 0.0], "m", 3, None)
+    embedder = MagicMock(spec=EmbeddingClient, model="m", **{"embed.return_value": alike})
+    monkeypatch.setattr(platform_factory, "_embedder", lambda *_: embedder)
+    llm = LLMClientFactory(test_logger).scripted(lambda _request: ChatResponse(content="Hello!"))
+    memory = {"db": dict(pg_test_config), "schema": {"name": pg_test_schema}}
+    with served_platform(test_logger, llm, memory) as (platform, url):
+        config = {"identity": {"name": "d"}, "execution": "thread", "http": {}}
+        tools = {"remember": {}, "recall": {}}  # they give it a memory
+        platform.hub.start_agent("d", DotDict(config | {"tools": tools}))
+        with httpx.Client(base_url=f"{url}/agents/d", timeout=LIMIT) as client:
+            yield client
+
+
+def test_every_route_of_the_default_agent_answers(default_agent):
+    """Its memory keeps what it is told, and a completion can be given feedback on."""
+
+    def call(method: str, path: str, **given: Any) -> Any:
+        response = default_agent.request(method, path, **given)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    completed = call("POST", "/v1/complete", json={"query": "Hi"})
+    assert completed["content"] == "Hello!"
+    feedback = {"response_id": completed["response_id"], "signal": "positive"}
+    assert call("POST", "/v1/feedback", json=feedback) == {"success": True}
+
+    fact_id = call("POST", "/v1/remember", json={"fact": "Likes tea", "category": "taste"})[
+        "fact_id"
+    ]
+    [found] = call("POST", "/v1/recall", json={"query": "drinks"})["facts"]
+    assert found == {
+        "fact_id": fact_id,
+        "content": "Likes tea",
+        "category": "taste",
+        "similarity": 1.0,
+    }
+    assert call("DELETE", f"/v1/facts/{fact_id}") == {"success": True}
+    assert call("POST", "/v1/recall", json={"query": "drinks"}) == {"facts": []}
+
+    assert call("GET", "/insights", params={"limit": 3}) == {"insights": []}
 
 
 def test_past_the_limit_of_requests_under_way_no_agent_is_asked(test_logger):

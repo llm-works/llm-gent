@@ -12,6 +12,7 @@ import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -38,6 +39,33 @@ def _serving(config: Path, log: Path) -> Iterator[subprocess.Popen[bytes]]:
             process.kill()
 
 
+def _agents() -> dict[str, Any]:
+    """The agents served: on a thread, in a process, and one that does not answer over HTTP."""
+    task = {"description": "Answer questions."}
+    given = {
+        "a": {"execution": "thread", "http": {}},
+        "b": {"execution": "process", "http": {}},
+        "closed": {"execution": "thread"},
+    }
+    return {
+        name: {"identity": {"name": name}, "task": task, **more} for name, more in given.items()
+    }
+
+
+def _use(http: httpx.Client) -> None:
+    """Have each agent asked what takes no model, then one of them stopped."""
+    for name in ("a", "b"):
+        assert http.post(f"/agents/{name}/feedback", json={"message": "ok"}).is_success
+        assert http.get(f"/agents/{name}/insights").json() == {"insights": []}
+    assert http.post("/agents/closed/feedback", json={"message": "ok"}).status_code == 404
+
+    assert http.post("/agents/a/stop").json()["status"] == "stopped"
+
+    assert http.get("/agents/a/insights").status_code == 404
+    left = {agent["name"]: agent["status"] for agent in http.get("/agents").json()["agents"]}
+    assert left == {"b": "healthy", "closed": "healthy"}
+
+
 def test_it_serves_until_a_sigterm_which_ends_it_cleanly(tmp_path: Path) -> None:
     config, log = tmp_path / "serve.yaml", tmp_path / "serve.log"
 
@@ -47,7 +75,7 @@ def test_it_serves_until_a_sigterm_which_ends_it_cleanly(tmp_path: Path) -> None
             "server": {"host": "127.0.0.1", "port": web},
             "hub": {"router_port": bus, "shutdown_grace_secs": 0},
             "llm": {},
-            "agents": {},
+            "agents": _agents(),
         }
         config.write_text(json.dumps(settings))  # which is YAML too
         url = f"http://127.0.0.1:{web}"
@@ -57,12 +85,14 @@ def test_it_serves_until_a_sigterm_which_ends_it_cleanly(tmp_path: Path) -> None
                 if process.poll() is not None:  # one of its ports may have been taken meanwhile
                     raise StartError(log.read_text())
                 try:
-                    return http.get("/health").json() == {"status": "ok", "agent_count": 0}
+                    agents = http.get("/agents").json()["agents"]
                 except httpx.TransportError:
                     return False
+                return [agent["status"] for agent in agents] == ["healthy"] * 3
 
             send_until(lambda: None, holds(serves), timeout=LIMIT)
             assert http.get("/bus/config").json()["router_port"] == bus
+            _use(http)
 
             process.send_signal(signal.SIGTERM)
 

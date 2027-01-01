@@ -11,6 +11,7 @@ import pytest
 import yaml
 
 from llm_gent.agents.default import Factory
+from llm_gent.core.traits.builtin.http import HTTPTrait
 from llm_gent.core.traits.builtin.saia import SAIATrait
 from llm_gent.server.config import AgentServerConfig
 from tests.helpers import make_platform
@@ -41,8 +42,8 @@ def test_agents_are_shipped():
 
 
 @pytest.mark.parametrize("path", SHIPPED, ids=lambda p: p.stem)
-def test_shipped_agent_builds(path):
-    assert _build(path, CODEBASE) is not None
+def test_shipped_agent_builds_and_answers_over_http(path):
+    assert _build(path, CODEBASE).has(HTTPTrait)
 
 
 @pytest.mark.parametrize("path", SHIPPED, ids=lambda p: p.stem)

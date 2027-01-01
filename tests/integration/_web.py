@@ -5,12 +5,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from typing import Any, TypeVar
 
 import httpx
 from appinfra.log import Logger
+from llm_infer.client import ChatClient
 
 from llm_gent import PlatformFactory, RunningPlatform
 
@@ -59,12 +60,18 @@ def on_free_ports(start: Callable[[dict[str, Any], dict[str, Any]], T]) -> T:
 
 
 @contextmanager
-def served_platform(lg: Logger, **http: Any) -> Iterator[tuple[RunningPlatform, str]]:
+def served_platform(
+    lg: Logger,
+    llm: ChatClient | None = None,
+    memory: Mapping[str, Any] | None = None,
+    **http: Any,
+) -> Iterator[tuple[RunningPlatform, str]]:
     """A platform that runs, and the URL it is served at; ``http`` has more of its web settings."""
+    factory = PlatformFactory(lg) if llm is None else PlatformFactory(lg).with_llm(llm)
     with ExitStack() as stack:
 
         def start(web: dict[str, Any], hub: dict[str, Any]) -> tuple[RunningPlatform, str]:
-            platform = PlatformFactory(lg).create({"hub": hub, "http": web | http})
+            platform = factory.create({"hub": hub, "http": web | http, "memory": memory})
             return stack.enter_context(platform), f"http://127.0.0.1:{web['port']}"
 
         yield on_free_ports(start)

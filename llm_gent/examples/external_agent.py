@@ -15,6 +15,9 @@ one bus and each agent's runner are appinfra services on its own Services. A
 runner is ready once registered with the hub; it dispatches requests to
 EchoHandler, and unregisters once stopped, on Ctrl+C, SIGTERM or the hub's
 shutdown notice. A hub that crashes sends none: the runner then runs on.
+
+It answers over HTTP too, at the address of ``llm-gent serve``: questions at
+/agents/external-dummy/ask, and at a route of its own, /agents/external-dummy/echo.
 """
 
 import sys
@@ -32,6 +35,7 @@ from appinfra.service import Services
 
 from llm_gent.bus.transport import WorkerBusConfig, ZMQWorkerBus
 from llm_gent.core.agent import Answer, OnAskStep
+from llm_gent.core.traits import HTTPBinding
 from llm_gent.runtime import AgentRunner
 
 
@@ -60,8 +64,10 @@ def run(lg: Logger, bus_config: WorkerBusConfig) -> None:
         services = Services.start(rt)
         bus = ZMQWorkerBus(lg, bus_config)  # one, however many agents the program has
         services.spawn(bus)
+        http = HTTPBinding(lg)  # with it, the hub's web server passes requests on to the agent
+        http.route("POST", "/echo", lambda call: call.body)
         runner = AgentRunner(
-            lg, EchoHandler(), "external-dummy", bus, capabilities=["echo", "demo"]
+            lg, EchoHandler(), "external-dummy", bus, capabilities=["echo", "demo"], http=http
         )
         task = services.spawn(runner)
         task.wait_ready()  # registered with the hub

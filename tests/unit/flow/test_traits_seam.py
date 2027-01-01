@@ -61,14 +61,12 @@ def _flow() -> Flow:
 class TestTraits:
     """``ctx.traits`` is the run's platform's registry."""
 
-    async def test_without_memory_only_the_shared_training_trait(self) -> None:
-        from llm_gent.core.traits.builtin.training import TrainingTrait
-
+    async def test_without_memory_only_http_and_the_shared_training_trait(self) -> None:
         @verb(role=ROLE_A)
         async def peek(ctx: Any) -> Any:
-            return ctx.traits.count(), ctx.traits.get(TrainingTrait) is not None
+            return [trait.trait_name for trait in ctx.traits.all()]
 
-        assert await _runner().start(_flow().call(peek)) == (1, True)
+        assert await _runner().start(_flow().call(peek)) == ["http", "training"]
 
     async def test_a_verb_reads_and_uses_a_registered_trait(self) -> None:
         memory = _MemoryStub(agent=object())

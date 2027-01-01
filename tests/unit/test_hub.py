@@ -104,6 +104,12 @@ class TestHubRequestHandling:
 
         assert len(_notices(hub)) == 1
 
+    @pytest.mark.parametrize("http", [True, False])
+    def test_an_agent_says_whether_it_answers_over_http(self, hub, http):
+        hub._handle_bus_request(RegisterRequest(agent_id="worker-1", http=http), "id1")
+
+        assert hub.registry.get("worker-1").http is http
+
     def test_no_other_program_gets_an_injected_agents_name(self, hub):
         """Nor while its start or its stop is under way, and it has no entry."""
         hub._injected["agent-1"] = object()
@@ -413,7 +419,7 @@ class TestHubAskOfItsOwnAgent:
         """The run of agent-1, as the hub asks it."""
         run = MagicMock()
         hub.registry.register("agent-1", AgentType.INJECTED)
-        assert hub.registry.run_started("agent-1", run, activity)
+        assert hub.registry.run_started("agent-1", run, activity, http=False)
         return run
 
     def test_ask_goes_to_its_run(self, hub, run):
@@ -1051,7 +1057,7 @@ class TestHubStopAgent:
         """Also if the hub has not seen its run end: a thread may run on past its stop."""
         entry, run = hub.registry.register("agent-1", AgentType.INJECTED), MagicMock()
         hub._injected["agent-1"] = object()
-        assert hub.registry.run_started("agent-1", run, Chan(None))
+        assert hub.registry.run_started("agent-1", run, Chan(None), http=False)
 
         hub.stop_agent("agent-1")
 

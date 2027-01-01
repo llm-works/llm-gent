@@ -148,6 +148,13 @@ class AgentConfig(BaseModel):
     for it. The section has no settings yet: ``bus: {}``. Any other agent, and one with a
     ``traits.required``, lists ``bus`` there. Without either only the hub can ask the agent."""
 
+    http: dict[str, Any] | None = None
+    """A prompt agent answers over HTTP, under ``/agents/{name}`` at the server's address.
+
+    The section has no settings: ``http: {}``. Any other agent, and one with a
+    ``traits.required``, lists ``http`` there. Without either it can only be listed and stopped
+    there."""
+
     events: dict[str, EventHandlerConfig] = {}
     """Event handlers keyed by event name (schedule, question)."""
 
@@ -186,9 +193,11 @@ class AgentConfig(BaseModel):
             config["events"] = {name: handler.model_dump() for name, handler in self.events.items()}
 
     def _add_optional_fields(self, config: DotDict) -> None:
-        """Add bus, directive, method, tools and schedule when set."""
+        """Add bus, http, directive, method, tools and schedule when set."""
         if self.bus is not None:
             config["bus"] = self.bus
+        if self.http is not None:
+            config["http"] = self.http
         if self.directive is not None:
             config["directive"] = (
                 self.directive if isinstance(self.directive, str) else self.directive.model_dump()

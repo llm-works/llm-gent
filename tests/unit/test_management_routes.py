@@ -9,7 +9,7 @@ Requests go through httpx's ASGI transport on the test's own event loop: every h
 
 from collections.abc import AsyncIterator
 from typing import ClassVar
-from unittest.mock import DEFAULT, AsyncMock, MagicMock
+from unittest.mock import DEFAULT, AsyncMock
 
 import httpx
 import pytest
@@ -17,15 +17,20 @@ from appinfra.app.fastapi.runtime.ipc import IPCChannel
 from appinfra.runtime import BacklogError, StoppedError
 from fastapi import FastAPI
 
-from llm_gent.bus.protocol import AskProgress, AskResponse
-from llm_gent.core.agent import Identity, SessionConfig, Sessions
-from llm_gent.core.errors import SessionNotFoundError
+from llm_gent.bus.protocol import (
+    AskProgress,
+    AskResponse,
+    FeedbackRequest,
+    FeedbackResponse,
+    HTTPRequest,
+    HTTPResponse,
+)
+from llm_gent.core.traits.builtin.http import METHODS, PLATFORM_ROUTES
 from llm_gent.server.management import create_management_routes
 from llm_gent.server.protocol.management import (
     SPARE_PLACES,
-    FeedbackAgentResponse,
+    FailedResponse,
     GetAgentResponse,
-    GetInsightsResponse,
     ListAgentsResponse,
     MgmtHealthResponse,
     StartAgentResponse,
@@ -35,18 +40,12 @@ from llm_gent.server.protocol.management import (
 
 pytestmark = pytest.mark.unit
 
+NOT_FOUND = FailedResponse(id="1", status=404, error="Agent not found: nonexistent")
+
 
 def _client(app: FastAPI) -> httpx.AsyncClient:
     """An HTTP client calling ``app`` in-process."""
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
-
-
-def _session_rejection(session: str) -> str:
-    """The error an agent raises for ``session``, as it travels back to the gateway."""
-    sessions = Sessions(MagicMock(), Identity("test"), SessionConfig(), None)
-    with pytest.raises(SessionNotFoundError) as rejected, sessions.use(session):
-        pass
-    return str(rejected.value)
 
 
 def _submit_contract(request, timeout=None):
@@ -174,9 +173,7 @@ class TestGetAgentRoute:
 
     async def test_get_nonexistent_agent(self, client, mock_ipc_channel):
         """Get returns 404 for nonexistent agent."""
-        mock_ipc_channel.submit.return_value = GetAgentResponse(
-            id="1", success=False, error="Agent not found: nonexistent"
-        )
+        mock_ipc_channel.submit.return_value = NOT_FOUND
 
         response = await client.get("/agents/nonexistent")
 
@@ -205,9 +202,7 @@ class TestStartAgentRoute:
 
     async def test_start_nonexistent(self, client, mock_ipc_channel):
         """Start returns 404 for nonexistent agent."""
-        mock_ipc_channel.submit.return_value = StartAgentResponse(
-            id="1", success=False, error="Agent not found: nonexistent"
-        )
+        mock_ipc_channel.submit.return_value = NOT_FOUND
 
         response = await client.post("/agents/nonexistent/start")
 
@@ -246,9 +241,7 @@ class TestStopAgentRoute:
 
     async def test_stop_nonexistent(self, client, mock_ipc_channel):
         """Stop returns 404 for nonexistent agent."""
-        mock_ipc_channel.submit.return_value = StopAgentResponse(
-            id="1", success=False, error="Agent not found: nonexistent"
-        )
+        mock_ipc_channel.submit.return_value = NOT_FOUND
 
         response = await client.post("/agents/nonexistent/stop")
 
@@ -279,12 +272,9 @@ class TestAskAgentRoute:
 
         assert response.json()["session"] == "s-1"
         sent = mock_ipc_channel.submit.call_args[0][0]
-        assert (sent.agent_name, sent.id) == ("test", sent.ask.id)
-        assert (sent.ask.session, sent.ask.kwargs, sent.ask.stream) == (
-            "s-1",
-            {"job": "j-1"},
-            False,
-        )
+        ask = sent.request
+        assert (sent.agent_name, sent.id) == ("test", ask.id)
+        assert (ask.session, ask.kwargs, ask.stream) == ("s-1", {"job": "j-1"}, False)
 
     async def test_ask_of_an_agent_without_chat_is_a_client_error(self, client, mock_ipc_channel):
         mock_ipc_channel.submit.return_value = AskResponse(
@@ -305,23 +295,28 @@ class TestAskAgentRoute:
 
         assert response.status_code == 400
 
-    @pytest.mark.parametrize("session", ["not found", "internal server error"])
-    async def test_a_rejected_session_is_a_client_error_whatever_it_says(
-        self, client, mock_ipc_channel, session
+    @pytest.mark.parametrize("error", ["model not found", "the model: internal server error"])
+    async def test_an_agents_error_is_passed_on_whatever_it_says(
+        self, client, mock_ipc_channel, error
     ):
-        """The session's own text does not pick the status: no 404, no 500."""
-        rejection = _session_rejection(session)
-        mock_ipc_channel.submit.return_value = AskResponse(id="1", success=False, error=rejection)
+        """Its text does not pick the status: no 404 for an agent that is there, no 500."""
+        mock_ipc_channel.submit.return_value = AskResponse(id="1", success=False, error=error)
 
-        response = await client.post("/agents/test/ask", json={"question": "q", "session": session})
+        response = await client.post("/agents/test/ask", json={"question": "q"})
 
-        assert response.status_code == 400
+        assert (response.status_code, response.json()) == (400, {"detail": error})
+
+    async def test_a_failure_of_the_server_is_no_agents(self, client, mock_ipc_channel):
+        failed = FailedResponse(id="1", status=500, error="Internal server error")
+        mock_ipc_channel.submit.return_value = failed
+
+        response = await client.post("/agents/test/ask", json={"question": "q"})
+
+        assert response.status_code == 500
 
     async def test_ask_nonexistent(self, client, mock_ipc_channel):
         """Ask returns 404 for nonexistent agent."""
-        mock_ipc_channel.submit.return_value = AskResponse(
-            id="1", success=False, error="Agent not found: nonexistent"
-        )
+        mock_ipc_channel.submit.return_value = NOT_FOUND
 
         response = await client.post("/agents/nonexistent/ask", json={"question": "test"})
 
@@ -371,12 +366,10 @@ class TestAskStreamRoute:
             'event: step\ndata: {"name": "model_call", "data": {"iteration": 1}}\n\n'
             'event: answer\ndata: {"response": "hello", "session": "s-1"}\n\n'
         )
-        assert sent[0].ask.stream is True
+        assert sent[0].request.stream is True
 
     async def test_a_failure_before_any_step_is_an_http_error(self, client, mock_ipc_channel):
-        mock_ipc_channel.stream, _ = _stream(
-            AskResponse(id="", success=False, error="Agent not found: ghost")
-        )
+        mock_ipc_channel.stream, _ = _stream(NOT_FOUND)
 
         response = await client.post("/agents/ghost/ask/stream", json={"question": "q"})
 
@@ -417,6 +410,7 @@ class TestNoAnswer:
         ("/agents/test/ask", {"question": "q"}),
         ("/agents/test/ask/stream", {"question": "q"}),
         ("/agents/test/feedback", {"message": "ok"}),
+        ("/agents/test/notes", {"text": "hi"}),
     ]
 
     @pytest.mark.parametrize(
@@ -457,67 +451,76 @@ class TestFeedbackRoute:
 
     async def test_feedback(self, client, mock_ipc_channel):
         """Feedback returns success."""
-        mock_ipc_channel.submit.return_value = FeedbackAgentResponse(id="1")
+        mock_ipc_channel.submit.return_value = FeedbackResponse(id="1")
 
         response = await client.post("/agents/test/feedback", json={"message": "Good job!"})
 
         assert response.status_code == 200
         assert response.json()["success"] is True
+        sent = mock_ipc_channel.submit.call_args[0][0]
+        assert sent.agent_name == "test"
+        assert sent.request == FeedbackRequest(id=sent.id, message="Good job!")
 
     async def test_feedback_nonexistent(self, client, mock_ipc_channel):
         """Feedback returns 404 for nonexistent agent."""
-        mock_ipc_channel.submit.return_value = FeedbackAgentResponse(
-            id="1", success=False, error="Agent not found: nonexistent"
-        )
+        mock_ipc_channel.submit.return_value = NOT_FOUND
 
         response = await client.post("/agents/nonexistent/feedback", json={"message": "test"})
 
         assert response.status_code == 404
 
 
-class TestGetInsightsRoute:
-    """Tests for GET /agents/{name}/insights endpoint."""
+class TestAnAgentsOwnRoutes:
+    """Every other path under /agents/{name} is the agent's: it gets the request as it is."""
 
-    async def test_get_insights(self, client, mock_ipc_channel):
-        """Get insights returns list."""
-        mock_ipc_channel.submit.return_value = GetInsightsResponse(
-            id="1",
-            insights=[
-                {"success": True, "content": "Insight 1", "parsed": None, "iterations": 1},
-                {
-                    "success": True,
-                    "content": "Insight 2",
-                    "parsed": {"key": "value"},
-                    "iterations": 2,
-                },
-            ],
+    @pytest.fixture
+    def reply(self, mock_ipc_channel):
+        """What the agent answers."""
+        mock_ipc_channel.submit.return_value = HTTPResponse(id="1", status=409, body={"a": [1]})
+
+    @pytest.mark.parametrize("method", METHODS)
+    async def test_the_request_goes_to_the_agent(self, client, mock_ipc_channel, reply, method):
+        url = "/agents/test/v1/notes/a%20b?limit=5&tag=x"
+
+        response = await client.request(method, url, json={"text": "hi"})
+
+        assert (response.status_code, response.json()) == (409, {"a": [1]})
+        sent = mock_ipc_channel.submit.call_args[0][0]
+        assert sent.agent_name == "test"
+        assert sent.request == HTTPRequest(
+            id=sent.id,
+            method=method,
+            path="/v1/notes/a b",
+            query={"limit": "5", "tag": "x"},
+            body={"text": "hi"},
         )
 
-        response = await client.get("/agents/test/insights")
+    async def test_one_without_a_body(self, client, mock_ipc_channel, reply):
+        await client.get("/agents/test/notes")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert len(data["insights"]) == 2
+        assert mock_ipc_channel.submit.call_args[0][0].request.body is None
 
-    async def test_get_insights_with_limit(self, client, mock_ipc_channel):
-        """Get insights respects limit parameter."""
-        mock_ipc_channel.submit.return_value = GetInsightsResponse(id="1", insights=[])
+    async def test_a_body_that_is_no_json_is_refused(self, client, mock_ipc_channel, reply):
+        for body in (b"hi", b"\xff"):
+            response = await client.post("/agents/test/notes", content=body)
 
-        response = await client.get("/agents/test/insights?limit=5")
+            assert response.status_code == 422
+            assert response.json()["detail"].startswith("the body is not JSON: ")
+        mock_ipc_channel.submit.assert_not_called()
 
-        assert response.status_code == 200
-        # Verify the request was made (limit is passed via IPC request)
-        mock_ipc_channel.submit.assert_called_once()
-        call_args = mock_ipc_channel.submit.call_args
-        request = call_args[0][0]
-        assert request.limit == 5
+    async def test_an_agent_that_is_not_there(self, client, mock_ipc_channel):
+        mock_ipc_channel.submit.return_value = NOT_FOUND
 
-    async def test_get_insights_nonexistent(self, client, mock_ipc_channel):
-        """Get insights returns 404 for nonexistent agent."""
-        mock_ipc_channel.submit.return_value = GetInsightsResponse(
-            id="1", success=False, error="Agent not found: nonexistent"
-        )
+        assert (await client.get("/agents/nonexistent/notes")).status_code == 404
 
-        response = await client.get("/agents/nonexistent/insights")
+    def test_the_rest_are_the_ones_an_agent_cannot_have(self):
+        """What the trait refuses an agent is what the web server answers itself."""
+        own = "/agents/{name}/{path:path}"
+        routes = {
+            (method, route.path.removeprefix("/agents/{name}"))
+            for route in create_management_routes().routes
+            if route.path.startswith("/agents/{name}/") and route.path != own
+            for method in route.methods
+        }
 
-        assert response.status_code == 404
+        assert routes == PLATFORM_ROUTES

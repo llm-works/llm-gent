@@ -16,6 +16,7 @@ from llm_gent.core._platform.factory import _NoSAIAFactory
 from llm_gent.core.tools.factory import Factory as ToolFactory
 from llm_gent.core.traits import Registry as TraitRegistry
 from llm_gent.core.traits import TraitName
+from llm_gent.core.traits.builtin.http import HTTPTrait
 from llm_gent.core.traits.builtin.memory import MemoryTrait
 from llm_gent.core.traits.builtin.rating import RatingTrait
 from llm_gent.core.traits.builtin.training import TrainingConfig, TrainingTrait
@@ -163,9 +164,10 @@ def make_platform(
     ``router`` defaults to a ``MagicMock``. Without ``saia_factory`` the platform
     builds no SAIA, as one from ``PlatformFactory`` without one. Its registry
     holds ``traits`` (none by default), then, as ``PlatformFactory`` registers
-    them, ``memory`` (the shared memory trait) with a ``RatingTrait`` over it,
-    and the shared ``TrainingTrait`` on ``memory_config``'s ``schema`` and
-    ``adapters``. The registry is a new one, so the caller's is never changed.
+    them, the ``HTTPTrait``, ``memory`` (the shared memory trait) with a
+    ``RatingTrait`` over it, and the shared ``TrainingTrait`` on
+    ``memory_config``'s ``schema`` and ``adapters``. The registry is a new one,
+    so the caller's is never changed.
     """
     router = router if router is not None else MagicMock()
     return Platform(
@@ -187,10 +189,12 @@ def _registry(
     memory: MemoryTrait | None,
     memory_config: Mapping[str, Any],
 ) -> TraitRegistry:
-    """A new registry of ``traits``, ``memory`` and a ``RatingTrait`` over it, and training."""
+    """A new registry of ``traits``, HTTP, ``memory`` and a ``RatingTrait`` over it, and training."""
     registry = TraitRegistry(lg)
     for trait in traits.all() if traits is not None else []:
         registry.register(trait)
+    if registry.get_by_name(TraitName.HTTP) is None:
+        registry.register(HTTPTrait())
     if memory is not None:
         registry.register(memory)
         registry.register(RatingTrait(lg, router, memory))

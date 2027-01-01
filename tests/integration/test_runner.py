@@ -63,6 +63,9 @@ class _LoopAgent:
         """It completes no cycle."""
         return lambda: None
 
+    def get(self, trait: type) -> None:
+        """It has no traits."""
+
     def stop(self) -> None:
         """Nothing to stop."""
 

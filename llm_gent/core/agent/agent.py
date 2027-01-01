@@ -28,7 +28,7 @@ from ..traits.registry import Registry as TraitRegistry
 
 if TYPE_CHECKING:
     # Circular at runtime: the platform package imports the builtin traits,
-    # whose HTTP trait imports the runtime, which imports the agent.
+    # some of which import this package.
     from .._platform import Platform
     from .identity import Identity
 
