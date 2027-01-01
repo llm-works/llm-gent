@@ -21,7 +21,7 @@ scoped trait for (``memory``) is bound to the agent: the agent holds its
 binding. One whose platform trait is not scoped needs nothing: the agent
 finds the platform's instance.
 
-The factory builds agents on a :class:`~llm_gent.core.Platform`:
+The factory builds agents on a :class:`~llm_gent.platform.Platform`:
 traits use the platform's shared clients, and agent-config keys override the
 platform's defaults. Every agent reaches models through the platform's
 router; an agent refuses an ``llm`` key (models are configured on the

@@ -43,7 +43,7 @@ Layout
   first successful ``lookup_reference`` call flips it.
 - :func:`~llm_gent.examples._clients.real_client` — OpenAI-compatible
   vs Anthropic client, per ``--base-url``.
-- :class:`_SAIAFactory` — gent :class:`~llm_gent.core.SAIAFactory`
+- :class:`_SAIAFactory` — gent :class:`~llm_gent.platform.SAIAFactory`
   binding a role to a SAIA built from the shared backend +
   per-run tool executor.
 - :func:`_make_summarize` — builds the role-bound SAIA-backed
@@ -244,7 +244,7 @@ the backend and model are chosen at runtime by ``--base-url`` / ``--model``."""
 
 
 class _SAIAFactory:
-    """Gent :class:`~llm_gent.core.SAIAFactory` — one backend, per-Loop executor.
+    """Gent :class:`~llm_gent.platform.SAIAFactory` — one backend, per-Loop executor.
 
     A single :class:`_SAIAFactory` is captured on the
     flow :class:`~llm_gent.flow.Factory`; :meth:`build` fires once per role during

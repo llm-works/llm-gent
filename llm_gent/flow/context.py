@@ -106,7 +106,7 @@ class Context(Generic[T]):
     platform: Platform
     """The platform the run runs on: the SAIA per role (:attr:`saia`) and the traits (:attr:`traits`).
 
-    The :class:`~llm_gent.core.Platform` given to the runner that started
+    The :class:`~llm_gent.platform.Platform` given to the runner that started
     the run; every flow of the run, nested ones included, sees the same
     one. Pass ``platform=ctx.platform`` to :meth:`Flow.dispatch` to hand it
     to a sibling.
@@ -202,7 +202,7 @@ class Context(Generic[T]):
         """The role-bound saia instance for this dispatch.
 
         Built on first access by the run's platform
-        (:meth:`Platform.saia <llm_gent.core.Platform.saia>`), which keeps
+        (:meth:`Platform.saia <llm_gent.platform.Platform.saia>`), which keeps
         one per role: repeated reads, from this run or any other on the
         platform, get the same instance.
 

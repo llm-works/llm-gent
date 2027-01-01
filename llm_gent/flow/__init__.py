@@ -4,8 +4,9 @@
 """Agent flow framework — role-based verb dispatch on top of saia.
 
 Public surface (the platform a run runs on and how roles become SAIA
-instances, :class:`~llm_gent.core.Platform`, :class:`~llm_gent.core.Role` and
-:class:`~llm_gent.core.SAIAFactory`, are :mod:`llm_gent.core`'s):
+instances, :class:`~llm_gent.platform.Platform` and
+:class:`~llm_gent.platform.SAIAFactory`, are :mod:`llm_gent.platform`'s;
+:class:`~llm_gent.core.Role` is :mod:`llm_gent.core`'s):
 
 - :func:`verb` — decorator marking an async function as a role-bound verb
 - :data:`VerbCallable` — the type of a verb: an async callable taking
@@ -30,7 +31,7 @@ instances, :class:`~llm_gent.core.Platform`, :class:`~llm_gent.core.Role` and
   :class:`FlowRun` to await, hold or halt; :class:`Fresh`, :class:`Resume`
   and :class:`Restart` (a :data:`Start`) say whether a run starts from its
   state or from a commit of its history; its ``platform=``
-  (:class:`~llm_gent.core.Platform`) is what the runs run on
+  (:class:`~llm_gent.platform.Platform`) is what the runs run on
 - :class:`Factory` — app-scoped :class:`Flow` builder (captures ``lg``
   and the shared declarations); preferred entry point at the application
   boundary

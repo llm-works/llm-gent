@@ -4,7 +4,7 @@
 """Role — first-class config for a persona bound to an LLM backend + model.
 
 A ``Role`` wraps the configuration a
-:class:`~llm_gent.core.SAIAFactory` needs to build a
+:class:`~llm_gent.platform.SAIAFactory` needs to build a
 role-bound saia client. It exists because neither ``llm_saia`` nor
 ``llm_infer`` carries the "persona with a job" concept as a first-class
 object — saia knows verbs, llm-infer knows routing strings. The flow layer
@@ -66,7 +66,7 @@ class Role:
     factory and its callers (e.g. a factory reading ``max_iterations``
     from here).
 
-    Configuration only. A :class:`~llm_gent.core.Platform` keeps the SAIA
+    Configuration only. A :class:`~llm_gent.platform.Platform` keeps the SAIA
     it builds for a role for the life of the process, and roles differing
     in ``params`` are different keys: a value that differs per run (a cost
     tracker, a state, a session id) would leave one SAIA per run in the

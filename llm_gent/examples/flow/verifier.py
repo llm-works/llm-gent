@@ -24,7 +24,7 @@ Roles map to three distinct saia instances (:data:`PRIMARY`,
 :data:`VERIFIER`, :data:`JUDGE`), each built by
 :class:`~._infra.StubSAIAFactory` with a scripted response queue so
 the example is deterministic and runs without a backend. Swap the stub
-factory for a real :class:`~llm_gent.core.SAIAFactory` to run against
+factory for a real :class:`~llm_gent.platform.SAIAFactory` to run against
 production models.
 
 Run standalone::
