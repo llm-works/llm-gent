@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""What ``llm-gent serve`` runs its hub on, and a signal that reaches it while its agents start."""
+"""The platform of ``llm-gent serve``, and a signal that reaches it while its agents start."""
 
 import signal
+import socket
 from collections.abc import Generator
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -11,7 +12,9 @@ from unittest.mock import MagicMock
 import pytest
 from appinfra import DotDict
 from appinfra.app.core.shutdown import ShutdownManager
+from appinfra.service import SetupError
 
+from llm_gent import Platform
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.hub import Hub
 from llm_gent.runtime.server import AgentServerConfig
@@ -39,24 +42,37 @@ def tool(monkeypatch, test_logger) -> None:
     monkeypatch.setattr(ServeTool, "_parse_env_vars", MagicMock(return_value={}))
 
 
-def test_the_hub_runs_on_what_serve_opens_for_it_and_closes_after_it():
-    """Its agents can be asked, on a thread and in a process; then all of it ends."""
+def test_the_agents_of_the_config_run_on_one_platform_that_ends_with_the_server(monkeypatch):
+    """They can be asked, on a thread and in a process, and have the variables given with ``-e``."""
+    variables = {"FIRST": "a", "SECOND": "b"}
+    monkeypatch.setattr(ServeTool, "_parse_env_vars", MagicMock(return_value=variables))
 
-    def serve(port: int) -> Hub:
+    def serve(port: int) -> tuple[Hub, Platform]:
         config = AgentServerConfig.from_dict({"hub": {"router_port": port, "stop_timeout": 5.0}})
-        with ServeTool()._running_hub(config) as hub:
-            for name, execution in (("a", "thread"), ("b", "process")):
-                hub.start_agent(name, _echo_config(name, execution))
-                assert hub.ask(name, "hello", timeout=20.0).response == f"{name}: hello"
-            assert not hub._platform._closed
-            for name in ("a", "b"):  # else the grace period is waited out for nothing
-                hub.stop_agent(name)
-        return hub
+        with ServeTool()._running_platform(config) as service:
+            for variable, execution in (("FIRST", "thread"), ("SECOND", "process")):
+                name = variables[variable]
+                service.hub.start_agent(name, _echo_config("{{" + variable + "}}", execution))
+                answer = service.hub.ask(name, "hello", timeout=20.0)
+                assert answer.response == f"{name}: hello"
+            return service.hub, service.platform
 
-    hub = bind_on_a_free_port(serve)
+    hub, platform = bind_on_a_free_port(serve)
 
-    assert hub._platform._closed
+    assert platform._closed
     assert hub._services is None
+
+
+def test_a_bus_port_in_use_is_what_the_server_fails_with():
+    """The App reports the error itself, not its cause."""
+    with socket.create_server(("", 0)) as taken:
+        config = AgentServerConfig.from_dict({"hub": {"router_port": taken.getsockname()[1]}})
+
+        with (
+            pytest.raises(SetupError, match="Address already in use"),
+            ServeTool()._running_platform(config),
+        ):
+            pytest.fail("it runs")
 
 
 @pytest.mark.usefixtures("app_signal_handlers")

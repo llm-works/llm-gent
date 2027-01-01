@@ -16,14 +16,12 @@ from appinfra import DotDict
 from appinfra.app.fastapi import Lazy, Server, ServerBuilder
 from appinfra.app.tools import Tool, ToolConfig
 from appinfra.runtime import Inbox, Runtime
-from appinfra.service import Services
+from appinfra.service import NotReadyError, Services
 
 
 if TYPE_CHECKING:
     from ...bus.protocol import Response as BusResponse
-    from ...bus.transport import ZMQCoordinatorBus
-    from ...core.platform import Config as PlatformConfig
-    from ...core.platform import Platform
+    from ...core.platform.service import PlatformService, PlatformServiceConfig
     from ...core.traits.builtin.memory import MemoryConfig
     from ...hub import Hub, HubConfig
     from ...runtime.server import AgentServerConfig
@@ -75,7 +73,8 @@ class ServeTool(Tool):
         config = AgentServerConfig.from_dict(raw_config)
         self._apply_cli_overrides(config)
 
-        with self._running_hub(config) as hub:
+        with self._running_platform(config) as platform:
+            hub = platform.hub
             self._start_agents(hub, config)
             self._log_startup(config, hub)
             self._run_server(config, hub)
@@ -83,27 +82,32 @@ class ServeTool(Tool):
         return 0
 
     @contextmanager
-    def _running_hub(self, config: AgentServerConfig) -> Iterator[Hub]:
-        """The hub on this program's one runtime, with its bus and platform; all end with the block."""
-        from ...bus.transport import ZMQCoordinatorBus
-        from ...core.platform import Config as PlatformConfig
-        from ...core.platform import Factory as PlatformFactory
+    def _running_platform(self, config: AgentServerConfig) -> Iterator[PlatformService]:
+        """The platform, bus and hub on this program's one runtime; all end with the block."""
+        from ...core.platform.service import PlatformService
 
-        hub_config = self._hub_config(config.hub)
-        platform_config = PlatformConfig(llm=config.llm, memory=self._create_learn_config(config))
-        bus = ZMQCoordinatorBus(self.lg, hub_config.bus)
-        platforms = PlatformFactory(self.lg).with_bus(bus.link())
-        with platforms.from_config(platform_config) as platform, Runtime(self.lg) as runtime:
-            bus.bind()
-            hub = self._create_hub(hub_config, bus, platform, platform_config)
-            services = Services.start(runtime)
+        platform = PlatformService(self.lg, self._platform_config(config))
+        with Runtime(self.lg) as runtime:
             try:
-                services.spawn(bus)
-                services.spawn(hub).wait_ready()
-                yield hub
+                Services.start(runtime).spawn(platform).wait_ready()
+            except NotReadyError as e:
+                why = e.__cause__ or e  # only the cause names what failed
+                raise why from why.__cause__
+            try:
+                yield platform
             finally:
-                hub.stop()
-                services.cancel(hub_config.stop_timeout).join()
+                platform.stop()
+
+    def _platform_config(self, config: AgentServerConfig) -> PlatformServiceConfig:
+        """The platform's settings, with the command line's variables for its agents' configs."""
+        from ...core.platform.service import PlatformServiceConfig
+
+        return PlatformServiceConfig(
+            llm=config.llm,
+            memory=self._create_learn_config(config),
+            hub=self._hub_config(config.hub),
+            variables=self._parse_env_vars(),
+        )
 
     def _create_learn_config(self, config: AgentServerConfig) -> MemoryConfig | None:
         """Build the platform learn-block dict from server configuration.
@@ -129,25 +133,6 @@ class ServeTool(Tool):
             schema=config.learn.schema,
             adapters=config.learn.adapters,
             # Note: identity is set per-agent in factory
-        )
-
-    def _create_hub(
-        self,
-        config: HubConfig,
-        bus: ZMQCoordinatorBus,
-        platform: Platform,
-        platform_config: PlatformConfig,
-    ) -> Hub:
-        """Create the hub, its agents' configs filled in from the command line's variables."""
-        from ...hub import Hub
-
-        return Hub(
-            self.lg,
-            config,
-            bus,
-            platform,
-            platform_config,
-            variables=self._parse_env_vars(),
         )
 
     @staticmethod

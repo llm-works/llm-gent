@@ -23,9 +23,14 @@ from .factory import Factory
 
 
 class PlatformServiceConfig(Config):
-    """The settings of a platform, and in ``hub`` those of the hub and the bus next to it."""
+    """The settings of a platform, and in ``hub`` those of the hub and the bus next to it.
+
+    ``variables`` are what the ``{{VAR}}`` patterns stand for in the configs that the hub builds
+    agents from.
+    """
 
     hub: HubConfig = Field(default_factory=HubConfig)
+    variables: dict[str, str] = Field(default_factory=dict)
 
     def platform_config(self) -> Config:
         """The platform's own part."""
@@ -97,7 +102,8 @@ class PlatformService(Service):
         platforms = Factory(self._lg).with_bus(bus.link())
         with ExitStack() as undo:  # if a step fails
             platform = undo.enter_context(platforms.from_config(settings))
-            hub = Hub(self._lg, self._config.hub, bus, platform, settings)
+            variables = self._config.variables
+            hub = Hub(self._lg, self._config.hub, bus, platform, settings, variables)
             services = Services.start(this_task())
             undo.callback(lambda: services.cancel().join())
             bus.bind()
