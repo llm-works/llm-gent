@@ -36,6 +36,8 @@ class LearnBackendConfig(BaseModel):
     """Training configuration (default profiles, etc.)."""
     adapters: dict[str, Any] | None = None
     """Adapter configuration (lora base_path, etc.)."""
+    schema_: dict[str, Any] | None = Field(default=None, alias="schema")
+    """The memory's database schema, ``name`` and ``enforce``; ``schema`` is pydantic's own name."""
 
 
 class TaskConfigYAML(BaseModel):

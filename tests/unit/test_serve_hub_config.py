@@ -53,6 +53,17 @@ class TestLostAfter:
         assert bus["lost_after"] == 12.0
 
 
+@pytest.mark.parametrize("schema", [{"name": "agents", "enforce": True}, None])
+def test_the_memory_schema_of_the_learn_section_reaches_the_platform(monkeypatch, schema):
+    """Left out it is None, and the platform's default holds."""
+    monkeypatch.setattr(ServeTool, "_parse_env_vars", MagicMock(return_value={}))
+    learn = {"db": {"url": "postgresql://localhost/x"}} | ({"schema": schema} if schema else {})
+
+    config = ServeTool()._platform_config(AgentServerConfig.from_dict({"learn": learn}))
+
+    assert config.platform_config().memory["schema"] == schema
+
+
 def test_response_timeout_is_how_long_a_route_waits_for_the_hub(monkeypatch):
     monkeypatch.setattr(ServeTool, "lg", MagicMock())
     config = AgentServerConfig.from_dict({"server": {"response_timeout": 77.0}})

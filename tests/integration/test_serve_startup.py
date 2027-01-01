@@ -14,7 +14,7 @@ from appinfra import DotDict
 from appinfra.app.core.shutdown import ShutdownManager
 from appinfra.service import SetupError
 
-from llm_gent import Platform
+from llm_gent import MemoryTrait, Platform
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.hub import Hub
 from llm_gent.runtime.server import AgentServerConfig
@@ -61,6 +61,20 @@ def test_the_agents_of_the_config_run_on_one_platform_that_ends_with_the_server(
 
     assert platform._closed
     assert hub._services is None
+
+
+def test_the_memory_of_the_learn_section_is_opened_at_the_start(
+    pg_isolated, pg_test_config, pg_test_schema
+):
+    """In the schema that the section names, on the database that it names."""
+    learn = {"db": dict(pg_test_config), "schema": {"name": pg_test_schema}}
+
+    def serve(port: int) -> str:
+        config = AgentServerConfig.from_dict({"hub": {"router_port": port}, "learn": learn})
+        with ServeTool()._running_platform(config) as service:
+            return service.platform.traits.require(MemoryTrait)._schema
+
+    assert bind_on_a_free_port(serve) == pg_test_schema
 
 
 def test_a_bus_port_in_use_is_what_the_server_fails_with():
