@@ -123,7 +123,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and then the hub. While it stops it starts no agent and refuses those of other programs.
 - Breaking: `HubConfig` has its bus's settings as its own, `HubConfig(router_port=5556)` in place of
   `bus=`, and the `hub:` section of `llm-gent serve` has all of its settings (`HubConfigYAML` is
-  removed). Both refuse an unknown setting, such as the former `pub_port` and `sub_port`.
+  removed). Both refuse an unknown setting, such as the former `pub_port`, `sub_port` and `enabled`.
 - Breaking: `AgentServerConfig` is imported from `llm_gent.runtime.server.config`.
 - Agents with `execution: thread` share the hub's platform. A model's `rate_limit`, 60 calls a
   minute unless set, and the memory database's connections are for all of them together; before,

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..llm.config import merge_llm_config
 
@@ -25,8 +25,10 @@ class Config(BaseModel):
     packaged backends as they are, and a partial one overrides only what it
     names. ``memory`` holds the memory settings (``db``, ``llm``,
     ``embedder_url``, ``schema``, ``adapters``, ...); without it no
-    memory-backed trait or tool can be created.
+    memory-backed trait or tool can be created. An unknown section is refused.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     llm: dict[str, Any] = Field(default_factory=dict)
     memory: dict[str, Any] | None = None

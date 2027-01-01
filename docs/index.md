@@ -144,9 +144,10 @@ such as the client of `with_llm()`, does not reach it.
 
 The end of the block stops the agents first, then the hub, the bus and the platform. An agent has
 `stop_timeout` seconds (30) to end what it is at: a wait for its model, or for the rate limit, is
-not cut short before. A signal handler calls `platform.retire()`, which begins the same stop and
-does not wait for it. If the bus or the hub ends by itself, everything stops, `platform.running` is
-false, and the end of the block raises the error.
+not cut short before. Ctrl-C in the block begins this stop; once more, and the agents still at work
+are given up and the rest is closed. A signal handler calls `platform.retire()`, which begins the
+same stop and does not wait for it. If the bus or the hub ends by itself, everything stops,
+`platform.running` is false, and the end of the block raises the error.
 
 The `hub` section of the settings is the same as in the config file of `llm-gent serve`; a setting
 that does not exist is refused. The bus listens on port 5555 for the agents of other programs; two

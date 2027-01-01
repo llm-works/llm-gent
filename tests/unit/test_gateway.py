@@ -89,6 +89,16 @@ class TestLearnBackendConfig:
         assert config.embedder_url == "http://embedder:8000"
         assert config.embedder_model == "custom-model"
 
+    @pytest.mark.parametrize("name", ["schema", "schema_"])
+    def test_the_schema_is_kept_by_either_name(self, name):
+        """Lost, the memory would open in the default one; a dump has the attribute's name."""
+        schema = {"name": "agents", "enforce": True}
+
+        config = LearnBackendConfig.model_validate({"db": {}, name: schema})
+
+        assert config.schema_ == schema
+        assert LearnBackendConfig.model_validate(config.model_dump()) == config
+
 
 class TestTaskConfigYAML:
     """Tests for TaskConfigYAML."""

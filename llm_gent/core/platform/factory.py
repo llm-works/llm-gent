@@ -127,8 +127,6 @@ class Factory:
         """
         from .service import PlatformServiceConfig, start  # needs the hub, which needs this package
 
-        if self._bus is not None:
-            raise ValueError("a platform with a hub has the hub's bus: leave out with_bus()")
         settings = (
             config
             if isinstance(config, PlatformServiceConfig)

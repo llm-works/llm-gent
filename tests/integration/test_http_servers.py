@@ -24,7 +24,7 @@ from ._zmq import holds, send_until
 from .test_hub import _echo_config, _start_server
 
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
 
 
 class _Handler:

@@ -8,6 +8,7 @@ from unittest.mock import ANY, MagicMock, patch
 
 import pytest
 from appinfra import DotDict
+from pydantic import ValidationError
 
 from llm_gent.core import Role
 from llm_gent.core.platform import Config, Factory, Platform
@@ -90,6 +91,12 @@ class TestFactory:
         Factory(MagicMock()).from_config(config)
 
         assert clients.return_value.from_config.call_args[0][0]["default"] == "local"
+
+    @pytest.mark.parametrize("section", ["learn", "hub", "memroy"])
+    def test_an_unknown_section_is_refused_by_its_name(self, packaged, clients, section):
+        """Dropped, the platform would have no memory, or no hub, and nothing would say so."""
+        with pytest.raises(ValidationError, match=section):
+            Factory(MagicMock()).from_config({section: {}})
 
     @pytest.mark.parametrize("given", [{"llm": {"default": "local"}}, Config(llm={"default": "x"})])
     def test_the_platform_keeps_the_config_it_was_built_from(self, packaged, clients, given):

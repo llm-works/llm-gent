@@ -13,6 +13,7 @@ and never see the runner abstracts.
 from __future__ import annotations
 
 import contextlib
+import threading
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
@@ -103,6 +104,7 @@ class Agent:
         self._cycles = Latest(0)
         self._cycle_listeners: list[Callable[[int], None]] = []
         self._stop_listeners: list[Callable[[], None]] = []
+        self._in_run = threading.Lock()
 
     @property
     def name(self) -> str:
@@ -140,6 +142,15 @@ class Agent:
     def on_stop(self, listener: Callable[[], None]) -> None:
         """Call ``listener`` each time the agent has stopped, on the thread that stopped it."""
         self._stop_listeners.append(listener)
+
+    def begin_run(self) -> None:
+        """Take the agent for a run, until :meth:`end_run`; RuntimeError if it is in one."""
+        if not self._in_run.acquire(blocking=False):
+            raise RuntimeError(f"agent {self.name} has a run that has not ended")
+
+    def end_run(self) -> None:
+        """Free the agent for its next run."""
+        self._in_run.release()
 
     def _count_cycle(self) -> None:
         """Count a completed cycle: a runnable subclass calls it as it completes one."""

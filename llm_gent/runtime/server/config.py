@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from appinfra import DotDict
 from appinfra.app.fastapi.config import ApiConfig
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from ...core.traits.builtin.directive import Directive
 from ...hub import HubConfig
@@ -24,6 +24,8 @@ class LearnBackendConfig(BaseModel):
     Note: profile_id is deprecated. Each agent now specifies its own
     identity configuration in agent YAML (name and optional context_key).
     """
+
+    model_config = {"populate_by_name": True}
 
     db: dict[str, Any]
     """Database configuration dict (url, extensions, etc.)."""
@@ -239,6 +241,14 @@ class AgentServerConfig(BaseModel):
 
     agents: dict[str, AgentConfigYAML] = {}
     """Agent definitions keyed by name."""
+
+    @field_validator("hub")
+    @classmethod
+    def _port_is_fixed(cls, hub: HubConfig) -> HubConfig:
+        """Refuse any free port: ``GET /bus/config`` tells other programs the one that is set."""
+        if hub.router_port == 0:
+            raise ValueError("router_port must not be 0: the server tells other programs the port")
+        return hub
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> AgentServerConfig:

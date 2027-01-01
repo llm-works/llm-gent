@@ -40,7 +40,7 @@ from ..unit.test_sessions import _agent
 from ._hub import hub_on_a_free_port
 
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
 
 
 @pytest.fixture

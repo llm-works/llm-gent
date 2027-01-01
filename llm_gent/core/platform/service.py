@@ -27,7 +27,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.service import NotReadyError, Service, Services, ServiceTask, SetupError
-from pydantic import ConfigDict, Field
+from pydantic import Field
 
 from ...bus.transport import ZMQCoordinatorBus
 from ...hub import AgentEntry, Hub, HubConfig
@@ -41,10 +41,8 @@ class PlatformServiceConfig(Config):
     """The settings of a platform, and in ``hub`` those of the hub and the bus next to it.
 
     ``variables`` are what the ``{{VAR}}`` patterns stand for in the configs that the hub builds
-    agents from. An unknown section is refused.
+    agents from.
     """
-
-    model_config = ConfigDict(extra="forbid")
 
     hub: HubConfig = Field(default_factory=HubConfig)
     variables: dict[str, str] = Field(default_factory=dict)
@@ -65,8 +63,7 @@ class RunningPlatform(Platform):
         """Hold the ``parts`` of a :class:`Platform`, and the service that runs them."""
         super().__init__(lg, **parts)
         self._service = service
-        self._ends = ExitStack()  # what close() ends
-        self._ends.callback(service.stop)
+        self._around = ExitStack()  # what create() has made to run the service, to end after it
 
     @property
     def running(self) -> bool:
@@ -87,8 +84,13 @@ class RunningPlatform(Platform):
         self._service.retire()
 
     def close(self) -> None:
-        """Stop the agents, the hub and the bus, then close what the platform owns."""
-        self._ends.close()
+        """Stop the agents, the hub and the bus, then close what the platform owns.
+
+        RuntimeError on an event loop's thread, which has :meth:`aclose`.
+        """
+        _refuse_an_event_loop("the end", "await platform.aclose(), or async with")
+        with self._around:
+            self._service.stop()
 
     def _release(self) -> None:
         """Close what the platform owns: the last step of its service, as the agents use it."""
@@ -141,7 +143,7 @@ class PlatformService(Service):
     """A platform, the bus and the hub as one service, with the program's agents under it.
 
     For a program that runs it among services of its own; others use ``PlatformFactory.create()``.
-    ``platforms`` builds the platform, which has the bus of the hub.
+    ``platforms`` builds the platform, which has the bus of the hub: ValueError if it has another.
 
     :meth:`stop` ends it: the agents first, each with ``hub.stop_timeout`` to end, then what they
     use. The end of its runtime does so in the same order, but within the runtime's own time. It
@@ -159,6 +161,8 @@ class PlatformService(Service):
     default_target = Target.LOCAL  # where its agents are, and who asks them
 
     def __init__(self, lg: Logger, config: PlatformServiceConfig, platforms: Factory) -> None:
+        if platforms._bus is not None:
+            raise ValueError("a platform with a hub has the hub's bus: leave out with_bus()")
         self._lg = lg
         self._config = config
         self._platforms = platforms
@@ -219,6 +223,7 @@ class PlatformService(Service):
             platform = platforms._build(config, partial(RunningPlatform, self))
             undo.callback(platform._release)
             hub = Hub(self._lg, config.hub, bus, platform, config.variables)
+            undo.callback(bus.unbind)  # a cancel may end the bus before it runs
             services = Services.start(this_task())
             undo.callback(lambda: services.cancel().join())
             bus.bind()
@@ -263,32 +268,32 @@ def start(
 
     What a failed or interrupted start has opened is closed.
     """
-    _refuse_an_event_loop()
+    _refuse_an_event_loop("the start", "asyncio.to_thread(factory.create, ...)")
     service = PlatformService(lg, config, platforms)
-    with ExitStack() as ends:
-        on = ends.enter_context(Runtime(lg)) if runtime is None else runtime
+    with ExitStack() as around:
+        on = around.enter_context(Runtime(lg)) if runtime is None else runtime
         services = Services.start(on)
-        ends.callback(lambda: services.cancel().join())
-        ends.callback(service.stop)
-        try:
-            services.spawn(service).wait_ready()
-        except NotReadyError as e:
-            why = _cause(e)
-            raise why from why.__cause__
-        platform = service.platform
-        platform._ends = ends.pop_all()
+        around.callback(lambda: services.cancel().join())
+        with ExitStack() as undo:
+            undo.callback(service.stop)
+            try:
+                services.spawn(service).wait_ready()
+            except NotReadyError as e:
+                why = _cause(e)
+                raise why from why.__cause__
+            platform = service.platform
+            undo.pop_all()  # its close() calls the stop, once
+        platform._around = around.pop_all()
     return platform
 
 
-def _refuse_an_event_loop() -> None:
-    """RuntimeError on an event loop's thread: a start would block it, as would a failed one's end."""
+def _refuse_an_event_loop(what: str, instead: str) -> None:
+    """RuntimeError on an event loop's thread, which ``what`` would block: use ``instead``."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
         return
-    raise RuntimeError(
-        "the start of a platform would block the event loop: use asyncio.to_thread(factory.create, ...)"
-    )
+    raise RuntimeError(f"{what} of a platform would block the event loop: use {instead}")
 
 
 def _cause(error: BaseException) -> BaseException:

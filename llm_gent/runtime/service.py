@@ -340,11 +340,20 @@ class BuiltAgentService(BaseAgentService):
 
     def _make_agent(self) -> RunnableAgent:
         """The agent built; ValueError if it has another name or platform than the first."""
-        agent = self._agent = self._build()  # first: one refused here is stopped, too
+        agent = self._build()
+        agent.begin_run()  # before it is this run's to stop: it may be in another, left running
+        self._agent = agent  # from here on one that is refused is stopped
         require_platform(agent, self._platform)
         if agent.name != self._agent_name:
             raise ValueError(f"agent {self._agent_name} was built again as {agent.name}")
         return agent
+
+    def _release(self) -> None:
+        """As the base's, then free the agent for its next run."""
+        super()._release()
+        if self._agent is not None:
+            self._agent.end_run()
+            self._agent = None
 
 
 def require_platform(agent: RunnableAgent, platform: Platform) -> None:

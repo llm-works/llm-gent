@@ -181,6 +181,44 @@ class TestSpawn:
         assert [agent._started for agent in built] == [False, True]
         assert entry.restart_count == 1
 
+    def test_one_whose_last_run_goes_on_is_refused_until_that_has_ended(self, service, factory):
+        """That run would stop the agent under the next, and both be in its ``run()`` until then."""
+        service.hub._config.stop_timeout = 0.05
+        agent, running, go, ended = factory.build(), *(threading.Event() for _ in range(3))
+
+        def run() -> None:
+            running.set()
+            assert go.wait(LIMIT)
+
+        agent.run = run
+        service.spawn(agent)
+        assert running.wait(LIMIT)
+        service.hub.stop_agent("a")
+
+        try:
+            with pytest.raises(NotReadyError) as refused:
+                service.spawn(agent)
+            assert "agent a has a run that has not ended" in str(refused.value.__cause__)
+            assert (service.hub.registry.get("a"), agent._started) == (None, True)
+        finally:
+            agent.on_stop(ended.set)
+            go.set()
+        assert ended.wait(LIMIT)
+
+        del agent.run
+        send_until(lambda: None, holds(lambda: self._is_spawned(service, agent)))
+        _until(lambda: service.hub.registry.get("a").stats.ticks == 1)
+        assert agent._started
+
+    @staticmethod
+    def _is_spawned(service: PlatformService, agent: Agent) -> bool:
+        """Spawn ``agent``; False if its last run has still to end."""
+        try:
+            service.spawn(agent)
+        except NotReadyError:
+            return False
+        return True
+
     def test_one_that_ends_leaves_the_others_what_they_share(self, service, factory):
         for name in ("a", "b"):
             service.spawn(factory.build(name))
@@ -289,6 +327,21 @@ class TestStopDuringTheStart:
         monkeypatch.setattr(Platform, "close", close_platform)
         return opened
 
+    @pytest.fixture
+    def sockets(self, monkeypatch) -> Generator[list[zmq.Socket]]:
+        """The sockets the buses have bound; none is left open, which would block a collection."""
+        sockets: list[zmq.Socket] = []
+        bind = ZMQCoordinatorBus.bind
+
+        def bind_and_note(bus: ZMQCoordinatorBus) -> None:
+            bind(bus)
+            sockets.append(bus._open_socket)
+
+        monkeypatch.setattr(ZMQCoordinatorBus, "bind", bind_and_note)
+        yield sockets
+        for sock in sockets:
+            sock.context.destroy(linger=0)
+
     def test_as_the_platform_is_opened(self, services, test_logger, opened, monkeypatch):
         opening, go = threading.Event(), threading.Event()
         build = PlatformFactory._build
@@ -320,6 +373,27 @@ class TestStopDuringTheStart:
 
         with pytest.raises(NotReadyError):
             services.spawn(service).wait_ready(LIMIT)
+        assert opened == []
+
+    def test_by_a_cancel_once_the_port_is_bound(
+        self, services, test_logger, opened, sockets, monkeypatch
+    ):
+        """The bus, which closes its port at its end, has not begun to run by then."""
+        bind = ZMQCoordinatorBus.bind
+
+        def bind_and_cancel(bus: ZMQCoordinatorBus) -> None:
+            bind(bus)
+            services.cancel()
+
+        monkeypatch.setattr(ZMQCoordinatorBus, "bind", bind_and_cancel)
+        service = PlatformService(test_logger, _config(), PlatformFactory(test_logger))
+
+        with pytest.raises(NotReadyError):
+            services.spawn(service).wait_ready(LIMIT)
+
+        assert services.join(LIMIT)
+        [sock] = sockets
+        assert (sock.closed, sock.context.closed) == (True, True)
         assert opened == []
 
 
@@ -470,6 +544,23 @@ class TestCreate:
             asyncio.run(main())
         assert made == []
 
+    def test_its_close_on_an_event_loops_thread_is_refused(self, platforms, ended, made):
+        """Before anything has ended, so that it can still be closed the other way."""
+
+        async def main() -> None:
+            platform = await asyncio.to_thread(platforms.create, self.SETTINGS)
+            with pytest.raises(RuntimeError, match="aclose"):
+                platform.close()
+            assert (platform.running, ended) == (True, [])
+            await platform.aclose()
+
+        asyncio.run(main())
+
+        assert ended == ["hub", "bus", "platform"]
+        [runtime] = made
+        with pytest.raises(NotRunningError):
+            runtime.spawn(print)
+
     def test_a_start_that_fails_raises_what_it_failed_with(self, platforms, ended, made):
         with (
             socket.create_server(("", 0)) as taken,
@@ -490,16 +581,45 @@ class TestCreate:
 
     @pytest.mark.usefixtures("interruptible")
     def test_an_interrupt_of_the_start_leaves_nothing_open(self, platforms, ended, monkeypatch):
+        told: list[bool] = []
+
         def interrupted(_bus: ZMQCoordinatorBus) -> None:
             _thread.interrupt_main()  # as SIGINT does
-            this_task().stop.wait(LIMIT)
+            told.append(this_task().stop.wait(LIMIT))
             raise StoppedError
 
         monkeypatch.setattr(ZMQCoordinatorBus, "bind", interrupted)
 
         with pytest.raises(KeyboardInterrupt):
             platforms.create(self.SETTINGS)
-        assert ended == ["platform"]
+        assert (told, ended) == ([True], ["platform"])
+
+    @pytest.mark.usefixtures("interruptible")
+    def test_an_interrupt_of_its_end_gives_up_the_agents_and_closes_the_rest(
+        self, platforms, ended
+    ):
+        """An agent has 30 s to end: given them all the same, this one ends by itself."""
+        platform = platforms.create(self.SETTINGS)
+        agent = AgentFactory(platform).create("You are a writer.", name="writer")
+        running, go = threading.Event(), threading.Event()
+
+        def run() -> None:
+            running.set()
+            assert this_task().stop.wait(LIMIT)
+            _thread.interrupt_main()  # as SIGINT does
+            if not go.wait(LIMIT):
+                ended.append("agent")
+
+        agent.run = run
+        platform.spawn(agent)
+        assert running.wait(LIMIT)
+
+        try:
+            with pytest.raises(KeyboardInterrupt):
+                platform.close()
+            assert (platform.running, ended) == (False, ["hub", "bus", "platform"])
+        finally:
+            go.set()
 
     def test_its_block_raises_what_it_has_failed_with(self, platforms):
         """In place of an error in the block: that comes from the failure, as a rule."""
@@ -524,10 +644,14 @@ class TestCreate:
         platform._service._opened.services.remove("hub-bus")
         _until(lambda: not platform.running)
 
-    def test_its_bus_is_that_of_its_hub(self, platforms):
+    def test_its_bus_is_that_of_its_hub(self, platforms, test_logger):
         """One of another hub would take its agents there, unknown to its own."""
+        platforms = platforms.with_bus(MagicMock())
+
         with pytest.raises(ValueError, match="with_bus"):
-            platforms.with_bus(MagicMock()).create(self.SETTINGS)
+            platforms.create(self.SETTINGS)
+        with pytest.raises(ValueError, match="with_bus"):
+            PlatformService(test_logger, _config(), platforms)
 
 
 def test_an_agent_with_a_bus_trait_reaches_the_others(service, factory):

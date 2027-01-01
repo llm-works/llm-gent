@@ -77,6 +77,14 @@ def test_a_wrong_key_or_value_is_refused_by_its_name(parse, wrong):
         parse(wrong)
 
 
+def test_any_free_port_is_for_a_program_only():
+    """The server tells other programs the port that is set, whichever the bus gets."""
+    assert _of_a_program({"router_port": 0}).router_port == 0
+
+    with pytest.raises(ValidationError, match="router_port"):
+        _of_the_server({"router_port": 0})
+
+
 def test_its_bus_has_the_bus_s_settings():
     config = HubConfig(router_port=6000, bind_host="127.0.0.1", lost_after=math.inf)
 

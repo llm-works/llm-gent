@@ -83,13 +83,17 @@ class Hub(Asker, Service):
     """Swarm hub coordinator, an appinfra Service: spawn it once, on the Services its bus is on.
 
     Single entry point for all agent operations: registration, lifecycle,
-    communication, and monitoring. ``bus`` and ``platform`` are the program's, which
-    ends them after the hub. An agent in a process of its own opens a platform there, from
-    the config of ``platform``.
+    communication, and monitoring. ``bus`` and ``platform`` are the program's, which makes them as
+    below and ends them after the hub. The hub does not read the bus's settings in ``config``, such
+    as the port. An agent in a process of its own opens a platform there, from the config of
+    ``platform``.
 
     Usage::
 
+        bus = ZMQCoordinatorBus(lg, config.bus_config())
+        platform = PlatformFactory(lg).with_bus(bus.link()).from_config({"llm": llm_config})
         hub = Hub(lg, config, bus, platform)  # before the bus runs
+        bus.bind()
         services.spawn(bus)
         task = services.spawn(hub)
         task.wait_ready()
@@ -274,6 +278,7 @@ class Hub(Asker, Service):
 
         Raises:
             ValueError: The name is taken, or the agent was built on another platform.
+            NotReadyError: The agent did not start, or has a run that outlives its stop.
         """
         if isinstance(agent, RunnableAgent):
             built = agent
@@ -415,7 +420,9 @@ class Hub(Asker, Service):
     def stop_agent(self, name: str) -> None:
         """Stop an injected agent; a start of it that still waits fails.
 
-        An agent started under the name after the call is left alone.
+        An agent started under the name after the call is left alone. Not for a signal handler, which
+        calls :meth:`retire` to stop the hub: a start or stop of the agent that it has interrupted
+        would never end, nor would this.
 
         Raises:
             KeyError: There is no agent of that name.
