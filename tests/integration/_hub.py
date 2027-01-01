@@ -1,14 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""A hub with what its program gives it: a runtime, a bus and a platform."""
+"""A hub with what its program gives it: a bus and a platform, on the program's runtime."""
 
 from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 
-from appinfra.log import Logger
 from appinfra.runtime import Runtime
 from appinfra.service import Services
 
@@ -21,25 +20,25 @@ from ._ports import bind_on_a_free_port
 
 
 @contextmanager
-def running_hub(lg: Logger, bus_port: int) -> Iterator[Hub]:
-    """A started hub whose bus is on ``bus_port``, without a shutdown grace.
+def running_hub(runtime: Runtime, bus_port: int) -> Iterator[Hub]:
+    """A hub that runs on ``runtime``, its bus on ``bus_port``, without a shutdown grace.
 
-    The hub stops at the end of the block, then its bus, runtime and platform.
+    The hub stops at the end of the block, then its bus and platform.
     """
     config = HubConfig(
         bus=CoordinatorBusConfig(router_port=bus_port),
         health_check_interval=60.0,
         shutdown_grace_secs=0.0,
     )
+    lg, settings = runtime.lg, PlatformConfig()
     bus = ZMQCoordinatorBus(lg, config.bus)
-    platforms, settings = PlatformFactory(lg).with_bus(bus.link()), PlatformConfig()
-    with platforms.from_config(settings) as platform, Runtime(lg) as runtime:
+    with PlatformFactory(lg).with_bus(bus.link()).from_config(settings) as platform:
         bus.bind()
-        hub = Hub(lg, config, runtime, bus, platform, settings)
+        hub = Hub(lg, config, bus, platform, settings)
         services = Services.start(runtime)
         try:
-            services.spawn(bus).wait_ready()
-            hub.start()
+            services.spawn(bus)
+            services.spawn(hub).wait_ready()
             yield hub
         finally:
             hub.stop()
@@ -47,11 +46,11 @@ def running_hub(lg: Logger, bus_port: int) -> Iterator[Hub]:
 
 
 @contextmanager
-def hub_on_a_free_port(lg: Logger) -> Iterator[tuple[Hub, int]]:
+def hub_on_a_free_port(runtime: Runtime) -> Iterator[tuple[Hub, int]]:
     """A :func:`running_hub`, and its bus's port."""
     with ExitStack() as stack:
 
         def start(port: int) -> tuple[Hub, int]:
-            return stack.enter_context(running_hub(lg, port)), port
+            return stack.enter_context(running_hub(runtime, port)), port
 
         yield bind_on_a_free_port(start)

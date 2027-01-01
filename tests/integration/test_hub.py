@@ -87,9 +87,16 @@ def _start_server(bus_port: int) -> tuple[Server, str]:
 
 
 @pytest.fixture
-def hub_on_port(test_logger):
+def runtime(test_logger):
+    """The runtime of the hub's program."""
+    with Runtime(test_logger) as rt:
+        yield rt
+
+
+@pytest.fixture
+def hub_on_port(runtime):
     """A started hub, and its bus's port."""
-    with hub_on_a_free_port(test_logger) as started:
+    with hub_on_a_free_port(runtime) as started:
         yield started
 
 
@@ -557,12 +564,12 @@ def test_the_cycles_of_an_agent_show_in_the_registry(hub, execution, loop):
 
 
 @pytest.mark.parametrize(("execution", "coroutines"), [("thread", 3), ("process", 0)])
-def test_an_idle_agent_is_one_coroutine_where_it_runs(hub, execution, coroutines):
+def test_an_idle_agent_is_one_coroutine_where_it_runs(runtime, hub, execution, coroutines):
     async def count() -> int:
         return len(asyncio.all_tasks())
 
     def running() -> int:
-        return hub._runtime.spawn(count, target=Target.LOCAL).wait(10.0)
+        return runtime.spawn(count, target=Target.LOCAL).wait(10.0)
 
     for service in ("hub-agents", "hub-heartbeat"):
         hub._services.wait_ready(service, 10.0)
@@ -964,15 +971,11 @@ class TestInjectedAgentService:
         assert not hub._platform._closed
         assert hub.ask("b", "hello", timeout=20.0).response == "b: hello"
 
-    def test_hub_stop_leaves_the_programs_runtime_bus_and_platform_running(self, hub, program):
-        async def there() -> str:
-            return "there"
-
+    def test_hub_stop_leaves_the_programs_bus_and_platform_running(self, hub, program):
         hub.start_agent("a", _echo_config("a", "thread"))
 
         hub.stop()
 
-        assert hub._runtime.spawn(there, target=Target.LOCAL).wait(10.0) == "there"
         assert not hub._platform._closed
         response = program.client("b").submit("a", AskRequest(question="hello"), 5.0)
         assert response.error == "agent a is not on the bus"  # which the bus itself answers
@@ -1011,10 +1014,12 @@ class TestInjectedAgentService:
         with closing(hub.ask_stream("a", "hello")) as asked:
             assert next(asked) == AskStep("read", {})
             assert full.wait(10.0)
+            asks = hub.registry.get("a").run._scope
+            assert [task.name for task in asks.tasks] == ["ask-a"]
 
             hub.stop()
 
-            assert hub._scope.tasks == ()
+            assert asks.tasks == ()
 
     def test_process_agent_ends_on_its_signal(self, hub):
         """The isolated agent's run returns once stopped: its process exits 0, not by a signal."""

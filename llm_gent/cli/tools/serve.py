@@ -95,11 +95,11 @@ class ServeTool(Tool):
         platforms = PlatformFactory(self.lg).with_bus(bus.link())
         with platforms.from_config(platform_config) as platform, Runtime(self.lg) as runtime:
             bus.bind()
-            hub = self._create_hub(hub_config, runtime, bus, platform, platform_config)
+            hub = self._create_hub(hub_config, bus, platform, platform_config)
             services = Services.start(runtime)
             try:
-                services.spawn(bus).wait_ready()
-                hub.start()
+                services.spawn(bus)
+                services.spawn(hub).wait_ready()
                 yield hub
             finally:
                 hub.stop()
@@ -134,7 +134,6 @@ class ServeTool(Tool):
     def _create_hub(
         self,
         config: HubConfig,
-        runtime: Runtime,
         bus: ZMQCoordinatorBus,
         platform: Platform,
         platform_config: PlatformConfig,
@@ -145,7 +144,6 @@ class ServeTool(Tool):
         return Hub(
             self.lg,
             config,
-            runtime,
             bus,
             platform,
             platform_config,

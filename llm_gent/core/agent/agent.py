@@ -12,6 +12,7 @@ and never see the runner abstracts.
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
@@ -123,9 +124,18 @@ class Agent:
         """The number of execution cycles completed, to wait on as it changes."""
         return self._cycles
 
-    def on_cycle(self, listener: Callable[[int], None]) -> None:
-        """Call ``listener`` with the count as each cycle is completed, on the cycle's thread."""
+    def on_cycle(self, listener: Callable[[int], None]) -> Callable[[], None]:
+        """Call ``listener`` with the count as each cycle is completed, on the cycle's thread.
+
+        Returns a function that ends this.
+        """
         self._cycle_listeners.append(listener)
+
+        def remove() -> None:
+            with contextlib.suppress(ValueError):  # removed already
+                self._cycle_listeners.remove(listener)
+
+        return remove
 
     def on_stop(self, listener: Callable[[], None]) -> None:
         """Call ``listener`` each time the agent has stopped, on the thread that stopped it."""
@@ -134,7 +144,7 @@ class Agent:
     def _count_cycle(self) -> None:
         """Count a completed cycle: a runnable subclass calls it as it completes one."""
         self._cycles.set(self._cycles.get() + 1)
-        for listener in self._cycle_listeners:
+        for listener in tuple(self._cycle_listeners):  # one may be removed meanwhile
             listener(self._cycles.get())
 
     @property

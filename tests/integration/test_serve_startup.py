@@ -11,7 +11,6 @@ from unittest.mock import MagicMock
 import pytest
 from appinfra import DotDict
 from appinfra.app.core.shutdown import ShutdownManager
-from appinfra.runtime import NotRunningError, Target
 
 from llm_gent.cli.tools.serve import ServeTool
 from llm_gent.hub import Hub
@@ -57,24 +56,24 @@ def test_the_hub_runs_on_what_serve_opens_for_it_and_closes_after_it():
     hub = bind_on_a_free_port(serve)
 
     assert hub._platform._closed
-    with pytest.raises(NotRunningError):
-        hub._runtime.spawn(MagicMock(), target=Target.LOCAL)
+    assert hub._services is None
 
 
 @pytest.mark.usefixtures("app_signal_handlers")
 def test_sigterm_while_agents_start_stops_the_hub(monkeypatch):
     """The hub's stop runs to its end, a second SIGTERM or not, and the server never starts."""
-    hub = MagicMock(spec=Hub)
-    stopped = MagicMock()
+    stop_hub, stopped = Hub.stop, []
 
-    def stop() -> None:
+    def stop(hub: Hub, reason: str = "") -> None:
         signal.raise_signal(signal.SIGTERM)
-        stopped()
+        running = hub._services is not None
+        stop_hub(hub, reason)
+        if running:  # else a stop before has ended it
+            stopped.append(hub._services)
 
-    hub.stop.side_effect = stop
+    monkeypatch.setattr(Hub, "stop", stop)
     run_server = MagicMock()
     monkeypatch.setattr(ServeTool, "_apply_cli_overrides", MagicMock())
-    monkeypatch.setattr(ServeTool, "_create_hub", MagicMock(return_value=hub))
     start_agents = MagicMock(side_effect=lambda *_: signal.raise_signal(signal.SIGTERM))
     monkeypatch.setattr(ServeTool, "_start_agents", start_agents)
     monkeypatch.setattr(ServeTool, "_log_startup", MagicMock())
@@ -88,5 +87,5 @@ def test_sigterm_while_agents_start_stops_the_hub(monkeypatch):
 
     bind_on_a_free_port(serve)
 
-    stopped.assert_called_once_with()
+    assert stopped == [None]
     run_server.assert_not_called()

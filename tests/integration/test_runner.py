@@ -54,9 +54,11 @@ class _LoopAgent:
     """What a runner needs of an agent, but for a run() of its own."""
 
     name = "own-loop"
+    cycle_count = 0
 
-    def on_cycle(self, listener: Any) -> None:
+    def on_cycle(self, listener: Any) -> Any:
         """It completes no cycle."""
+        return lambda: None
 
     def stop(self) -> None:
         """Nothing to stop."""
@@ -109,8 +111,9 @@ class _FastAgent(_LoopAgent):
         self.loop = loop
         self.completed: Any = None  # what is called with the count at each
 
-    def on_cycle(self, listener: Any) -> None:
+    def on_cycle(self, listener: Any) -> Any:
         self.completed = listener
+        return lambda: None
 
     def run(self) -> None:
         done = threading.Event()
@@ -426,9 +429,9 @@ class TestAgentRunnerService:
     """External agents' runners, spawned on their program's Services, join and leave a real hub."""
 
     @pytest.fixture
-    def hub_on_port(self, test_logger):
+    def hub_on_port(self, runtime):
         """A started hub, and its bus's port."""
-        with hub_on_a_free_port(test_logger) as started:
+        with hub_on_a_free_port(runtime) as started:
             yield started
 
     @pytest.fixture

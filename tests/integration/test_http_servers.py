@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import httpx
 import pytest
 from appinfra import DotDict
+from appinfra.runtime import Runtime
 from fastapi import APIRouter
 
 from llm_gent.cli.tools.serve import ServeTool
@@ -96,7 +97,8 @@ class TestServe:
         """A client of the server, whose hub has one agent, "a", which completes three cycles."""
         monkeypatch.setattr(ServeTool, "lg", test_logger)
         with contextlib.ExitStack() as started:  # stops what has started, also when a step fails
-            hub, bus_port = started.enter_context(hub_on_a_free_port(test_logger))
+            runtime = started.enter_context(Runtime(test_logger))
+            hub, bus_port = started.enter_context(hub_on_a_free_port(runtime))
             hub.start_agent("a", DotDict(_echo_config("a", "thread") | {"own_cycles": True}))
             server, url = _start_server(bus_port)
             started.callback(server.stop)

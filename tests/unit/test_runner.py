@@ -647,6 +647,22 @@ class TestManagedLifecycle:
             managed_runner._activity.recv(0)
         mock_agent.stop.assert_called_once_with()
 
+    def test_disconnect_ends_the_agents_reports_to_it(self, managed_runner, mock_agent):
+        """The agent may run again, with a runner of that run's own."""
+        managed_runner.disconnect()
+
+        mock_agent.on_cycle.return_value.assert_called_once_with()
+
+    async def test_only_the_cycles_of_its_own_run_are_reported(self, mock_agent):
+        mock_agent.cycle_count = 5
+        runner = _managed(mock_agent)
+        self._serve_on(runner, asyncio.get_running_loop())
+
+        mock_agent.on_cycle.call_args.args[0](6)
+        await asyncio.sleep(0)
+
+        assert runner._activity.recv(0).stats == AgentStats(ticks=1)
+
     async def test_a_cycle_is_reported_at_the_event_loops_next_turn(
         self, managed_runner, mock_agent
     ):

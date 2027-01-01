@@ -23,6 +23,7 @@ from llm_gent.core.traits import BusTrait
 from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.runtime.service import (
     AgentService,
+    BuiltAgentService,
     OwnPlatform,
     mailbox_config_of,
     spawn_agent,
@@ -715,3 +716,57 @@ class TestExtractSchedule:
             given,
         )
         assert svc._extract_schedule() is None
+
+
+# =============================================================================
+# BuiltAgentService
+# =============================================================================
+
+
+class TestBuiltAgentService:
+    """The service of an agent that the program has built."""
+
+    @pytest.fixture
+    def agent(self, platform):
+        agent = MagicMock(platform=platform)
+        agent.name = "test-agent"
+        return agent
+
+    @pytest.fixture
+    def service(self, lg, config, given, agent):
+        svc = BuiltAgentService(lg, "test-agent", config, build=lambda: agent, **given)
+        svc.stopping = StopSignal()
+        return svc
+
+    @pytest.fixture(autouse=True)
+    def runner_cls(self):
+        with patch("llm_gent.runtime.service.ManagedAgentRunner") as runner_cls:
+            yield runner_cls
+
+    def test_it_runs_the_agent_built_and_leaves_the_platform_open(
+        self, service, agent, platform, runner_cls
+    ):
+        asyncio.run(service.setup())
+        asyncio.run(service.finalize())
+
+        assert runner_cls.call_args.kwargs["agent"] is agent
+        platform.close.assert_not_called()
+
+    @pytest.mark.parametrize(
+        ("other", "refused"),
+        [
+            ({"platform": MagicMock()}, "agent test-agent was built on another platform"),
+            ({"name": "b"}, "agent test-agent was built again as b"),
+        ],
+    )
+    def test_one_that_does_not_fit_is_stopped_without_a_run(
+        self, service, agent, runner_cls, other, refused
+    ):
+        """What a function builds for a restart may be another than at first."""
+        agent.configure_mock(**other)
+
+        with pytest.raises(ValueError, match=refused):
+            asyncio.run(service.setup())
+
+        runner_cls.assert_not_called()
+        agent.stop.assert_called_once_with()

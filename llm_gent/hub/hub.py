@@ -7,9 +7,9 @@ The Hub is the single coordinator for a swarm. It owns:
 - Unified agent registry (membership, health, config, state)
 - appinfra Services (injected agents as services, with restart policies)
 
-It is given what it shares with the rest of its program, and ends none of it:
-- the runtime its services run on
-- the platform that its agents on a thread are built on
+It is a service itself, on the runtime of its program. It is given what it shares with the rest of
+that, and ends none of it:
+- the platform that its agents in this process are built on
 - the program's bus: the hub asks agents of other programs over it, its own (injected) ones through
   a mailbox each. One of those with a BusTrait is on the bus too, to ask other agents and be asked
   by them
@@ -21,13 +21,13 @@ from __future__ import annotations
 
 import itertools
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
-from appinfra.runtime import FlatTimeout, Runtime, Scope, Target, Task
-from appinfra.service import RestartPolicy, Services, ServiceTask
+from appinfra.runtime import FlatTimeout, Scope, Target, this_task
+from appinfra.service import RestartPolicy, Service, Services, ServiceTask
 
 from ..bus.client import HUB
 from ..bus.protocol import (
@@ -48,15 +48,19 @@ from ..bus.protocol import (
     UnregisterResponse,
 )
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, CoordinatorBusConfig, ZMQCoordinatorBus
+from ..core.agent import RunnableAgent
 from ..core.platform import Config as PlatformConfig
 from ..core.platform import Platform
 from ..mailbox import Config as MailboxConfig
 from ..runtime.asker import Asker
 from ..runtime.service import (
     AgentService,
+    BaseAgentService,
+    BuiltAgentService,
     OwnPlatform,
     end_agent,
     mailbox_config_of,
+    require_platform,
     spawn_agent,
     stop_agent,
     target_of,
@@ -92,30 +96,33 @@ class HubConfig:
     stop_timeout: float = 30.0
 
 
-class Hub(Asker):
-    """Swarm hub coordinator.
+class Hub(Asker, Service):
+    """Swarm hub coordinator, an appinfra Service: spawn it once, on the Services its bus is on.
 
     Single entry point for all agent operations: registration, lifecycle,
-    communication, and monitoring. ``runtime``, ``bus`` and ``platform`` are the program's, which
+    communication, and monitoring. ``bus`` and ``platform`` are the program's, which
     ends them after the hub. An agent in a process of its own opens a platform there, from
     ``platform_config``.
 
     Usage::
 
-        hub = Hub(lg, config, runtime, bus, platform, platform_config)  # before the bus runs
-        services.spawn(bus).wait_ready()
-        hub.start()
+        hub = Hub(lg, config, bus, platform, platform_config)  # before the bus runs
+        services.spawn(bus)
+        services.spawn(hub).wait_ready()
         hub.start_agent("my-agent", agent_config)
         answer = hub.ask("my-agent", "hello")
         hub.ask("my-agent", "and again", session=answer.session)
         hub.stop()
     """
 
+    name = "hub"
+    default_target = Target.LOCAL  # where who asks it is
+    depends_on = (ZMQCoordinatorBus.name,)
+
     def __init__(
         self,
         lg: Logger,
         config: HubConfig,
-        runtime: Runtime,
         bus: ZMQCoordinatorBus,
         platform: Platform,
         platform_config: PlatformConfig,
@@ -131,10 +138,8 @@ class Hub(Asker):
         self._bus = bus
         self._client = bus.client(HUB)
         self._registry = Registry(dead_timeout=config.dead_timeout)
-        self._runtime = runtime
-        self._scope: Scope[Task] = Scope(runtime)  # what the hub runs there, for its stop to end
-        self._runs = RunsService(self._registry, self._scope)
-        self._services: Services | None = None  # started by start()
+        self._runs = RunsService(self._registry)
+        self._services: Services | None = None  # started by setup()
         # The injected agents by name, starting ones too: a token of the start each came from
         self._injected: dict[str, object] = {}
         self._on_bus: set[str] = set()  # those of them that other programs know to be on the bus
@@ -159,17 +164,25 @@ class Hub(Asker):
     # Hub lifecycle
     # =========================================================================
 
-    def start(self) -> None:
-        """Start the hub's own services; from then on it starts agents. A hub runs once."""
-        spawner = RunSpawner(self._runtime, self._registry)
-        self._services = Services.start(spawner, scope=self._scope)
-        self._services.spawn(self._runs)
-        heartbeat = HeartbeatService(self._lg, self._bus, self._config.health_check_interval)
-        self._services.spawn(heartbeat)
+    def setup(self) -> None:
+        """Start the hub's own services; from then on it starts agents."""
+        me = this_task()
+        services = Services.start(RunSpawner(me, self._registry), scope=Scope(me))
+        services.spawn(self._runs)
+        services.spawn(HeartbeatService(self._lg, self._bus, self._config.health_check_interval))
+        self._services = services
         self._lg.info("hub started")
 
+    def run(self) -> None:
+        """Wait for the stop: the hub works on the threads of who calls it, and in its services."""
+        self.stopping.wait()
+
+    def finalize(self) -> None:
+        """Stop the agents and the hub's services, unless :meth:`stop` has."""
+        self.stop()
+
     def stop(self, reason: str = "") -> None:
-        """Stop all agents, then the hub's own services; its bus, platform and runtime run on.
+        """Stop all agents, then the hub for good; its bus and platform run on.
 
         Sequence:
         1. End the heartbeat service (no more challenges).
@@ -181,7 +194,8 @@ class Hub(Asker):
         Takes at most ``stop_timeout``, the grace period and a few seconds. Does nothing on a hub
         that is not running.
         """
-        if self._services is None:
+        services = self._services
+        if services is None:
             return
         self._end_heartbeat()
         self._broadcast_shutdown(reason)
@@ -189,9 +203,9 @@ class Hub(Asker):
         self._stop_injected()
         self._await_agents_leaving()
 
-        self._services.cancel(self._config.stop_timeout).join()
-        self._scope.cancel().join()  # an ask whose reply is not read on would wait there for good
-        self._services = None  # last: a stop that was interrupted can be repeated
+        services.cancel(self._config.stop_timeout).join()
+        self._services = None  # not before: a stop that was interrupted can be repeated
+        self.retire()
         self._lg.info("hub stopped")
 
     def _stop_injected(self) -> None:
@@ -269,7 +283,7 @@ class Hub(Asker):
     # =========================================================================
 
     def start_agent(self, name: str, config: DotDict) -> AgentEntry:
-        """Start an injected agent as a service on the hub's runtime.
+        """Start an injected agent, built from its config where its ``execution`` has it run.
 
         Registers the agent and spawns an AgentService with restart policy, returning once it
         can be asked: by the hub alone, unless it has a ``BusTrait``.
@@ -277,16 +291,47 @@ class Hub(Asker):
         Raises:
             ValueError: The name is taken: by a running agent or by the hub.
         """
+        return self._start(name, config, lambda: self._spawn_service(name, config))
+
+    def spawn(self, agent: RunnableAgent | Callable[[], RunnableAgent]) -> AgentEntry:
+        """Start an injected agent that was built on the hub's platform, in this process.
+
+        As :meth:`start_agent`, whatever ``execution`` its config has. The hub starts and stops it
+        from here on. After a failure the same agent runs again; if ``agent`` is a function, it is
+        called for each run and builds a new one.
+
+        Raises:
+            ValueError: The name is taken, or the agent was built on another platform.
+        """
+        if isinstance(agent, RunnableAgent):
+            built = agent
+            return self._start_built(built, lambda: built)
+        first = agent()
+        try:
+            return self._start_built(first, agent)
+        except BaseException:
+            first.stop()  # it may run already, and nobody else has it
+            raise
+
+    def _start_built(self, first: RunnableAgent, build: Callable[[], RunnableAgent]) -> AgentEntry:
+        """Start agent *first*; *build* gives the one for each later run."""
+        require_platform(first, self._platform)
+        name, config = first.name, first.config
+        return self._start(name, config, lambda: self._spawn_built(first, build))
+
+    def _start(self, name: str, config: DotDict, spawn: Callable[[], ServiceTask]) -> AgentEntry:
+        """Start agent *name*, whose service *spawn* spawns, once its name is free and its turn."""
         self._require_free(name)  # at once: a start or stop of it under way may take long
         with self._turn(name):
             self._require_free(name)
-            entry = self._start_injected(name, config)
+            entry = self._start_injected(name, config, spawn)
         self._lg.info("agent started", extra={"agent": name})
         return entry
 
-    def _start_injected(self, name: str, config: DotDict) -> AgentEntry:
+    def _start_injected(
+        self, name: str, config: DotDict, spawn: Callable[[], ServiceTask]
+    ) -> AgentEntry:
         """Take the name and start the agent's service; if that fails, give the name up."""
-        config["name"] = name
         start = object()
         self._injected[name] = start  # first, so a stop() meanwhile ends it with the others
         entry = self._registry.claim(name, AgentType.INJECTED, config=config)
@@ -296,7 +341,7 @@ class Hub(Asker):
 
         self._lg.info("starting agent...", extra={"agent": name})  # names one whose start hangs
         try:
-            self._spawn_service(name, config)
+            spawn()
         except Exception:
             if self._injected.get(name) is start:  # else a signal's stop() here gave it up
                 self._registry.unregister(name)
@@ -313,7 +358,7 @@ class Hub(Asker):
         if (
             name in self._injected
             or self._registry.get(name) is not None
-            or name in (HUB, ZMQCoordinatorBus.name, RunsService.name, HeartbeatService.NAME)
+            or name in (HUB, RunsService.name, HeartbeatService.NAME)
         ):
             raise ValueError(f"agent name {name} is taken")
 
@@ -330,12 +375,10 @@ class Hub(Asker):
         it shares with the others there, ``"process"`` (default) in a process of its own, on one of
         its own. Each run, restarts included, gets an AgentService of its own.
         """
+        config["name"] = name
         target = target_of(config)
-        runs = itertools.count()
 
-        def make() -> AgentService:
-            if next(runs) > 0:
-                self._registry.increment_restart(name)
+        def make(run: int) -> AgentService:
             return AgentService(
                 lg=self._lg,
                 agent_name=name,
@@ -347,6 +390,36 @@ class Hub(Asker):
                 factory_module=config.get("module", self._factory_module),
             )
 
+        return self._spawn_runs(name, make, target)
+
+    def _spawn_built(self, first: RunnableAgent, build: Callable[[], RunnableAgent]) -> ServiceTask:
+        """Spawn the service of an agent built already, as :meth:`_spawn_service` does."""
+
+        def make(run: int) -> BuiltAgentService:
+            return BuiltAgentService(
+                lg=self._lg,
+                agent_name=first.name,
+                config=first.config,
+                platform=self._platform,
+                build=build if run > 0 else lambda: first,
+                runs=self._runs.chan,
+                mailbox_config=mailbox_config_of(first.config, self._config.mailbox),
+            )
+
+        return self._spawn_runs(first.name, make, Target.LOCAL)
+
+    def _spawn_runs(
+        self, name: str, make: Callable[[int], BaseAgentService], target: Target
+    ) -> ServiceTask:
+        """Spawn agent *name* with restart policy; *make* gives a run its service, from run 0 on."""
+        runs = itertools.count()
+
+        def make_next() -> BaseAgentService:
+            run = next(runs)
+            if run > 0:
+                self._registry.increment_restart(name)
+            return make(run)
+
         policy = RestartPolicy(
             on="failure",
             max_restarts=self._config.max_restarts,
@@ -354,16 +427,16 @@ class Hub(Asker):
         )
         return spawn_agent(
             self._started_services(),
-            make,
+            make_next,
             target=target,
             restart=policy,
             stop_timeout=self._config.stop_timeout,
         )
 
     def _started_services(self) -> Services:
-        """The hub's services; RuntimeError before start() or after stop()."""
+        """The hub's services; RuntimeError unless it runs."""
         if self._services is None:
-            raise RuntimeError("hub is not started")
+            raise RuntimeError("the hub is not running")
         return self._services
 
     def stop_agent(self, name: str) -> None:

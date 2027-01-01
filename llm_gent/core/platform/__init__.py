@@ -8,6 +8,8 @@
 - :class:`Platform` — holds the factories, the trait registry and one SAIA per
   role, and closes what it owns. Also exported as :class:`llm_gent.core.Platform`.
 - :class:`SAIAFactory` — how a role becomes a SAIA instance.
+- :class:`~.service.PlatformService` — runs a platform with the bus, the hub and the agents.
+  Import it from ``llm_gent``: the hub needs this package, which therefore cannot import it.
 
 Consumers usually alias the factory: ``from llm_gent.core.platform import Factory as
 PlatformFactory``.

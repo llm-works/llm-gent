@@ -720,6 +720,23 @@ class TestAgentExecution:
 
         assert told == [("first", 1), ("second", 1), ("first", 2), ("second", 2)]
 
+    def test_a_listener_can_be_removed_even_as_it_is_told(self, agent_with_saia):
+        """The others are still told of that cycle; removing it again does nothing."""
+        told = []
+
+        def once(cycles: int) -> None:
+            told.append(("once", cycles))
+            remove()
+
+        remove = agent_with_saia.on_cycle(once)
+        agent_with_saia.on_cycle(lambda cycles: told.append(("always", cycles)))
+
+        agent_with_saia.run_once()
+        agent_with_saia.run_once()
+        remove()
+
+        assert told == [("once", 1), ("always", 1), ("always", 2)]
+
     def test_each_listener_is_told_once_the_agent_has_stopped(self, mock_logger):
         from llm_gent.agents.default import ChatAgent
 
