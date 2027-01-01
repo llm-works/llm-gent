@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
-from typing import Any
+from collections.abc import Callable, Mapping
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from appinfra import DotDict
 from appinfra.log import Logger
+from appinfra.runtime import Runtime
 from llm_infer.client import ChatClient, EmbeddingClient
 from llm_infer.client import Factory as LLMClientFactory
 from llm_kelt.core import Database
@@ -26,6 +27,12 @@ from ..traits.factory import Factory as TraitFactory
 from ..traits.registry import Registry as TraitRegistry
 from ._platform import Closeable, Platform, SAIAFactory, close_resources, stop_traits
 from .config import Config
+
+
+if TYPE_CHECKING:  # it needs the hub, which needs this package
+    from .service import PlatformServiceConfig, RunningPlatform
+
+PlatformT = TypeVar("PlatformT", bound=Platform)
 
 
 class Factory:
@@ -48,6 +55,10 @@ class Factory:
     Example:
         async with PlatformFactory(lg).from_config({}) as platform:
             ...
+
+        with PlatformFactory(lg).create({"llm": llm_settings}) as platform:
+            platform.spawn(AgentFactory(platform).create("You are a writer.", name="writer"))
+            print(platform.hub.ask("writer", "Hello").response)
 
         llm = LLMClientFactory(lg).openai(base_url="http://localhost:8000/v1")
         platform = PlatformFactory(lg).with_llm(llm).from_config({})
@@ -95,6 +106,38 @@ class Factory:
             The platform, owning the clients built here.
         """
         settings = config if isinstance(config, Config) else Config.model_validate(config)
+        return self._build(settings, Platform)
+
+    def create(
+        self, config: PlatformServiceConfig | Mapping[str, Any], runtime: Runtime | None = None
+    ) -> RunningPlatform:
+        """Start a platform with a hub, and agents under it, that runs until it is closed.
+
+        Args:
+            config: The settings, or a mapping validated into them: the sections of
+                :meth:`from_config`, ``hub`` and ``variables``.
+            runtime: The program's. Without it the platform makes one of its own: a program that
+                has a runtime and does not pass it ends up with two.
+
+        Raises:
+            ValueError: The factory has a bus: the platform's is its hub's.
+            RuntimeError: On an event loop's thread, which the start would block: there, call it
+                through ``asyncio.to_thread()``.
+            Exception: What the start failed with, such as a ``zmq.ZMQError`` for a port in use.
+        """
+        from .service import PlatformServiceConfig, start  # needs the hub, which needs this package
+
+        if self._bus is not None:
+            raise ValueError("a platform with a hub has the hub's bus: leave out with_bus()")
+        settings = (
+            config
+            if isinstance(config, PlatformServiceConfig)
+            else PlatformServiceConfig.model_validate(config)
+        )
+        return start(self._lg, settings, self, runtime)
+
+    def _build(self, settings: Config, platform_class: Callable[..., PlatformT]) -> PlatformT:
+        """A ``platform_class`` of the parts that ``settings`` describe."""
         router_config = settings.router_config()
         owned: list[Closeable] = []
         try:
@@ -111,7 +154,7 @@ class Factory:
             "platform built",
             extra={"default": router_config.get("default"), "memory": memory is not None},
         )
-        return Platform(
+        return platform_class(
             self._lg,
             config=settings,
             llm=router,

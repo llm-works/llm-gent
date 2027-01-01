@@ -18,7 +18,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Sequence
 from types import TracebackType
-from typing import Any, Protocol
+from typing import Any, Protocol, Self
 
 from appinfra.log import Logger
 from llm_infer.client import ChatClient
@@ -214,22 +214,26 @@ class Platform:
         self._closed = True
         self._stop_traits()
         try:
-            for resource in self._owned:
-                aclose = getattr(resource, "aclose", None)
-                if aclose is None:
-                    continue
-                try:
-                    await aclose()
-                except Exception as e:
-                    self._lg.warning(
-                        "platform resource aclose failed",
-                        extra={"resource": type(resource).__name__, "exception": e},
-                    )
+            await self._aclose_owned()
         finally:
             close_resources(self._lg, self._owned)
             self._lg.debug("platform closed", extra={"closed": len(self._owned)})
 
-    def __enter__(self) -> Platform:
+    async def _aclose_owned(self) -> None:
+        """Close the owned resources' async clients; a failure is logged and the rest still close."""
+        for resource in self._owned:
+            aclose = getattr(resource, "aclose", None)
+            if aclose is None:
+                continue
+            try:
+                await aclose()
+            except Exception as e:
+                self._lg.warning(
+                    "platform resource aclose failed",
+                    extra={"resource": type(resource).__name__, "exception": e},
+                )
+
+    def __enter__(self) -> Self:
         """Use the platform in a ``with`` block; it closes at the end."""
         return self
 
@@ -242,7 +246,7 @@ class Platform:
         """Close the owned resources."""
         self.close()
 
-    async def __aenter__(self) -> Platform:
+    async def __aenter__(self) -> Self:
         """Use the platform in an ``async with`` block; it closes at the end."""
         return self
 

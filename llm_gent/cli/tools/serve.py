@@ -7,21 +7,20 @@ from __future__ import annotations
 
 import argparse
 import signal
-from collections.abc import Callable, Generator, Hashable, Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Generator, Hashable
+from contextlib import closing
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
 from appinfra import DotDict
 from appinfra.app.fastapi import Lazy, Server, ServerBuilder
 from appinfra.app.tools import Tool, ToolConfig
-from appinfra.runtime import Inbox, Runtime
-from appinfra.service import NotReadyError, Services
+from appinfra.runtime import Inbox
 
 
 if TYPE_CHECKING:
     from ...bus.protocol import Response as BusResponse
-    from ...core.platform.service import PlatformService, PlatformServiceConfig
+    from ...core.platform.service import PlatformServiceConfig, RunningPlatform
     from ...core.traits.builtin.memory import MemoryConfig
     from ...hub import Hub
     from ...runtime.server.config import AgentServerConfig
@@ -72,35 +71,18 @@ class ServeTool(Tool):
         config = AgentServerConfig.from_dict(raw_config)
         self._apply_cli_overrides(config)
 
-        with self._running_platform(config) as platform:
-            hub = platform.hub
-            self._start_agents(hub, config)
-            self._log_startup(config, hub)
-            self._run_server(config, platform, hub)
+        with self._create_platform(config) as platform:
+            self._start_agents(platform.hub, config)
+            self._log_startup(config, platform.hub)
+            self._run_server(config, platform)
 
         return 0
 
-    @contextmanager
-    def _running_platform(self, config: AgentServerConfig) -> Iterator[PlatformService]:
-        """The platform, bus and hub on this program's one runtime; all end with the block.
+    def _create_platform(self, config: AgentServerConfig) -> RunningPlatform:
+        """The platform that the agents run on, started."""
+        from ...core.platform import Factory as PlatformFactory
 
-        It raises what they failed with, at the start or since.
-        """
-        from ...core.platform.service import PlatformService
-
-        platform = PlatformService(self.lg, self._platform_config(config))
-        with Runtime(self.lg) as runtime:
-            task = Services.start(runtime).spawn(platform)
-            try:
-                task.wait_ready()
-            except NotReadyError as e:
-                why = e.__cause__ or e  # only the cause names what failed
-                raise why from why.__cause__
-            try:
-                yield platform
-            finally:
-                platform.stop()
-            task.wait()
+        return PlatformFactory(self.lg).create(self._platform_config(config))
 
     def _platform_config(self, config: AgentServerConfig) -> PlatformServiceConfig:
         """The platform's settings, with the command line's variables for its agents' configs."""
@@ -155,14 +137,10 @@ class ServeTool(Tool):
     def _run_server(
         self,
         config: AgentServerConfig,
-        platform: PlatformService,
-        hub: Hub,
+        platform: RunningPlatform,
     ) -> None:
-        """Run the server until a signal, its own end or that of ``platform``, which ends with it.
-
-        ``hub`` is the platform's, which gives it only while it runs.
-        """
-
+        """Run the server until a signal, its own end or that of ``platform``, which ends with it."""
+        hub = platform.hub  # before a signal can end it
         shutdown_state = {"requested": False}
 
         def do_shutdown() -> None:

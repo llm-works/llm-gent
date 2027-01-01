@@ -124,10 +124,10 @@ the hub, which asks them by name, and the bus to other programs:
 ```python
 from appinfra.runtime import Runtime
 from appinfra.service import Services
-from llm_gent import AgentFactory, PlatformService, PlatformServiceConfig
+from llm_gent import AgentFactory, PlatformFactory, PlatformService, PlatformServiceConfig
 
 with Runtime(lg) as runtime:
-    service = PlatformService(lg, PlatformServiceConfig(llm=llm_config))
+    service = PlatformService(lg, PlatformServiceConfig(llm=llm_config), PlatformFactory(lg))
     Services.start(runtime).spawn(service).wait_ready()
 
     service.spawn(AgentFactory(service.platform).create("You are a writer.", name="writer"))

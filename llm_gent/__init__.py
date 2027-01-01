@@ -26,7 +26,7 @@ from .core.llm import (
 )
 from .core.platform import Factory as PlatformFactory
 from .core.platform import Platform
-from .core.platform.service import PlatformService, PlatformServiceConfig
+from .core.platform.service import PlatformService, PlatformServiceConfig, RunningPlatform
 from .core.task import Task, TaskCompletion, TaskResult, TaskStatus
 from .core.tools import (
     BaseTool,
@@ -106,6 +106,7 @@ __all__ = [
     "Platform",
     "PlatformService",
     "PlatformServiceConfig",
+    "RunningPlatform",
     # Factories
     "AgentFactory",
     "PlatformFactory",

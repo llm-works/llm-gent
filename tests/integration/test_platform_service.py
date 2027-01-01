@@ -3,24 +3,35 @@
 
 """A program with a PlatformService: its agents, what they share, and the end of it all."""
 
+import _thread
+import asyncio
 import os
+import signal
 import socket
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any
+from typing import Any, ClassVar
+from unittest.mock import MagicMock
 
 import pytest
+import zmq
 from appinfra import DotDict
 from appinfra.log import Logger
-from appinfra.runtime import Chan, Runtime, this_task
+from appinfra.runtime import Chan, NotRunningError, Runtime, StoppedError, this_task
 from appinfra.service import NotReadyError, Services
+from llm_infer.client import ChatResponse
+from llm_infer.client import Factory as LLMClientFactory
 
 from llm_gent import AgentFactory, BusTrait, Platform, PlatformService, PlatformServiceConfig
 from llm_gent.agents.default import Agent, ChatAgent
 from llm_gent.bus.transport import ZMQCoordinatorBus
+from llm_gent.core import Role
 from llm_gent.core.agent import AskStep, ChatAnswer, OnAskStep
 from llm_gent.core.platform import Factory as PlatformFactory
+from llm_gent.core.platform.service import RunningPlatform
+from llm_gent.flow import Factory as FlowFactory
+from llm_gent.flow import FlowRunner, verb
 from llm_gent.hub import AgentEntry, Hub, HubConfig
 
 from ._zmq import holds, send_until
@@ -94,7 +105,7 @@ def services(runtime):
 @pytest.fixture
 def service(services, test_logger):
     """A platform service that runs."""
-    service = PlatformService(test_logger, _config())
+    service = PlatformService(test_logger, _config(), PlatformFactory(test_logger))
     services.spawn(service).wait_ready()
     yield service
     service.stop()
@@ -187,30 +198,31 @@ class TestSpawn:
         assert entry.run._client.config.capacity == 3
 
 
+@pytest.fixture
+def ended(monkeypatch) -> list[str]:
+    """What has ended, in order: the hub, the bus, the platform, and an agent that adds itself."""
+    ended: list[str] = []
+    end_hub, end_bus, close = Hub.finalize, ZMQCoordinatorBus.finalize, Platform.close
+
+    def finalize_hub(hub: Hub) -> None:
+        end_hub(hub)
+        ended.append("hub")
+
+    async def finalize(bus: ZMQCoordinatorBus) -> None:
+        await end_bus(bus)
+        ended.append("bus")
+
+    def close_platform(platform: Platform) -> None:
+        close(platform)
+        ended.append("platform")
+
+    monkeypatch.setattr(Hub, "finalize", finalize_hub)
+    monkeypatch.setattr(ZMQCoordinatorBus, "finalize", finalize)
+    monkeypatch.setattr(Platform, "close", close_platform)
+    return ended
+
+
 class TestStop:
-    @pytest.fixture
-    def ended(self, monkeypatch) -> list[str]:
-        """What has ended, in order: the agent, the hub, the bus, the platform."""
-        ended: list[str] = []
-        end_hub, end_bus, close = Hub.finalize, ZMQCoordinatorBus.finalize, Platform.close
-
-        def finalize_hub(hub: Hub) -> None:
-            end_hub(hub)
-            ended.append("hub")
-
-        async def finalize(bus: ZMQCoordinatorBus) -> None:
-            await end_bus(bus)
-            ended.append("bus")
-
-        def close_platform(platform: Platform) -> None:
-            close(platform)
-            ended.append("platform")
-
-        monkeypatch.setattr(Hub, "finalize", finalize_hub)
-        monkeypatch.setattr(ZMQCoordinatorBus, "finalize", finalize)
-        monkeypatch.setattr(Platform, "close", close_platform)
-        return ended
-
     @pytest.mark.parametrize("how", ["its stop", "the runtime's end", "its removal"])
     def test_the_agents_end_first_then_what_they_use(self, runtime, service, factory, ended, how):
         agent = factory.build()
@@ -263,31 +275,31 @@ class TestStopDuringTheStart:
     def opened(self, monkeypatch) -> list[Platform]:
         """The platforms that are open."""
         opened: list[Platform] = []
-        from_config, close = PlatformFactory.from_config, Platform.close
+        build, close = PlatformFactory._build, Platform.close
 
-        def open_platform(factory: PlatformFactory, config: Any) -> Platform:
-            opened.append(from_config(factory, config))
+        def open_platform(factory: PlatformFactory, *args: Any) -> Platform:
+            opened.append(build(factory, *args))
             return opened[-1]
 
         def close_platform(platform: Platform) -> None:
             close(platform)
             opened.remove(platform)
 
-        monkeypatch.setattr(PlatformFactory, "from_config", open_platform)
+        monkeypatch.setattr(PlatformFactory, "_build", open_platform)
         monkeypatch.setattr(Platform, "close", close_platform)
         return opened
 
     def test_as_the_platform_is_opened(self, services, test_logger, opened, monkeypatch):
         opening, go = threading.Event(), threading.Event()
-        from_config = PlatformFactory.from_config
+        build = PlatformFactory._build
 
-        def open_slowly(factory: PlatformFactory, config: Any) -> Platform:
+        def open_slowly(factory: PlatformFactory, *args: Any) -> Platform:
             opening.set()
             assert go.wait(LIMIT)
-            return from_config(factory, config)
+            return build(factory, *args)
 
-        monkeypatch.setattr(PlatformFactory, "from_config", open_slowly)
-        service = PlatformService(test_logger, _config())
+        monkeypatch.setattr(PlatformFactory, "_build", open_slowly)
+        service = PlatformService(test_logger, _config(), PlatformFactory(test_logger))
         task = services.spawn(service)
         assert opening.wait(LIMIT)
 
@@ -302,7 +314,7 @@ class TestStopDuringTheStart:
             task.wait_ready(LIMIT)
 
     def test_before_its_run_has_begun(self, services, test_logger, opened):
-        service = PlatformService(test_logger, _config())
+        service = PlatformService(test_logger, _config(), PlatformFactory(test_logger))
 
         service.stop()
 
@@ -332,7 +344,8 @@ def test_a_port_in_use_fails_the_start_and_leaves_nothing_open(runtime, test_log
     monkeypatch.setattr(Platform, "close", lambda platform: closed.append(platform))
     services = Services.start(runtime)
     with socket.create_server(("", 0)) as taken:
-        service = PlatformService(test_logger, _config(taken.getsockname()[1]))
+        config, platforms = _config(taken.getsockname()[1]), PlatformFactory(test_logger)
+        service = PlatformService(test_logger, config, platforms)
 
         with pytest.raises(NotReadyError) as failed:
             services.spawn(service).wait_ready()
@@ -345,7 +358,7 @@ def test_a_port_in_use_fails_the_start_and_leaves_nothing_open(runtime, test_log
 def test_an_agent_in_a_process_of_its_own_opens_a_platform_from_the_settings(runtime, test_logger):
     config = _config()
     config.llm = {"backends": {"local": {"model": "mine"}}}
-    service = PlatformService(test_logger, config)
+    service = PlatformService(test_logger, config, PlatformFactory(test_logger))
     Services.start(runtime).spawn(service).wait_ready()
 
     service.hub.start_agent("a", DotDict({"identity": {"name": "a"}, "module": __name__}))
@@ -353,6 +366,168 @@ def test_an_agent_in_a_process_of_its_own_opens_a_platform_from_the_settings(run
     service.stop()
 
     assert (int(pid) != os.getpid(), model) == (True, "mine")
+
+
+class TestCreate:
+    """The factory's ``create()`` gives a platform that runs, with its hub, until it is closed."""
+
+    #: Of the hub: on any port, without a shutdown grace.
+    SETTINGS: ClassVar[dict[str, Any]] = _config().model_dump(include={"hub"})
+
+    @pytest.fixture
+    def platforms(self, test_logger) -> PlatformFactory:
+        """A factory of platforms whose model says hello."""
+        hello = ChatResponse(content="Hello!")
+        client = LLMClientFactory(test_logger).scripted(lambda _request: hello)
+        return PlatformFactory(test_logger).with_llm(client)
+
+    @staticmethod
+    def _spawn(platform: RunningPlatform, ended: list[str]) -> None:
+        """Start agent "writer", which adds "agent" to ``ended`` once it has stopped."""
+        agent = AgentFactory(platform).create("You are a writer.", name="writer")
+        agent.on_stop(lambda: ended.append("agent"))
+        platform.spawn(agent)
+
+    def test_its_block_ends_all_of_it(self, platforms, ended):
+        """An agent built on it is one its hub takes, with the model the factory was given."""
+        with platforms.create(self.SETTINGS) as platform:
+            self._spawn(platform, ended)
+            assert platform.hub.ask("writer", "Hi!", timeout=LIMIT).response == "Hello!"
+
+        assert ended == ["agent", "hub", "bus", "platform"]
+        assert not platform.running
+        with pytest.raises(RuntimeError, match="not running"):
+            platform.hub.ask("writer", "Hi!", timeout=LIMIT)
+
+    def test_an_async_block_ends_all_of_it(self, platforms, ended):
+        """A client that the platform owns has a side per event loop, which only that can close."""
+        client = MagicMock()
+
+        async def main() -> None:
+            loop = asyncio.get_running_loop()
+
+            async def aclose() -> None:
+                assert asyncio.get_running_loop() is loop
+                ended.append("client")
+
+            client.aclose = aclose
+            async with await asyncio.to_thread(platforms.create, self.SETTINGS) as platform:
+                platform._owned.append(client)
+                await asyncio.to_thread(self._spawn, platform, ended)
+
+        asyncio.run(main())
+
+        assert ended == ["agent", "hub", "bus", "platform", "client"]
+        client.close.assert_called_once_with()
+
+    def test_a_flow_runs_on_it(self, platforms, test_logger):
+        @verb(role=Role(name="any"))
+        async def has_a_bus(ctx: Any) -> bool:
+            return ctx.traits.has(BusTrait)
+
+        async def main() -> bool:
+            flow = FlowFactory(test_logger).create().call(has_a_bus)
+            return await FlowRunner(test_logger, platform=platform).start(flow)
+
+        with platforms.create(self.SETTINGS) as platform:
+            assert asyncio.run(main())
+
+    @pytest.fixture
+    def made(self, monkeypatch) -> list[Runtime]:
+        """The runtimes that platforms have made for themselves."""
+        made: list[Runtime] = []
+
+        def make(lg: Logger) -> Runtime:
+            made.append(Runtime(lg))
+            return made[-1]
+
+        monkeypatch.setattr("llm_gent.core.platform.service.Runtime", make)
+        return made
+
+    def test_a_runtime_given_to_it_runs_on(self, platforms, runtime, ended, made):
+        with platforms.create(self.SETTINGS, runtime):
+            pass
+
+        assert ended == ["hub", "bus", "platform"]
+        assert runtime.spawn(lambda: "runs").wait(LIMIT) == "runs"
+        assert made == []
+
+    def test_one_of_its_own_ends_with_it(self, platforms, made):
+        with platforms.create(self.SETTINGS):
+            [own] = made
+            assert own.spawn(lambda: "runs").wait(LIMIT) == "runs"
+
+        with pytest.raises(NotRunningError):
+            own.spawn(print)
+
+    def test_an_event_loops_thread_is_refused(self, platforms, made):
+        """Before anything is open: the runtime could not be ended there either."""
+
+        async def main() -> None:
+            platforms.create(self.SETTINGS)
+
+        with pytest.raises(RuntimeError, match=r"asyncio\.to_thread"):
+            asyncio.run(main())
+        assert made == []
+
+    def test_a_start_that_fails_raises_what_it_failed_with(self, platforms, ended, made):
+        with (
+            socket.create_server(("", 0)) as taken,
+            pytest.raises(zmq.ZMQError, match="Address already in use"),
+        ):
+            platforms.create(_config(taken.getsockname()[1]))
+
+        assert ended == ["platform"]
+        with pytest.raises(NotRunningError):
+            made[0].spawn(print)
+
+    @pytest.fixture
+    def interruptible(self) -> Generator[None]:
+        """SIGINT raises KeyboardInterrupt, also in a shell's background job, which ignores it."""
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)
+        yield
+        signal.signal(signal.SIGINT, before)
+
+    @pytest.mark.usefixtures("interruptible")
+    def test_an_interrupt_of_the_start_leaves_nothing_open(self, platforms, ended, monkeypatch):
+        def interrupted(_bus: ZMQCoordinatorBus) -> None:
+            _thread.interrupt_main()  # as SIGINT does
+            this_task().stop.wait(LIMIT)
+            raise StoppedError
+
+        monkeypatch.setattr(ZMQCoordinatorBus, "bind", interrupted)
+
+        with pytest.raises(KeyboardInterrupt):
+            platforms.create(self.SETTINGS)
+        assert ended == ["platform"]
+
+    def test_its_block_raises_what_it_has_failed_with(self, platforms):
+        """In place of an error in the block: that comes from the failure, as a rule."""
+        with (
+            pytest.raises(RuntimeError, match="hub-bus has ended"),
+            platforms.create(self.SETTINGS) as platform,
+        ):
+            self._end_the_bus(platform)
+            platform.hub.ask("writer", "Hi!", timeout=LIMIT)
+
+    def test_an_interrupt_in_its_block_goes_on(self, platforms):
+        with (
+            pytest.raises(KeyboardInterrupt),
+            platforms.create(self.SETTINGS) as platform,
+        ):
+            self._end_the_bus(platform)
+            raise KeyboardInterrupt
+
+    @staticmethod
+    def _end_the_bus(platform: RunningPlatform) -> None:
+        """End the bus, as a failure of it does; returns once all has ended."""
+        platform._service._opened.services.remove("hub-bus")
+        _until(lambda: not platform.running)
+
+    def test_its_bus_is_that_of_its_hub(self, platforms):
+        """One of another hub would take its agents there, unknown to its own."""
+        with pytest.raises(ValueError, match="with_bus"):
+            platforms.with_bus(MagicMock()).create(self.SETTINGS)
 
 
 def test_an_agent_with_a_bus_trait_reaches_the_others(service, factory):
