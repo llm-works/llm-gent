@@ -43,8 +43,8 @@ class LearnBackendConfig(BaseModel):
     """The memory's database schema, ``name`` and ``enforce``; ``schema`` is pydantic's own name."""
 
 
-class TaskConfigYAML(BaseModel):
-    """Task configuration from YAML."""
+class TaskConfig(BaseModel):
+    """An agent's task: what it is to do, and its limits."""
 
     description: str
     output_schema: dict[str, Any] | None = None
@@ -54,8 +54,8 @@ class TaskConfigYAML(BaseModel):
     """Maximum seconds for task execution. 0 means no limit."""
 
 
-class ScheduleConfigYAML(BaseModel):
-    """Schedule configuration from YAML."""
+class ScheduleConfig(BaseModel):
+    """When an agent runs by itself."""
 
     interval: int
     """Seconds between automatic executions."""
@@ -78,8 +78,8 @@ class EventHandlerConfig(BaseModel):
     """Prompt composition layers (identity, method, context, task/question)."""
 
 
-class AgentConfigYAML(BaseModel):
-    """Configuration for a single agent from YAML.
+class AgentConfig(BaseModel):
+    """Configuration of a single agent: an entry of the server's ``agents`` section.
 
     Example:
         codebase-explorer:
@@ -127,13 +127,13 @@ class AgentConfigYAML(BaseModel):
     method: str | None = None
     """Agent's operational method - how it works."""
 
-    task: TaskConfigYAML
+    task: TaskConfig
     """Primary task configuration."""
 
     tools: dict[str, dict[str, Any]] = {}
     """Tool configurations keyed by tool type."""
 
-    schedule: ScheduleConfigYAML | None = None
+    schedule: ScheduleConfig | None = None
     """Optional automatic execution schedule."""
 
     chat: dict[str, Any] | None = None
@@ -239,7 +239,7 @@ class AgentServerConfig(BaseModel):
     hub: HubConfig = Field(default_factory=HubConfig)
     """Hub/bus configuration."""
 
-    agents: dict[str, AgentConfigYAML] = {}
+    agents: dict[str, AgentConfig] = {}
     """Agent definitions keyed by name."""
 
     @field_validator("hub")
