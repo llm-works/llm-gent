@@ -29,7 +29,7 @@ APPINFRA_DEV_TEST_HEALTH := warn
 APPINFRA_DEV_CHECK_EXAMPLES := true
 
 # PyTest and Docstring coverage thresholds
-APPINFRA_PYTEST_COVERAGE_THRESHOLD := 85
+APPINFRA_PYTEST_COVERAGE_THRESHOLD := 93
 APPINFRA_DEV_DOCSTRING_THRESHOLD := 95
 
 # Coverage counts both unit and integration tests (integration exercises the

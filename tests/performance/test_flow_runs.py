@@ -35,14 +35,16 @@ under the GIL; more processes do.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
 import os
 import random
 import statistics
+import sys
 import time
 import tracemalloc
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -371,24 +373,36 @@ async def test_throughput(variant: str) -> None:
     print(json.dumps(figures | _store_figures(bench)))
 
 
+@contextlib.contextmanager
+def coverage_off() -> Iterator[None]:
+    """Keep coverage from tracing this thread; what it allocates would count as the runs'."""
+    # Not the no_cover marker: in a pytest-xdist worker, pytest-cov goes on tracing with it
+    tracer = sys.gettrace()
+    sys.settrace(None)
+    try:
+        yield
+    finally:
+        sys.settrace(tracer)
+
+
 async def traced_peak(variant: str, runs: int) -> int:
     """Peak Python allocations while ``runs`` runs are in flight, over the start."""
     bench = make_bench(make_test_logger(), variant)
     gc.collect()
-    tracemalloc.start()
-    try:
-        base, _ = tracemalloc.get_traced_memory()
-        states = new_states(runs)
-        await asyncio.gather(*(bench.run(s) for s in states))
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    with coverage_off():
+        tracemalloc.start()
+        try:
+            base, _ = tracemalloc.get_traced_memory()
+            states = new_states(runs)
+            await asyncio.gather(*(bench.run(s) for s in states))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
     assert_runs(bench, states)
     return peak - base
 
 
 @pytest.mark.integration  # it measures no time, so it needs no quiet machine
-@pytest.mark.no_cover  # coverage's own allocations would count as the runs'
 @pytest.mark.parametrize("variant", VARIANTS)
 async def test_memory_per_run(variant: str) -> None:
     low, high = SCALE.memory_runs

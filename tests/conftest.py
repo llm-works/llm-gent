@@ -133,22 +133,24 @@ def pytest_configure(config: pytest.Config) -> None:
 
 @pytest.hookimpl(trylast=True)  # of the tests that are left
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Deselect tests that need PG if it cannot be reached; order the rest for the workers."""
+    """Deselect tests that need PG if it cannot be reached; in a worker, order the rest."""
     _deselect_pg(config, items)
-    items[:] = _slow_first(items, int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")))
+    if workers := os.environ.get("PYTEST_XDIST_WORKER_COUNT"):
+        items[:] = _slow_first(items, int(workers))
 
 
 def _slow_first(items: list[pytest.Item], workers: int) -> list[pytest.Item]:
-    """The tests in an order in which each worker starts with its share of the integration tests.
+    """The tests in an order in which each worker starts with its share of the slow ones.
 
-    pytest-xdist first gives every worker an equally long run of consecutive tests. The slow ones,
-    which are integration tests, sit together in a few directories, so few workers would get them.
+    With ``--dist=worksteal``, pytest-xdist first gives every worker an equally long run of
+    consecutive tests. The slow ones, which are all but the unit tests, sit together in a few
+    directories, so few workers would get them.
     """
     pg: list[pytest.Item] = []
     slow: list[pytest.Item] = []
     fast: list[pytest.Item] = []
     for item in items:
-        kind = slow if item.get_closest_marker("integration") else fast
+        kind = fast if item.get_closest_marker("unit") else slow
         (pg if _PG_FIXTURE_GATE in item.fixturenames else kind).append(item)
     pg_workers = min(workers, _PG_WORKERS)
     ordered: list[pytest.Item] = []

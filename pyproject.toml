@@ -78,6 +78,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 addopts = [
     "-n", "auto",  # Parallel execution via pytest-xdist
+    "--dist=worksteal",  # The order of the tests in tests/conftest.py is made for it
     "-v",
     "--tb=short",
     "--strict-markers",
@@ -158,6 +159,7 @@ omit = [
     "*/__pycache__/*",
     "*/llm_gent/cli/*",
     "*/llm_gent/agents/*/cli.py",
+    "*/llm_gent/examples/*",
     "*/llm_gent/flow/testing/*",
 ]
 
