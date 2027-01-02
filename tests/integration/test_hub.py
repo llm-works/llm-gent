@@ -33,7 +33,7 @@ from appinfra.runtime import (
     this_task,
 )
 from appinfra.runtime import Config as RuntimeConfig
-from appinfra.service import NotReadyError, Service, Services
+from appinfra.service import NotReadyError, Service, Services, ServiceTask
 
 from llm_gent.agents.default import Agent, ChatAgent
 from llm_gent.agents.default import Factory as DefaultFactory
@@ -525,13 +525,12 @@ def test_an_agent_whose_config_names_another_is_not_started(hub):
     assert hub.ask("b", "hello", timeout=20.0).response == "b: hello"
 
 
-def test_an_agent_whose_process_was_killed_is_asked_again_once_restarted(hub):
+def test_an_agent_whose_process_was_killed_is_asked_again_once_restarted(hub, next_run):
     hub.start_agent("a", _echo_config("a", "process"))
     first = hub._services.current("a", timeout=5.0)
 
     os.kill(first.process.detail().pid, signal.SIGKILL)
-    first.join()
-    hub._services.current("a", after=first, timeout=30.0).wait_ready()
+    next_run(hub._services, first).wait_ready()
 
     assert hub.ask("a", "hello", timeout=20.0).response == "a: hello"
 
@@ -599,8 +598,11 @@ class TestAKilledAgent:
         assert next(chunks) == AskStep("thinking", {"about": "hang"})
         return chunks
 
-    def _kill(self, hub: Hub) -> None:
-        os.kill(hub._services.current("a", timeout=5.0).process.detail().pid, signal.SIGKILL)
+    def _kill(self, hub: Hub) -> ServiceTask:
+        """Kill the agent's process; the run that this ends."""
+        run = hub._services.current("a", timeout=5.0)
+        os.kill(run.process.detail().pid, signal.SIGKILL)
+        return run
 
     def test_the_ask_fails_as_a_stop_kills_it(self, hub, asked):
         hub.stop_agent("a")
@@ -621,12 +623,13 @@ class TestAKilledAgent:
         with pytest.raises(RuntimeError, match="agent a is not running"):
             hub.ask("a", "hello")
 
-    def test_its_entry_stays_through_the_restart(self, hub, asked):
+    def test_its_entry_stays_through_the_restart(self, hub, asked, next_run):
         entry = hub.registry.get("a")
 
-        self._kill(hub)
+        killed = self._kill(hub)
         with pytest.raises(RuntimeError, match="agent a has stopped"):
             next(asked)
+        next_run(hub._services, killed)
         send_until(lambda: None, holds(lambda: entry.health is AgentHealth.HEALTHY))
 
         assert hub.registry.get("a") is entry
@@ -791,13 +794,14 @@ class TestAgentsWithABusTrait:
         assert joined == AgentJoined(agent_id="a", agent_type="injected")
         assert left == AgentLeft(agent_id="a", reason="shutdown")
 
-    def test_one_whose_process_was_killed_is_back_once_restarted(self, hub, program, start):
+    def test_one_whose_process_was_killed_is_back_once_restarted(
+        self, hub, program, start, next_run
+    ):
         start("a", "process")
         first = hub._services.current("a", timeout=5.0)
 
         os.kill(first.process.detail().pid, signal.SIGKILL)
-        first.join()
-        hub._services.current("a", after=first, timeout=30.0).wait_ready()
+        next_run(hub._services, first).wait_ready()
 
         answer = program.client("b").submit("a", AskRequest(question="hi"), 20.0)
         assert answer.response == "a: hi"

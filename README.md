@@ -1,5 +1,14 @@
 # llm-gent
 
+[![Python](https://img.shields.io/pypi/pyversions/llm-gent)](https://pypi.org/project/llm-gent/)
+![Coverage](https://img.shields.io/badge/coverage-%E2%89%A593%25-brightgreen.svg)
+[![mypy: strict](https://img.shields.io/badge/mypy-strict-brightgreen.svg)](https://mypy-lang.org/)
+[![Typed](https://img.shields.io/badge/typed-PEP%20561-brightgreen.svg)](https://peps.python.org/pep-0561/)
+[![Ruff](https://img.shields.io/badge/linting-ruff-brightgreen)](https://github.com/astral-sh/ruff)
+[![CI](https://github.com/llm-works/llm-gent/actions/workflows/ci.yml/badge.svg)](https://github.com/llm-works/llm-gent/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/llm-gent)](https://pypi.org/project/llm-gent/)
+![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)
+
 Agent framework with trait-based architecture and learning capabilities.
 
 ## Overview

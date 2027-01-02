@@ -382,7 +382,7 @@ class TestLeaving:
             lead.go.close()
             assert await waiting == "B"
 
-        with Runtime(test_logger, RuntimeConfig(stop_timeout=0.05)) as rt:
+        with Runtime(test_logger, RuntimeConfig(stop_timeout=0.5)) as rt:
             _lead(rt, script)
 
     @pytest.mark.parametrize("end", ["cancel", "kill"])

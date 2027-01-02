@@ -28,8 +28,8 @@ APPINFRA_DEV_TEST_HEALTH := warn
 # Run every example script as a `make check` subcheck (mirrors `make examples.check`)
 APPINFRA_DEV_CHECK_EXAMPLES := true
 
-# PyTest and Docstring coverage thresholds
-APPINFRA_PYTEST_COVERAGE_THRESHOLD := 70
+# PyTest and Docstring coverage thresholds; the README's coverage badge repeats the first
+APPINFRA_PYTEST_COVERAGE_THRESHOLD := 93
 APPINFRA_DEV_DOCSTRING_THRESHOLD := 95
 
 # Coverage counts both unit and integration tests (integration exercises the

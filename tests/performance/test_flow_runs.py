@@ -11,13 +11,15 @@ conversation the run carries in its state) and ``check`` (one call), for a
 pass count drawn from the run's seed. Every SAIA and the ``Loop`` are shared
 by all runs, unless a flow is built per run.
 
-Each test prints one JSON line; run ``make test.perf.v`` to see them.
+Each test prints one JSON line; ``pytest -n 0 -s tests/performance`` shows
+them.
 
 - Throughput: wall time, runs and model calls per second, event-loop lag.
   Printed only: a time threshold would only measure the machine.
 - Memory: Python allocations per run in flight (``tracemalloc``), as the
   slope between two sizes so the costs every run shares cancel out. In its
   own test because tracing slows the run; bounded at ``max_bytes_per_run``.
+  An integration test, which ``make check`` runs beside the others.
 - Both check every run: it finished its own passes, its conversation holds
   only its own tasks, and the model saw exactly the calls the runs counted.
 
@@ -33,14 +35,16 @@ under the GIL; more processes do.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import gc
 import json
 import os
 import random
 import statistics
+import sys
 import time
 import tracemalloc
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -369,25 +373,42 @@ async def test_throughput(variant: str) -> None:
     print(json.dumps(figures | _store_figures(bench)))
 
 
+@contextlib.contextmanager
+def coverage_off() -> Iterator[None]:
+    """Take coverage's trace function off; what it allocates would count as the runs'."""
+    # Not the no_cover marker: in a pytest-xdist worker, pytest-cov goes on tracing with it.
+    # Coverage's sys.monitoring core has no trace function: it goes on, and allocates as a line
+    # runs for the first time.
+    tracer = sys.gettrace()
+    sys.settrace(None)
+    try:
+        yield
+    finally:
+        sys.settrace(tracer)
+
+
 async def traced_peak(variant: str, runs: int) -> int:
     """Peak Python allocations while ``runs`` runs are in flight, over the start."""
     bench = make_bench(make_test_logger(), variant)
     gc.collect()
-    tracemalloc.start()
-    try:
-        base, _ = tracemalloc.get_traced_memory()
-        states = new_states(runs)
-        await asyncio.gather(*(bench.run(s) for s in states))
-        _, peak = tracemalloc.get_traced_memory()
-    finally:
-        tracemalloc.stop()
+    with coverage_off():
+        tracemalloc.start()
+        try:
+            base, _ = tracemalloc.get_traced_memory()
+            states = new_states(runs)
+            await asyncio.gather(*(bench.run(s) for s in states))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
     assert_runs(bench, states)
     return peak - base
 
 
+@pytest.mark.integration  # it measures no time, so it needs no quiet machine
 @pytest.mark.parametrize("variant", VARIANTS)
 async def test_memory_per_run(variant: str) -> None:
     low, high = SCALE.memory_runs
+    await traced_peak(variant, low)  # has what is allocated only once in place before it counts
     per_run = (await traced_peak(variant, high) - await traced_peak(variant, low)) / (high - low)
     figures = {"test": "memory", "variant": variant, "runs": [low, high]}
     print(json.dumps(figures | {"bytes_per_run": round(per_run)}))
