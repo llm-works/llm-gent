@@ -538,11 +538,12 @@ def test_it_fails_once_its_bus_or_hub_has_ended(services, service, factory, name
     agent, stopped = factory.build(), threading.Event()
     agent.on_stop(stopped.set)
     service.spawn(agent)
+    run = services.current(service.name, timeout=LIMIT)  # first: there is none once it has ended
 
     service._opened.services.remove(name)
 
     with pytest.raises(RuntimeError, match=f"{name} has ended"):
-        services.current(service.name, timeout=LIMIT).wait(LIMIT)
+        run.wait(LIMIT)
     assert stopped.is_set()
     with pytest.raises(RuntimeError, match="not running"):
         service.hub.ask("a", "hi", timeout=LIMIT)
