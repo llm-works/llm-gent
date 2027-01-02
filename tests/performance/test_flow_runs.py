@@ -11,13 +11,15 @@ conversation the run carries in its state) and ``check`` (one call), for a
 pass count drawn from the run's seed. Every SAIA and the ``Loop`` are shared
 by all runs, unless a flow is built per run.
 
-Each test prints one JSON line; run ``make test.perf.v`` to see them.
+Each test prints one JSON line; ``pytest -n 0 -s tests/performance`` shows
+them.
 
 - Throughput: wall time, runs and model calls per second, event-loop lag.
   Printed only: a time threshold would only measure the machine.
 - Memory: Python allocations per run in flight (``tracemalloc``), as the
   slope between two sizes so the costs every run shares cancel out. In its
   own test because tracing slows the run; bounded at ``max_bytes_per_run``.
+  An integration test, which ``make check`` runs beside the others.
 - Both check every run: it finished its own passes, its conversation holds
   only its own tasks, and the model saw exactly the calls the runs counted.
 
@@ -385,6 +387,8 @@ async def traced_peak(variant: str, runs: int) -> int:
     return peak - base
 
 
+@pytest.mark.integration  # it measures no time, so it needs no quiet machine
+@pytest.mark.no_cover  # coverage's own allocations would count as the runs'
 @pytest.mark.parametrize("variant", VARIANTS)
 async def test_memory_per_run(variant: str) -> None:
     low, high = SCALE.memory_runs

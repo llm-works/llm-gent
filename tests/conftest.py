@@ -3,7 +3,7 @@
 
 """Pytest configuration for llm-gent tests.
 
-Three responsibilities live here:
+Four responsibilities live here:
 
 1. **Plugin registration** — enables :mod:`appinfra.testing` (markers,
    expected-skip machinery), :mod:`appinfra.db.pg.testing` (schema-
@@ -16,7 +16,9 @@ Three responsibilities live here:
    clean when an upstream step (coverage threshold, unrelated failure)
    dumps the log tail — no wall of ``SKIPPED [pg-unavailable]`` lines.
    Mirrors the pattern llm-kelt runs.
-3. **Shared test logger** — creates it once, before any test runs.
+3. **Order of the tests** — has every pytest-xdist worker start with
+   slow tests, so that none is left with them at the end.
+4. **Shared test logger** — creates it once, before any test runs.
 """
 
 from __future__ import annotations
@@ -48,6 +50,9 @@ DEFAULT_PG_CONFIG_PATH = PROJECT_ROOT / "etc" / "pg.yaml"
 _PG_FIXTURE_GATE = "pg_test_config"
 _PG_SKIP_REASON = "[expected] pg-unavailable"
 _PG_STATUS_KEY: pytest.StashKey[dict] = pytest.StashKey()
+
+# Workers that start with PG tests: each keeps its connections to a server that others use, too
+_PG_WORKERS = 2
 
 
 def _get_pg_config_path() -> Path:
@@ -126,7 +131,38 @@ def pytest_configure(config: pytest.Config) -> None:
         )
 
 
+@pytest.hookimpl(trylast=True)  # of the tests that are left
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Deselect tests that need PG if it cannot be reached; order the rest for the workers."""
+    _deselect_pg(config, items)
+    items[:] = _slow_first(items, int(os.environ.get("PYTEST_XDIST_WORKER_COUNT", "1")))
+
+
+def _slow_first(items: list[pytest.Item], workers: int) -> list[pytest.Item]:
+    """The tests in an order in which each worker starts with its share of the integration tests.
+
+    pytest-xdist first gives every worker an equally long run of consecutive tests. The slow ones,
+    which are integration tests, sit together in a few directories, so few workers would get them.
+    """
+    pg: list[pytest.Item] = []
+    slow: list[pytest.Item] = []
+    fast: list[pytest.Item] = []
+    for item in items:
+        kind = slow if item.get_closest_marker("integration") else fast
+        (pg if _PG_FIXTURE_GATE in item.fixturenames else kind).append(item)
+    pg_workers = min(workers, _PG_WORKERS)
+    ordered: list[pytest.Item] = []
+    for worker in range(workers):
+        share = (len(items) - len(ordered)) // (workers - worker)
+        mine = pg[worker::pg_workers] if worker < pg_workers else []
+        mine += slow[worker::workers]
+        rest = max(0, share - len(mine))
+        ordered += mine + fast[:rest]
+        fast = fast[rest:]
+    return ordered
+
+
+def _deselect_pg(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Deselect tests that need PG when the session-start probe failed."""
     status = config.stash.get(_PG_STATUS_KEY, None)
     if status is None or status["available"]:

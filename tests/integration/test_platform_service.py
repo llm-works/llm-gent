@@ -19,7 +19,8 @@ import zmq
 from appinfra import DotDict
 from appinfra.log import Logger
 from appinfra.runtime import Chan, NotRunningError, Runtime, StoppedError, this_task
-from appinfra.service import NotReadyError, Services
+from appinfra.runtime import Config as RuntimeConfig
+from appinfra.service import NotReadyError, Services, ServiceTask
 from llm_infer.client import ChatResponse
 from llm_infer.client import Factory as LLMClientFactory
 
@@ -138,12 +139,16 @@ def factory(service):
     return _Factory(service.platform)
 
 
-def _fail(service: PlatformService, agent: _Fails) -> None:
-    """Have the run of ``agent`` fail; returns once its next one can be asked."""
+def _fail(
+    service: PlatformService,
+    agent: _Fails,
+    next_run: Callable[[Services, ServiceTask], ServiceTask],
+) -> ServiceTask:
+    """Have the run of ``agent`` fail; its next one, which may not be ready yet."""
     services = service.hub._services
     failed = services.current(agent.name, timeout=LIMIT)
     agent.failure.send(RuntimeError("asked to"), timeout=LIMIT)
-    services.current(agent.name, after=failed, timeout=LIMIT).wait_ready(LIMIT)
+    return next_run(services, failed)
 
 
 def _until(check: Callable[[], bool]) -> None:
@@ -152,6 +157,12 @@ def _until(check: Callable[[], bool]) -> None:
 
 
 class TestSpawn:
+    @pytest.fixture
+    def runtime(self, test_logger):
+        """One that gives up an ask held up in a failed run after less than a second, not three."""
+        with Runtime(test_logger, RuntimeConfig(stop_timeout=0.5)) as rt:
+            yield rt
+
     def test_an_agent_that_a_factory_has_started_is_asked_by_name(self, service, monkeypatch):
         """Its stop there tells the factory, which leaves it alone from then on."""
 
@@ -173,21 +184,21 @@ class TestSpawn:
         service.hub.stop_agent("writer")
         assert (agent._started, factory._agents) == (False, {})
 
-    def test_a_restart_runs_the_same_agent_as_new(self, service, factory):
+    def test_a_restart_runs_the_same_agent_as_new(self, service, factory, next_run):
         """What its last run had it tell the hub is over, and its cycles count from 0."""
         agent = factory.build()
         entry = service.spawn(agent)
         _until(lambda: entry.stats.ticks == 1)
 
         for restart in (1, 2):
-            _fail(service, agent)
+            _fail(service, agent, next_run).wait_ready(LIMIT)
 
             _until(lambda count=restart + 1: agent.cycle_count == count)
             _until(lambda: entry.stats.ticks == 1)
             assert entry.restart_count == restart
         assert len(agent._cycle_listeners) == 1
 
-    def test_a_function_builds_an_agent_for_each_run(self, service, factory):
+    def test_a_function_builds_an_agent_for_each_run(self, service, factory, next_run):
         built: list[_Fails] = []
 
         def build() -> _Fails:
@@ -197,12 +208,14 @@ class TestSpawn:
         entry: AgentEntry = service.spawn(build)
         assert [agent._started for agent in built] == [True]
 
-        _fail(service, built[0])
+        _fail(service, built[0], next_run).wait_ready(LIMIT)
 
         assert [agent._started for agent in built] == [False, True]
         assert entry.restart_count == 1
 
-    def test_one_built_for_each_run_is_back_while_an_ask_of_its_last_run_goes_on(self, service):
+    def test_one_built_for_each_run_is_back_while_an_ask_of_its_last_run_goes_on(
+        self, service, next_run
+    ):
         """That ask is in the agent of its run, not in the new one."""
         factory = _HeldUpFactory(service.platform)
         built: list[Any] = []
@@ -216,7 +229,7 @@ class TestSpawn:
             pool.submit(service.hub.ask, "a", "hello", timeout=LIMIT)
             try:
                 assert built[0].asked.wait(LIMIT)
-                _fail(service, built[0])
+                _fail(service, built[0], next_run).wait_ready(LIMIT)
 
                 built[1].go.set()
                 assert service.hub.ask("a", "again", timeout=LIMIT).response == "again"
@@ -235,7 +248,7 @@ class TestSpawn:
         monkeypatch.setattr(service.hub._lg, "warning", warn)
         return waits
 
-    def test_a_stop_ends_the_wait_of_a_restart_for_the_last_ask(self, service, waits):
+    def test_a_stop_ends_the_wait_of_a_restart_for_the_last_ask(self, service, waits, next_run):
         """Left waiting, it would start the agent after the stop."""
         agent, stops = _HeldUpFactory(service.platform).build(), []
         agent.on_stop(lambda: stops.append(agent))
@@ -244,7 +257,7 @@ class TestSpawn:
             pool.submit(service.hub.ask, "a", "hello", timeout=LIMIT)
             try:
                 assert agent.asked.wait(LIMIT)
-                agent.failure.send(RuntimeError("asked to"), timeout=LIMIT)
+                _fail(service, agent, next_run)
                 assert waits.wait(LIMIT)
 
                 pool.submit(service.hub.stop_agent, "a").result(LIMIT)
@@ -254,7 +267,9 @@ class TestSpawn:
         send_until(lambda: None, holds(lambda: self._is_spawned(service, agent)))
         assert (len(stops), agent._started) == (1, True)
 
-    def test_the_same_one_is_back_once_an_ask_of_its_last_run_has_ended(self, service, waits):
+    def test_the_same_one_is_back_once_an_ask_of_its_last_run_has_ended(
+        self, service, waits, next_run
+    ):
         """Its restart waits for that: a refused one would be tried again, and use up another."""
         agent = _HeldUpFactory(service.platform).build()
         entry = service.spawn(agent)
@@ -262,7 +277,7 @@ class TestSpawn:
             pool.submit(service.hub.ask, "a", "hello", timeout=LIMIT)
             try:
                 assert agent.asked.wait(LIMIT)
-                agent.failure.send(RuntimeError("asked to"), timeout=LIMIT)
+                _fail(service, agent, next_run)
                 assert waits.wait(LIMIT)
                 assert agent.cycle_count == 1
             finally:

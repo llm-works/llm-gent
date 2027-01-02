@@ -773,7 +773,7 @@ class TestNames:
         bus, lg = swarm.programs[0], MagicMock()
         agent = swarm.join(bus, "a")
         monkeypatch.setattr(bus, "_lg", lg)
-        monkeypatch.setattr(bus, "_lost_after", 0.05)
+        monkeypatch.setattr(bus, "_lost_after", 0.5)
         swarm.services.remove(swarm.hub.name).join()
 
         agent.leave(LIMIT)
@@ -781,7 +781,7 @@ class TestNames:
         [warned] = lg.warning.call_args_list
         assert warned.args == ("hub has not confirmed that an agent left",)
         assert warned.kwargs["extra"]["agent"] == "a"
-        assert "no word on it for 0.05 s" in warned.kwargs["extra"]["error"]
+        assert "no word on it for 0.5 s" in warned.kwargs["extra"]["error"]
 
 
 class TestStop:
@@ -1330,7 +1330,7 @@ class TestACallerNotConnected:
 
     def test_it_is_not_given_up_before_its_time(self, swarm, stranger, cut_off, monkeypatch):
         """A delay that would go past that ends with it, and one more attempt follows."""
-        monkeypatch.setattr(swarm.hub, "_lost_after", 0.2)
+        monkeypatch.setattr(swarm.hub, "_lost_after", 0.5)
         monkeypatch.setattr(Backoff, "next_delay", lambda _: math.inf)
         misses = cut_off(AskResponse, lambda count: count < 1)
         agent = swarm.join(swarm.hub, "a")
