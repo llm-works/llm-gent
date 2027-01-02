@@ -23,7 +23,6 @@ from ...core._platform import Factory as PlatformFactory
 from ...core.agent import Agent as CoreAgent
 from ...core.agent import Factory as BaseFactory
 from ...core.errors import ConfigError
-from ...core.llm.caller import Caller
 from ...core.tools import FunctionTool, Tool
 from ...core.tools.names import ToolName
 from ...core.traits import TraitName
@@ -219,25 +218,21 @@ class Factory(BaseFactory):
         self._add_saia_trait(agent, dotdict_config)  # type: ignore[arg-type]
         self._configure_event_handlers(agent, dotdict_config)  # type: ignore[arg-type]
 
-        # Add HTTP trait if configured (handled separately from base factory)
-        self._add_http_trait(agent, dotdict_config)  # type: ignore[arg-type]
-
         return agent  # type: ignore[return-value]
 
     def _determine_required_traits(self, config: DotDict) -> list[TraitName]:
         """The factory's ``required_traits`` plus the traits the config's sections declare.
 
-        ``directive`` and ``method`` sections attach their traits, a ``bus`` section,
-        also an empty one, the BusTrait. Memory tools
-        (``remember`` / ``recall``) attach a MemoryTrait when the platform has
+        ``directive`` and ``method`` sections attach their traits, ``bus`` and
+        ``http`` sections, also empty ones, the BusTrait and the HTTPTrait. Memory
+        tools (``remember`` / ``recall``) attach a MemoryTrait when the platform has
         memory; without it those tools are skipped, as the tool factory reports.
         A config's ``traits.required`` replaces both.
         """
         if "required" in config.get("traits", {}):
             return super()._determine_required_traits(config)
         traits = [name for section, name in _SECTION_TRAITS if config.get(section)]
-        if config.get("bus") is not None:
-            traits.append(TraitName.BUS)
+        traits += _opt_ins(config)
         tools = config.get("tools") or {}
         if self._platform.traits.has(MemoryTrait) and any(t in tools for t in _MEMORY_TOOLS):
             traits.append(TraitName.MEMORY)
@@ -255,30 +250,6 @@ class Factory(BaseFactory):
             system_prompt=system_prompt,
         )
         agent.add_trait(SAIATrait(agent, self._get_backend(), saia_config))
-
-    def _add_http_trait(self, agent: Agent, config: dict[str, Any]) -> None:
-        """Add HTTPTrait with HTTPHandler if HTTP is configured.
-
-        Args:
-            agent: Agent instance to add HTTP trait to.
-            config: Configuration dictionary (may contain 'http' section).
-        """
-        http_config_dict = config.get("http")
-        if not http_config_dict:
-            return
-
-        from ...core.traits.builtin.http import HTTPConfig, HTTPTrait
-        from .http import HTTPHandler
-
-        # Create HTTPHandler to handle protocol methods; its model calls use the platform's router
-        handler = HTTPHandler(agent, Caller(self._lg, self._platform.llm))
-
-        # Parse HTTP config (dict with host, port, title, description)
-        http_config = HTTPConfig(**http_config_dict)
-
-        # Create and attach HTTPTrait with handler
-        agent.add_trait(HTTPTrait(agent, config=http_config, handler=handler))
-        self._lg.debug("http trait added", extra={"agent": agent.name})
 
     def _build_system_prompt(self, agent: Agent) -> str | None:
         """Build system prompt from identity and method traits."""
@@ -417,6 +388,12 @@ def _session_storage(platform: Platform) -> SessionStorage | None:
         return None
     database = memory.database.scoped(memory.default_schema)
     return DbSessionStorage(platform.logger, database.session)
+
+
+def _opt_ins(config: DotDict) -> list[TraitName]:
+    """The traits that a section attaches by being there."""
+    sections = (("bus", TraitName.BUS), ("http", TraitName.HTTP))
+    return [name for section, name in sections if config.get(section) is not None]
 
 
 def _task_setting(config: dict[str, Any], key: str) -> Any:

@@ -166,19 +166,15 @@ def pg_test_config() -> dict[str, object]:
     don't fire.
     """
     env_url = os.environ.get("APPINFRA_TEST_PG_URL") or os.environ.get("DATABASE_URL")
-    if env_url:
-        return {
-            "url": env_url,
-            "create_db": True,
-            "readonly": False,
-            "pool_pre_ping": True,
-        }
-    url = _load_pg_url_from_config()
+    url = env_url or _load_pg_url_from_config()
     if not url:
         pytest.skip(_PG_SKIP_REASON)
     return {
         "url": url,
         "create_db": True,
+        # In the public schema, for all: kelt would have it in the schema of the first test
+        # that needs it, where no other test finds it
+        "extensions": ["vector"],
         "readonly": False,
         "pool_pre_ping": True,
     }

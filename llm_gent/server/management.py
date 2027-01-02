@@ -1,32 +1,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright 2026 The llm-gent Authors
 
-"""Agent management routes.
+"""The routes of the platform's web server.
 
-REST API for managing agent lifecycle via the hub.
+REST API for the agents of its hub: to list and stop them, and to reach those that answer over
+HTTP, also at routes of their own.
 Routes use IPC to communicate with the main process, where the hub runs.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from contextlib import contextmanager
 from typing import Any, cast
 from uuid import uuid4
 
+from appinfra.runtime import BacklogError, StoppedError
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
+from pydantic_core import from_json
 
-from ...bus import protocol as bus
+from ..bus import protocol as bus
+from ..core.traits.builtin.http import METHODS
 from .protocol.management import (
-    AskAgentRequest,
-    FeedbackAgentRequest,
-    FeedbackAgentResponse,
+    SPARE_PLACES,
+    FailedResponse,
+    ForwardRequest,
     GetAgentRequest,
     GetAgentResponse,
-    GetInsightsRequest,
-    GetInsightsResponse,
     ListAgentsRequest,
     ListAgentsResponse,
     MgmtHealthRequest,
@@ -90,21 +93,6 @@ class FeedbackResponse(BaseModel):
     success: bool
 
 
-class InsightResponse(BaseModel):
-    """Single insight from agent."""
-
-    success: bool
-    content: str
-    parsed: dict[str, Any] | None
-    iterations: int
-
-
-class InsightsResponse(BaseModel):
-    """List of insights response."""
-
-    insights: list[InsightResponse]
-
-
 class HealthResponse(BaseModel):
     """Health check response."""
 
@@ -117,17 +105,47 @@ class HealthResponse(BaseModel):
 # ============================================================================
 
 
-def _check_response(resp: Any, agent_name: str | None = None) -> None:
-    """Check IPC response and raise HTTP exceptions as needed."""
+def _check_response(resp: Any) -> None:
+    """Raise a failed response as an HTTP error."""
     if not resp.success:
-        error = resp.error or "Unknown error"
-        if agent_name and "not found" in error.lower():
-            raise HTTPException(status_code=404, detail=f"Agent not found: {agent_name}")
-        # Internal IPC errors (from exception handling) are server errors
-        if "internal server error" in error.lower():
-            raise HTTPException(status_code=500, detail=error)
-        # Business logic errors (e.g., "not running", "invalid transition") are client errors
-        raise HTTPException(status_code=400, detail=error)
+        raise HTTPException(status_code=_status(resp), detail=resp.error or "Unknown error")
+
+
+def _status(failed: Any) -> int:
+    """The HTTP status of a failed response: 400 if the failure is the agent's own."""
+    if isinstance(failed, FailedResponse):
+        return failed.status
+    if isinstance(failed, bus.Response) and failed.not_asked:
+        return 503
+    if isinstance(failed, bus.Response) and failed.timed_out:
+        return 504
+    return 400
+
+
+async def _submit(request: Request, message: Any, *, spare: int = 0) -> Any:
+    """The hub's response to ``message``; one to an agent leaves ``spare`` places free."""
+    _require_place(request, spare)
+    with _no_answer_as_http_error():
+        return await request.app.state.ipc_channel.submit(message)
+
+
+def _require_place(request: Request, spare: int) -> None:
+    """Refuse a request while no more than ``spare`` places are free among those under way."""
+    status = request.app.state.ipc_channel.health_status
+    if status["pending_requests"] >= status["max_pending"] - spare:
+        detail = "too many requests under way"
+        raise HTTPException(status_code=503, detail=detail, headers={"Retry-After": "1"})
+
+
+@contextmanager
+def _no_answer_as_http_error() -> Iterator[None]:
+    """Raise as an HTTP error that the hub has not answered."""
+    try:
+        yield
+    except StoppedError:
+        raise HTTPException(status_code=503, detail="the server is stopping") from None
+    except TimeoutError:
+        raise HTTPException(status_code=504, detail="no answer in time") from None
 
 
 # ============================================================================
@@ -138,7 +156,7 @@ def _check_response(resp: Any, agent_name: str | None = None) -> None:
 async def _health(request: Request) -> HealthResponse:
     """Health check endpoint."""
     req = MgmtHealthRequest(id=str(uuid4()))
-    resp = await request.app.state.ipc_channel.submit(req)
+    resp = await _submit(request, req)
     resp = cast(MgmtHealthResponse, resp)
     _check_response(resp)
     return HealthResponse(status=resp.status, agent_count=resp.agent_count)
@@ -147,7 +165,7 @@ async def _health(request: Request) -> HealthResponse:
 async def _list_agents(request: Request) -> AgentListResponse:
     """List all registered agents."""
     req = ListAgentsRequest(id=str(uuid4()))
-    resp = await request.app.state.ipc_channel.submit(req)
+    resp = await _submit(request, req)
     resp = cast(ListAgentsResponse, resp)
     _check_response(resp)
     return AgentListResponse(agents=[AgentInfoResponse(**a) for a in resp.agents])
@@ -156,9 +174,9 @@ async def _list_agents(request: Request) -> AgentListResponse:
 async def _get_agent(name: str, request: Request) -> AgentInfoResponse:
     """Get agent information by name."""
     req = GetAgentRequest(id=str(uuid4()), agent_name=name)
-    resp = await request.app.state.ipc_channel.submit(req)
+    resp = await _submit(request, req)
     resp = cast(GetAgentResponse, resp)
-    _check_response(resp, name)
+    _check_response(resp)
     return AgentInfoResponse(
         name=resp.name,
         status=resp.status,
@@ -172,9 +190,9 @@ async def _get_agent(name: str, request: Request) -> AgentInfoResponse:
 async def _start_agent(name: str, request: Request) -> AgentInfoResponse:
     """Start an agent process."""
     req = StartAgentRequest(id=str(uuid4()), agent_name=name)
-    resp = await request.app.state.ipc_channel.submit(req)
+    resp = await _submit(request, req)
     resp = cast(StartAgentResponse, resp)
-    _check_response(resp, name)
+    _check_response(resp)
     return AgentInfoResponse(
         name=resp.name,
         status=resp.status,
@@ -188,9 +206,9 @@ async def _start_agent(name: str, request: Request) -> AgentInfoResponse:
 async def _stop_agent(name: str, request: Request) -> AgentInfoResponse:
     """Stop an agent process."""
     req = StopAgentRequest(id=str(uuid4()), agent_name=name)
-    resp = await request.app.state.ipc_channel.submit(req)
+    resp = await _submit(request, req)
     resp = cast(StopAgentResponse, resp)
-    _check_response(resp, name)
+    _check_response(resp)
     return AgentInfoResponse(
         name=resp.name,
         status=resp.status,
@@ -201,16 +219,17 @@ async def _stop_agent(name: str, request: Request) -> AgentInfoResponse:
     )
 
 
-def _ask_request(name: str, body: AskRequest, *, stream: bool) -> AskAgentRequest:
-    """The IPC request for an ask of agent ``name``."""
-    return AskAgentRequest(agent_name=name, ask=bus.AskRequest(stream=stream, **body.model_dump()))
+async def _forward(request: Request, name: str, message: bus.Request) -> Any:
+    """The response of agent ``name`` to ``message``; the spare places stay free meanwhile."""
+    forward = ForwardRequest(agent_name=name, request=message)
+    resp = await _submit(request, forward, spare=SPARE_PLACES)
+    _check_response(resp)
+    return resp
 
 
 async def _ask_agent(name: str, body: AskRequest, request: Request) -> AskResponse:
     """Ask an agent a question."""
-    resp = await request.app.state.ipc_channel.submit(_ask_request(name, body, stream=False))
-    resp = cast(bus.AskResponse, resp)
-    _check_response(resp, name)
+    resp: bus.AskResponse = await _forward(request, name, bus.AskRequest(**body.model_dump()))
     return AskResponse(response=resp.response, session=resp.session)
 
 
@@ -222,52 +241,83 @@ async def _ask_agent_stream(name: str, body: AskRequest, request: Request) -> St
     ask fails after a step. A failure before any step is an HTTP error, as
     from ``/ask``.
     """
-    chunks = request.app.state.ipc_channel.stream(_ask_request(name, body, stream=True))
-    first = await anext(chunks)
+    _require_place(request, SPARE_PLACES)
+    ask = bus.AskRequest(stream=True, **body.model_dump())
+    chunks = request.app.state.ipc_channel.stream(ForwardRequest(agent_name=name, request=ask))
+    with _no_answer_as_http_error():
+        first = await anext(chunks)
     if not isinstance(first, bus.AskProgress) and not first.success:
         await chunks.aclose()
-        _check_response(first, name)
+        _check_response(first)
     return StreamingResponse(_sse(first, chunks), media_type="text/event-stream")
 
 
 async def _sse(first: Any, rest: AsyncGenerator[Any]) -> AsyncIterator[str]:
     """The chunks of a streamed ask's reply, as server-sent events; ``rest`` closed at the end."""
     try:
-        yield _sse_event(first)
+        yield _chunk_event(first)
         async for chunk in rest:
-            yield _sse_event(chunk)
+            yield _chunk_event(chunk)
+    except TimeoutError:
+        yield _event("error", {"detail": "no answer in time"})
+    except (StoppedError, BacklogError) as e:  # the rest does not come
+        yield _event("error", {"detail": str(e)})
     finally:
         await rest.aclose()
 
 
-def _sse_event(chunk: Any) -> str:
+def _chunk_event(chunk: Any) -> str:
     """One chunk of a streamed ask's reply as a server-sent event."""
-    data: dict[str, Any]
     if isinstance(chunk, bus.AskProgress):
-        kind, data = "step", {"name": chunk.name, "data": chunk.data}
-    elif chunk.success:
-        kind, data = "answer", {"response": chunk.response, "session": chunk.session}
-    else:
-        kind, data = "error", {"detail": chunk.error or "Unknown error"}
+        return _event("step", {"name": chunk.name, "data": chunk.data})
+    if chunk.success:
+        return _event("answer", {"response": chunk.response, "session": chunk.session})
+    return _event("error", {"detail": chunk.error or "Unknown error"})
+
+
+def _event(kind: str, data: dict[str, Any]) -> str:
+    """A server-sent event."""
     return f"event: {kind}\ndata: {json.dumps(data)}\n\n"
 
 
 async def _feedback_agent(name: str, body: FeedbackRequest, request: Request) -> FeedbackResponse:
     """Send feedback to an agent."""
-    req = FeedbackAgentRequest(id=str(uuid4()), agent_name=name, message=body.message)
-    resp = await request.app.state.ipc_channel.submit(req)
-    resp = cast(FeedbackAgentResponse, resp)
-    _check_response(resp, name)
+    await _forward(request, name, bus.FeedbackRequest(message=body.message))
     return FeedbackResponse(success=True)
 
 
-async def _get_insights(name: str, request: Request, limit: int = 10) -> InsightsResponse:
-    """Get recent insights from an agent."""
-    req = GetInsightsRequest(id=str(uuid4()), agent_name=name, limit=limit)
-    resp = await request.app.state.ipc_channel.submit(req)
-    resp = cast(GetInsightsResponse, resp)
-    _check_response(resp, name)
-    return InsightsResponse(insights=[InsightResponse(**i) for i in resp.insights])
+async def _agent_route(name: str, path: str, request: Request) -> JSONResponse:
+    """A route of the agent's own, which answers with a status and a JSON body."""
+    message = bus.HTTPRequest(
+        method=request.method,
+        path=f"/{path}",
+        query=dict(request.query_params),
+        body=await _json_body(request),
+    )
+    resp: bus.HTTPResponse = await _forward(request, name, message)
+    return JSONResponse(resp.body, status_code=resp.status)
+
+
+async def _json_body(request: Request) -> Any:
+    """The JSON value that ``request`` brings; None if it brings nothing."""
+    body = await request.body()
+    if not body:
+        return None
+    sent_as = request.headers.get("content-type", "")
+    if not _is_json(sent_as):
+        detail = f"the body is not JSON: it was sent as {sent_as or 'no Content-Type'}"
+        raise HTTPException(status_code=422, detail=detail)
+    try:
+        # Refuses, unlike json.loads(), what could not be sent on as JSON
+        return from_json(body, allow_inf_nan=False)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=f"the body is not JSON: {e}") from None
+
+
+def _is_json(content_type: str) -> bool:
+    """Whether a body of ``content_type`` is JSON, as FastAPI has it for the other routes."""
+    kind, _, subtype = content_type.partition(";")[0].strip().lower().partition("/")
+    return kind == "application" and (subtype == "json" or subtype.endswith("+json"))
 
 
 # ============================================================================
@@ -318,8 +368,9 @@ def create_management_routes() -> APIRouter:
         methods=["POST"],
         response_model=FeedbackResponse,
     )
+    # Last: the ones above come first. Left out of the API's description, as only the agent knows it
     router.add_api_route(
-        "/agents/{name}/insights", _get_insights, methods=["GET"], response_model=InsightsResponse
+        "/agents/{name}/{path:path}", _agent_route, methods=[*METHODS], include_in_schema=False
     )
 
     return router

@@ -71,7 +71,7 @@ class RunsService(AsyncService):
         async with Scope(this_task()) as asks:
             async for msg in self.chan:
                 run = Run(msg.name, msg.client, asks)
-                if self._registry.run_started(msg.name, run, msg.activity):
+                if self._registry.run_started(msg.name, run, msg.activity, msg.http):
                     msg.accepted.answer(None)
                 else:
                     msg.accepted.fail(RuntimeError(f"agent {msg.name} is not one of the hub's"))

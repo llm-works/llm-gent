@@ -54,7 +54,9 @@ from .core.traits import (
     BusTrait,
     Directive,
     DirectiveTrait,
-    HTTPConfig,
+    HTTPBinding,
+    HTTPCall,
+    HTTPError,
     HTTPTrait,
     ManifestNotFoundError,
     MemoryBinding,
@@ -154,7 +156,9 @@ __all__ = [
     "TrainingConfig",
     "TrainingTrait",
     # HTTP
-    "HTTPConfig",
+    "HTTPBinding",
+    "HTTPCall",
+    "HTTPError",
     "HTTPTrait",
     # LLM
     "CompletionResult",

@@ -11,13 +11,12 @@ from appinfra.runtime import Chan, StopSignal
 
 from llm_gent.bus.client import Link
 from llm_gent.bus.protocol import AskProgress, AskRequest, AskResponse, RegisterRequest, Response
-from llm_gent.core.agent import Agent, AskStep
+from llm_gent.core.agent import Agent, Answer, AskStep
 from llm_gent.core.errors import ConfigError
 from llm_gent.core.traits import BusBinding, BusTrait
 from llm_gent.core.traits import Registry as TraitRegistry
 from llm_gent.platform import Factory as PlatformFactory
-from llm_gent.runtime import Answer
-from llm_gent.runtime.server.config import AgentServerConfig
+from llm_gent.server.config import AgentServerConfig
 from tests.helpers import make_platform, make_test_logger
 
 

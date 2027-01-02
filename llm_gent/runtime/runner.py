@@ -48,6 +48,7 @@ from ..bus.protocol import (
     FeedbackResponse,
     HeartbeatRequest,
     HeartbeatResponse,
+    HTTPRequest,
     Message,
     RegisterRequest,
     Request,
@@ -57,12 +58,13 @@ from ..bus.protocol import (
     ShutdownResponse,
 )
 from ..bus.transport import HEARTBEAT, ZMQWorkerBus
+from ..core.agent.answer import Answer
 from ..core.agent.chat import AskStep, Chat, OnAskStep
+from ..core.traits.builtin.http import HTTPBinding, HTTPTrait
 from ..mailbox import Announcement, Mailbox
 from ..mailbox import Client as MailboxClient
 from ..mailbox import Config as MailboxConfig
 from ..mailbox import Request as MailboxRequest
-from .answer import Answer
 from .handler import Handler
 from .link import Activity, RunStarted
 
@@ -91,11 +93,17 @@ class BaseAgentRunner(ABC):
     _service: Service  # whose run this is; set by the subclass
 
     def __init__(
-        self, lg: Logger, agent_id: str, handler: Handler, mailbox_config: MailboxConfig
+        self,
+        lg: Logger,
+        agent_id: str,
+        handler: Handler,
+        mailbox_config: MailboxConfig,
+        http: HTTPBinding | None,
     ) -> None:
         self._lg = lg
         self._agent_id = agent_id
         self._handler = handler
+        self._http = http
         self._mailbox_config = mailbox_config
         self._mailbox = Mailbox(lg, mailbox_config)
 
@@ -146,6 +154,8 @@ class BaseAgentRunner(ABC):
             return self._handle_ask(request, self._progress(request, send))
         if isinstance(request, FeedbackRequest):
             return self._handle_feedback(request)
+        if isinstance(request, HTTPRequest) and self._http is not None:
+            return self._http.answer(request)
         if isinstance(request, ShutdownRequest):
             return self._handle_shutdown(request)
         return Response(id=request.id, success=False, error="unknown request type")
@@ -248,7 +258,8 @@ class ManagedAgentRunner(BaseAgentRunner):
         service: Service,
         schedule_interval: float | None = None,
     ) -> None:
-        super().__init__(lg, agent.name, AgentHandler(agent), mailbox_config)
+        http = agent.get(HTTPTrait)
+        super().__init__(lg, agent.name, AgentHandler(agent), mailbox_config, http)
         self._agent = agent
         self._runs = runs
         self._activity: Chan[Activity] = Chan(None)  # the hub takes its close for the run's end
@@ -278,7 +289,8 @@ class ManagedAgentRunner(BaseAgentRunner):
             raise StoppedError(f"agent {self._agent_id} was stopped as it started")
 
         def started(accepted: ChanReply[None]) -> RunStarted:
-            return RunStarted(self._agent_id, self.client(), self._activity, accepted)
+            http = self._http is not None
+            return RunStarted(self._agent_id, self.client(), self._activity, http, accepted)
 
         self._runs.call(started, stop=self._stop)
 
@@ -465,6 +477,10 @@ class AgentRunner(BaseAgentRunner, AsyncService):
     ``mailbox_config`` limits what the agent takes on: with ``capacity`` requests waiting it is
     busy, and who asks tries again later. The handler works on one request at a time, each on a
     thread of its own. Broadcasts are handled on the runtime's event loop, also while it works.
+
+    With ``http``, the agent's own routes, if any, it can be asked over HTTP too, at the address
+    of the hub's platform: ``agent.get(HTTPTrait)``, or an ``HTTPBinding(lg)`` for a Handler that is
+    no agent.
     """
 
     default_target = Target.LOCAL  # the handler lives in this process
@@ -478,8 +494,9 @@ class AgentRunner(BaseAgentRunner, AsyncService):
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
         mailbox_config: MailboxConfig = MailboxConfig(),
+        http: HTTPBinding | None = None,
     ) -> None:
-        super().__init__(lg, agent_id, handler, mailbox_config)
+        super().__init__(lg, agent_id, handler, mailbox_config, http)
         self._bus = bus.client(agent_id)
         self._capabilities = capabilities or []
         self._metadata = metadata or {}
@@ -527,6 +544,7 @@ class AgentRunner(BaseAgentRunner, AsyncService):
             agent_id=self._agent_id,
             capabilities=self._capabilities,
             metadata=self._metadata,
+            http=self._http is not None,
         )
         try:
             self._membership = self._bus.join(

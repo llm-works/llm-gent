@@ -43,12 +43,13 @@ class RunStarted:
     """What a run of agent ``name`` tells the hub once it can be asked, through ``client``.
 
     ``activity`` brings its activity as it changes; it closes as the run ends, or its process dies.
-    The hub answers ``accepted``.
+    ``http`` says whether the agent has an ``HTTPTrait``. The hub answers ``accepted``.
     """
 
     name: str
     client: Client
     activity: Chan[Activity]
+    http: bool
     accepted: ChanReply[None]
 
 

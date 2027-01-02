@@ -69,6 +69,8 @@ class TestAgentBaseClass:
         [
             ({"identity": {"name": "a"}, "llm": "anthropic"}, "'llm' key"),
             ({"identity": {"name": "a"}, "kelt": {"schema": {"name": "custom"}}}, "kelt.schema"),
+            ({"identity": {"name": "a"}, "http": {"port": 8081}}, "http section has no settings"),
+            ({"identity": {"name": "a"}, "http": False}, "http section has no settings"),
         ],
     )
     def test_an_agent_built_directly_rejects_platform_settings(self, mock_logger, config, match):

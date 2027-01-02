@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from ..bus.protocol import AskResponse
+from ...bus.protocol import AskResponse
 
 
 @dataclass(frozen=True)

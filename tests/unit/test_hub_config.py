@@ -13,7 +13,7 @@ from llm_gent import PlatformServiceConfig
 from llm_gent.bus.transport import CoordinatorBusConfig, WorkerBusConfig
 from llm_gent.hub import HubConfig
 from llm_gent.mailbox import Config as MailboxConfig
-from llm_gent.runtime.server.config import AgentServerConfig
+from llm_gent.server.config import AgentServerConfig
 
 
 pytestmark = pytest.mark.unit

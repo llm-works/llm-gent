@@ -94,6 +94,7 @@ Traits provide specific capabilities to agents:
 | `TrainingTrait` | Adapter manifest lookup: which memory schema an adapter's data is in |
 | `ToolsTrait` | Tool/function calling support |
 | `BusTrait` | Asking other agents by name, and being asked by them |
+| `HTTPTrait` | Answering over HTTP, also at routes of the agent's own |
 
 ### Tools
 
@@ -115,7 +116,32 @@ llm-gent --config path/to/config.yaml serve
 ```
 
 The packaged config keeps the agents' memory in PostgreSQL, on `127.0.0.1:25432`, and the server
-does not start without it. A config without a `learn` section needs no database.
+does not start without it. A config without a `learn` section needs no database:
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8081
+llm:
+  backends:
+    local: {base_url: http://localhost:8000/v1}
+agents:
+  writer:
+    identity: {name: writer}
+    directive: You are a writer.
+    task: {description: Write what you are asked for.}
+    chat: {}  # it answers questions
+    http: {}  # also over HTTP
+```
+
+All agents answer at the server's one address, by name:
+
+```bash
+curl http://127.0.0.1:8081/agents/writer/ask \
+    -H "Content-Type: application/json" -d '{"question": "Hello!"}'
+```
+
+See [Agents over HTTP](docs/index.md#agents-over-http) for the other routes, and for an agent's own.
 
 ## Related Projects
 

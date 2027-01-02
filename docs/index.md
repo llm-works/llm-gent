@@ -30,6 +30,7 @@ Traits provide specific capabilities to agents:
 | `TrainingTrait` | Adapter manifest lookup: which memory schema an adapter's data is in |
 | `ToolsTrait` | Tool/function calling support |
 | `BusTrait` | Asking other agents by name, and being asked by them |
+| `HTTPTrait` | Answering over HTTP, also at routes of the agent's own |
 
 ### Lifecycle
 
@@ -147,12 +148,14 @@ The end of the block stops the agents first, then the hub, the bus and the platf
 `stop_timeout` seconds (30) to end what it is at: a wait for its model, or for the rate limit, is
 not cut short before. Ctrl-C in the block begins this stop; once more, and the agents still at work
 are given up and the rest is closed. A signal handler calls `platform.retire()`, which begins the
-same stop and does not wait for it. If the bus or the hub ends by itself, everything stops,
-`platform.running` is false, and the end of the block raises the error.
+same stop and does not wait for it. If the bus, the hub or the web server (see
+[Agents over HTTP](#agents-over-http)) ends by itself, everything stops, `platform.running` is
+false, and the end of the block raises the error.
 
 The `hub` section of the settings is the same as in the config file of `llm-gent serve`; a setting
 that does not exist is refused. The bus listens on port 5555 for the agents of other programs; two
-such programs on one machine need a port each, `{"hub": {"router_port": 5556}}`.
+such programs on one machine need a port each, `{"hub": {"router_port": 5556}}`. With 0 it takes any
+free port, for a platform that no other program is to join; `llm-gent serve` refuses that.
 
 The platform runs on an appinfra `Runtime` of its own. A program that has one passes it,
 `create(config, runtime)`, or it ends up with two. The start blocks, so a coroutine leaves it to
@@ -230,6 +233,111 @@ The runner ends when the hub stops, stops its agent or cleans that up as dead
 (`Hub.cleanup_dead_agents`). It is not told if its program is not connected at that moment, nor of a
 crash of the hub: it runs until it is stopped, and its agent is on the bus again once its runner is
 started again.
+
+### Agents over HTTP
+
+A platform with `http` in its settings serves a REST API, at one address for any number of agents.
+`llm-gent serve` runs such a platform, with the settings from the `server` section of its config
+file. It needs the `http` extra, `pip install llm-gent[http]`:
+
+```python
+settings = {"llm": llm_config, "http": {"host": "127.0.0.1", "port": 8080}}
+with PlatformFactory(lg).create(settings) as platform:
+    agent = AgentFactory(platform).create("You are a writer.", name="writer")
+    agent.use(HTTPTrait)  # it answers over HTTP
+    platform.spawn(agent)
+    platform.wait()  # until Ctrl-C
+```
+
+```bash
+curl http://127.0.0.1:8080/agents/writer/ask \
+    -H "Content-Type: application/json" -d '{"question": "Hello!"}'
+```
+
+The web server runs in a process of its own, which imports the program's main module: start the
+platform under `if __name__ == "__main__":`.
+
+| Route | What it does |
+|-------|--------------|
+| `GET /health` | Says that the server is up, and how many agents it has |
+| `GET /agents`, `GET /agents/{name}` | How all agents, or one, are doing |
+| `POST /agents/{name}/stop` | Stops the agent, and answers once it has ended |
+| `POST /agents/{name}/ask` | Asks `question`, in `session` if given; returns `response` and `session` |
+| `POST /agents/{name}/ask/stream` | The same as server-sent events: each `step`, then `answer` or `error` |
+| `POST /agents/{name}/feedback` | Gives the agent feedback, `message` |
+| anything else under `/agents/{name}/` | The agent's own routes |
+| `GET /bus/config` | How a program outside the hub joins its bus; not there if `hub.router_port` is 0 |
+
+The API is up before the agents, and `/health` does not tell whether they are: `llm-gent serve`
+starts those of its config one after another, and one whose start is yet to come is a 404. A client
+that needs an agent waits until `GET /agents/{name}` has the `status` `healthy`.
+
+All agents are listed and can be stopped there. Only one with an `HTTPTrait` can be asked, be given
+feedback and have routes of its own; for any other these answer 404. A prompt agent gets the trait
+from an `http: {}` section in its config, any other agent from `traits: {required: [http]}` or, in
+code, `agent.use(HTTPTrait)` before it is started. Where a prompt agent's config has
+`traits.required`, that list counts in place of the sections, so it has to name `http`. For an agent
+outside the hub, its runner is told: `AgentRunner(..., http=agent.require(HTTPTrait))`.
+
+An agent's class defines its own routes in `define_routes()`. Other code adds them with
+`agent.require(HTTPTrait).route(...)`:
+
+```python
+class Text(BaseModel):
+    text: str
+
+
+class Editor(ChatAgent):
+    def define_routes(self, http):
+        super().define_routes(http)  # those that every prompt agent has
+        http.route("POST", "/reviews/{kind}", self.review)
+
+    def review(self, call):
+        kind, text = call.args["kind"], call.body_as(Text).text
+        if kind not in ("letter", "report"):
+            raise HTTPError(404, f"no reviews of a {kind}")
+        return {"review": self.ask(f"Review this {kind}:\n\n{text}").content}
+```
+
+This one is at `POST /agents/editor/reviews/letter`. `call.args` has the parameters of the path and
+the query, as strings, and `call.body` the JSON value that was sent, as `application/json`;
+`args_as()` and `body_as()` check them against a pydantic model, and answer 422 if they do not fit.
+What the function returns is sent as JSON with a 200. A call takes its turn with the agent's asks
+and cycles, so it may wait for one. An agent that needs more, such as files or a socket, runs a web
+server of its own.
+
+A prompt agent has these routes:
+
+| Route | What it does |
+|-------|--------------|
+| `POST /v1/complete` | One model call for `query`, without tools or a session; `system_prompt` follows the directive. Returns `response_id`, `content`, `model` and `tokens_used` |
+| `POST /v1/feedback` | Keeps in memory what a completion was worth: `response_id`, `signal` (`positive` or `negative`), `correction` |
+| `POST /v1/remember` | Keeps `fact` in memory, under `category`; returns `fact_id` |
+| `POST /v1/recall` | Returns the `facts` in memory most like `query`; `top_k`, `min_similarity` and `categories` narrow them |
+| `DELETE /v1/facts/{fact_id}` | Takes a fact out of memory |
+| `GET /insights?limit=10` | The results of the agent's last cycles and asks, newest last |
+
+Those that use memory need an agent that has one: its platform has memory, and the agent a memory
+tool or, in code, `agent.use(MemoryTrait)`. Without it they answer 400.
+
+A failed request has a `detail` that says why:
+
+| Status | Meaning |
+|--------|---------|
+| 400 | The agent could not do it, or has stopped before it answered; `detail` is the error |
+| 404 | No such agent, or it does not answer over HTTP, or has no such route |
+| 422 | The request does not fit the route |
+| 500 | The server, or one of the agent's own routes, has failed; the log has the cause |
+| 503 | The agent is not running, such as one that still starts, or its program is not connected; `ipc.max_pending` requests (100) are under way; or the server is stopping |
+| 504 | The agent has said nothing for `response_timeout` seconds (60), or its process does not respond, which shows sooner |
+
+The API has no authentication: whoever reaches the address can ask the agents, and stop them. The
+default `host` is all of the machine's addresses.
+
+At a stop of the platform, the web server goes first. It refuses new requests, and those under way
+have `stop_timeout` seconds to finish; then the agents have as long to end. A service manager that
+runs `llm-gent serve` has to allow for both: twice `hub.stop_timeout` and
+`hub.shutdown_grace_secs`, and 10 seconds more, which is 75 seconds unless they are set.
 
 ### A lead and its helpers
 

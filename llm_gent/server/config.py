@@ -14,8 +14,8 @@ from appinfra import DotDict
 from appinfra.app.fastapi.config import ApiConfig
 from pydantic import BaseModel, Field, field_validator
 
-from ...core.traits.builtin.directive import Directive
-from ...hub import HubConfig
+from ..core.traits.builtin.directive import Directive
+from ..hub import HubConfig
 
 
 class LearnBackendConfig(BaseModel):
@@ -148,6 +148,13 @@ class AgentConfig(BaseModel):
     for it. The section has no settings yet: ``bus: {}``. Any other agent, and one with a
     ``traits.required``, lists ``bus`` there. Without either only the hub can ask the agent."""
 
+    http: dict[str, Any] | None = None
+    """A prompt agent answers over HTTP, under ``/agents/{name}`` at the server's address.
+
+    The section has no settings: ``http: {}``. Any other agent, and one with a
+    ``traits.required``, lists ``http`` there. Without either it can only be listed and stopped
+    there."""
+
     events: dict[str, EventHandlerConfig] = {}
     """Event handlers keyed by event name (schedule, question)."""
 
@@ -186,9 +193,11 @@ class AgentConfig(BaseModel):
             config["events"] = {name: handler.model_dump() for name, handler in self.events.items()}
 
     def _add_optional_fields(self, config: DotDict) -> None:
-        """Add bus, directive, method, tools and schedule when set."""
+        """Add bus, http, directive, method, tools and schedule when set."""
         if self.bus is not None:
             config["bus"] = self.bus
+        if self.http is not None:
+            config["http"] = self.http
         if self.directive is not None:
             config["directive"] = (
                 self.directive if isinstance(self.directive, str) else self.directive.model_dump()
@@ -209,6 +218,9 @@ class AgentServerConfig(BaseModel):
         server:
           host: 0.0.0.0
           port: 8080
+          response_timeout: 60.0
+          ipc:
+            max_pending: 100
           uvicorn: !include './uvicorn.yaml'
 
         llm: !include './llm.yaml'
@@ -225,7 +237,8 @@ class AgentServerConfig(BaseModel):
             ...
     """
 
-    model_config = {"arbitrary_types_allowed": True}
+    # extra holds for the keys of ApiConfig and what is in it too, as they are dataclasses
+    model_config = {"arbitrary_types_allowed": True, "extra": "forbid"}
 
     server: ApiConfig
     """HTTP server settings (appinfra ApiConfig)."""
@@ -263,23 +276,22 @@ class AgentServerConfig(BaseModel):
         Raises:
             ValidationError: If config is invalid.
         """
-        from appinfra.app.fastapi.config import UvicornConfig
-
-        # Parse server config into ApiConfig
-        server_raw = raw.get("server", {})
-        uvicorn_raw = server_raw.get("uvicorn", {})
-
-        server = ApiConfig(
-            host=server_raw.get("host", "0.0.0.0"),
-            port=server_raw.get("port", 8080),
-            response_timeout=server_raw.get("response_timeout", 60.0),
-            uvicorn=UvicornConfig(**uvicorn_raw) if uvicorn_raw else UvicornConfig(),
+        return cls.model_validate(
+            {
+                "server": _with_defaults(raw.get("server")),
+                "llm": raw.get("llm", {}),
+                "learn": raw.get("learn"),
+                "hub": raw.get("hub", {}),
+                "agents": raw.get("agents", {}),
+            }
         )
 
-        return cls(
-            server=server,
-            llm=raw.get("llm", {}),
-            learn=raw.get("learn"),
-            hub=raw.get("hub", {}),
-            agents=raw.get("agents", {}),
-        )
+
+def _with_defaults(server: Any) -> Any:
+    """The ``server`` section with the defaults; what is no section stays, for the model to refuse."""
+    # An empty section is None, as is an included file's with every setting commented out
+    server = {} if server is None else server
+    if not isinstance(server, dict):
+        return server
+    uvicorn = server.get("uvicorn")
+    return {"port": 8080, **server, "uvicorn": {} if uvicorn is None else uvicorn}

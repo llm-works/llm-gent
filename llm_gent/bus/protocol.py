@@ -80,6 +80,10 @@ class Response(Message):
     id: str
     success: bool = True
     error: str | None = None
+    timed_out: bool = False
+    """It has failed as the agent, or its program, did not respond in time."""
+    not_asked: bool = False
+    """It has failed before the agent got the request, which may be sent again."""
 
 
 # =============================================================================
@@ -164,6 +168,8 @@ class RegisterRequest(Request):
     capabilities: list[str] = Field(default_factory=list)
     metadata: dict[str, Any] = Field(default_factory=dict)
     health_url: str | None = None
+    http: bool = False
+    """The agent can be asked over HTTP, too, if the hub's platform has a web server."""
 
 
 class RegisterResponse(Response):
@@ -318,6 +324,32 @@ class FeedbackResponse(Response):
     tier: ClassVar[MessageTier] = MessageTier.APPLICATION
 
 
+class HTTPRequest(Request):
+    """An HTTP request to a route of the agent's own."""
+
+    message_type: ClassVar[str] = "http_request"
+    tier: ClassVar[MessageTier] = MessageTier.APPLICATION
+
+    method: str
+    path: str
+    """What follows ``/agents/{name}``, from the slash on."""
+    query: dict[str, str] = Field(default_factory=dict)
+    """The query's parameters; one that is repeated has its last value."""
+    body: Any = None
+    """The JSON value sent; None if there is none."""
+
+
+class HTTPResponse(Response):
+    """What the agent answers to an :class:`HTTPRequest`, also if ``status`` is an error's."""
+
+    message_type: ClassVar[str] = "http_response"
+    tier: ClassVar[MessageTier] = MessageTier.APPLICATION
+
+    status: int = 200
+    body: Any = None
+    """A JSON value."""
+
+
 class ShutdownRequest(Request):
     """Hub tells a specific agent to shut down (p2p via DEALER)."""
 
@@ -425,6 +457,8 @@ MESSAGE_REGISTRY: dict[str, type[Message]] = {
     "ask_response": AskResponse,
     "feedback_request": FeedbackRequest,
     "feedback_response": FeedbackResponse,
+    "http_request": HTTPRequest,
+    "http_response": HTTPResponse,
     "shutdown_request": ShutdownRequest,
     "shutdown_response": ShutdownResponse,
     "shutdown_notice": ShutdownNotice,

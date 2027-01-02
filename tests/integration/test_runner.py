@@ -28,11 +28,11 @@ from llm_saia import VerbResult
 from llm_gent.bus.delivery import Delivery, new_reply
 from llm_gent.bus.protocol import AskRequest, FeedbackRequest
 from llm_gent.bus.transport import WorkerBusConfig, ZMQWorkerBus
+from llm_gent.core.agent import Answer
 from llm_gent.core.traits.builtin.saia import OnIteration
 from llm_gent.mailbox import Client as MailboxClient
 from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.mailbox import Request as Letter
-from llm_gent.runtime import Answer
 from llm_gent.runtime.runner import AgentRunner, ManagedAgentRunner
 
 from ..unit.test_runner import MockHandler, StubService, _managed
@@ -62,6 +62,9 @@ class _LoopAgent:
     def on_cycle(self, listener: Any) -> Any:
         """It completes no cycle."""
         return lambda: None
+
+    def get(self, trait: type) -> None:
+        """It has no traits."""
 
     def stop(self) -> None:
         """Nothing to stop."""

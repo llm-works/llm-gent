@@ -27,7 +27,7 @@ class StartTool(GatewayTool):
 
     def run(self, **kwargs: Any) -> int:
         name = self.args.name
-        data = self._request("POST", f"/agents/{name}/start", timeout=30.0, agent=name)
+        data = self._request("POST", f"/agents/{name}/start", timeout=30.0)
         if data is None:
             return 1
 

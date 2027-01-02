@@ -6,7 +6,7 @@
 import pytest
 
 from llm_gent.core.traits.builtin.directive import Directive
-from llm_gent.runtime.server.config import (
+from llm_gent.server.config import (
     AgentConfig,
     AgentServerConfig,
     LearnBackendConfig,

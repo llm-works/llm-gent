@@ -20,7 +20,7 @@ from llm_gent.core.agent import SessionConfig
 from llm_gent.core.traits.builtin.memory import MemoryTrait
 from llm_gent.core.traits.builtin.saia import SAIATrait
 from llm_gent.core.traits.builtin.tools import ToolsTrait
-from llm_gent.runtime.server.config import AgentServerConfig
+from llm_gent.server.config import AgentServerConfig
 from tests.helpers import make_platform
 
 from ..unit.test_shipped_agents import _build as _build_on_codebase

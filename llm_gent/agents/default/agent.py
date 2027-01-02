@@ -25,10 +25,13 @@ from ...core.agent import RunnableAgent as BaseAgent
 from ...core.agent.session import LiveSession, SessionConfig, Sessions
 from ...core.dispatcher import Dispatcher
 from ...core.errors import ConfigError
+from ...core.llm.caller import Caller
 from ...core.runnable import ExecutionResult
+from ...core.traits.builtin.http import HTTPBinding
 from ...core.traits.builtin.memory import MemoryBinding, MemoryTrait
 from ...core.traits.builtin.saia import OnIteration, SAIATrait
 from ...core.traits.builtin.tools import ToolsTrait
+from .http import Routes
 
 
 @dataclass
@@ -102,6 +105,10 @@ class Agent(BaseAgent):
         For default agents, handlers are registered by the factory.
         This method exists as a hook for subclasses to customize behavior.
         """
+
+    def define_routes(self, http: HTTPBinding) -> None:
+        """Add the default agent's own routes; a subclass adds to them, or replaces one."""
+        Routes(self, Caller(self._lg, self.platform.llm)).add_to(http)
 
     async def handle_task(
         self,

@@ -29,9 +29,15 @@ class Call:
     to: str
     request: Request
 
-    def failure(self, error: str) -> Response:
+    def failure(self, error: str, *, timed_out: bool = False, not_asked: bool = False) -> Response:
         """A failed response to it."""
-        return Response(id=self.request.id, success=False, error=error)
+        return Response(
+            id=self.request.id,
+            success=False,
+            error=error,
+            timed_out=timed_out,
+            not_asked=not_asked,
+        )
 
 
 @dataclass

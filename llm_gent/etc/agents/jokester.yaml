@@ -85,3 +85,5 @@ chat:
   max_tokens: 8000
   compact_threshold: 0.8
   min_recent_messages: 4
+
+http: {}  # Answers over HTTP, under /agents/jokester

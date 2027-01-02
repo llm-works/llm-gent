@@ -14,6 +14,7 @@ from llm_gent.core import Role
 from llm_gent.core._platform.factory import _start_traits
 from llm_gent.core.traits import Registry as TraitRegistry
 from llm_gent.core.traits import TraitName
+from llm_gent.core.traits.builtin.http import HTTPTrait
 from llm_gent.core.traits.builtin.memory import MemoryTrait
 from llm_gent.core.traits.builtin.rating import RatingTrait
 from llm_gent.core.traits.builtin.training import TrainingTrait
@@ -117,10 +118,11 @@ class TestFactory:
         client.close.assert_not_called()
         assert base._llm is None
 
-    def test_without_memory_the_registry_holds_only_training(self, packaged, clients):
+    def test_without_memory_the_registry_holds_http_and_training(self, packaged, clients):
         platform = Factory(MagicMock()).from_config({})
 
-        assert platform.traits.count() == 1
+        assert platform.traits.count() == 2
+        assert platform.traits.has(HTTPTrait)
         assert platform.traits.require(TrainingTrait).default_schema == "public"
 
     def test_training_reads_the_memory_sections_schema_and_adapters(

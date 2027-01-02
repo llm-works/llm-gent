@@ -149,25 +149,22 @@ def test_http_status_error_prints_the_detail(
     assert printed in capsys.readouterr().out
 
 
-def test_404_names_the_agent(
-    make_tool: Callable[..., GatewayTool], capsys: pytest.CaptureFixture[str]
+@pytest.mark.parametrize(
+    ("status", "detail"),
+    [(400, "no such session"), (404, "agent a does not answer over HTTP: it has no HTTPTrait")],
+)
+def test_a_refusal_prints_the_gateways_detail(
+    make_tool: Callable[..., GatewayTool],
+    capsys: pytest.CaptureFixture[str],
+    status: int,
+    detail: str,
 ) -> None:
-    tool = make_tool(StartTool)
+    tool = make_tool(AskTool, name="a", question="q", session="s-1")
     with patch.object(httpx, "request") as request:
-        request.return_value.status_code = 404
-        assert tool._request("POST", "/agents/a/start", timeout=1.0, agent="a") is None
-    assert "Agent 'a' not found" in capsys.readouterr().out
-
-
-def test_400_prints_the_gateway_detail(
-    make_tool: Callable[..., GatewayTool], capsys: pytest.CaptureFixture[str]
-) -> None:
-    tool = make_tool(StopTool)
-    with patch.object(httpx, "request") as request:
-        request.return_value.status_code = 400
-        request.return_value.json.return_value = {"detail": "already stopped"}
-        assert tool._request("POST", "/agents/a/stop", timeout=1.0, agent="a") is None
-    assert "Error: already stopped" in capsys.readouterr().out
+        request.return_value.status_code = status
+        request.return_value.json.return_value = {"detail": detail}
+        assert tool.run() == 1
+    assert f"Error: {detail}" in capsys.readouterr().out
 
 
 def test_connect_error_names_the_server(

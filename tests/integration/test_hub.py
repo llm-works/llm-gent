@@ -18,7 +18,6 @@ from unittest.mock import MagicMock
 
 import pytest
 from appinfra import DotDict
-from appinfra.app.fastapi.runtime.server import Server
 from appinfra.rate_limit import Backoff
 from appinfra.runtime import (
     Chan,
@@ -53,37 +52,21 @@ from llm_gent.bus.transport import (
     WorkerBusConfig,
     ZMQWorkerBus,
 )
-from llm_gent.cli.tools.serve import ServeTool
-from llm_gent.core.agent import AskStep, ChatAnswer, ExecutionResult, OnAskStep
-from llm_gent.core.traits import BusTrait
+from llm_gent.core.agent import Answer, AskStep, ChatAnswer, ExecutionResult, OnAskStep
+from llm_gent.core.traits import BusTrait, HTTPBinding, HTTPCall, HTTPError
 from llm_gent.hub import AgentHealth, AgentType, Hub
 from llm_gent.platform import Factory as PlatformFactory
-from llm_gent.runtime import AgentHandler, AgentRunner, Answer
+from llm_gent.runtime import AgentHandler, AgentRunner
 from llm_gent.runtime.link import RunStarted
-from llm_gent.runtime.server.config import AgentServerConfig
 from llm_gent.runtime.service import OwnPlatform, spawn_agent, stop_agent
 from tests.integration._agents import BusAgent, HandMailbox
 from tests.integration._hub import hub_on_a_free_port
-from tests.integration._ports import serve_on_a_free_port
 from tests.integration._zmq import holds, send_until
 from tests.unit.test_runner import MockHandler
 
 
 # A deadlock fails its test, by ending the test process: a stuck thread could not be ended
 pytestmark = [pytest.mark.integration, pytest.mark.timeout(60, method="thread")]
-
-
-def _start_server(bus_port: int) -> tuple[Server, str]:
-    """The server of ``llm-gent serve`` for a hub on ``bus_port``, serving at the URL returned."""
-
-    def serve(port: int) -> tuple[Server, str]:
-        server_config = {"host": "127.0.0.1", "port": port}
-        raw = {"server": server_config, "hub": {"router_port": bus_port}}
-        server = ServeTool()._build_server(AgentServerConfig.from_dict(raw))
-        server.start_subprocess()
-        return server, f"http://127.0.0.1:{port}"
-
-    return serve_on_a_free_port(serve)
 
 
 @pytest.fixture
@@ -177,23 +160,6 @@ class TestAgentsOfAnotherProgram:
 
         send_until(lambda: agent.client.publish(HEARTBEAT, heartbeat), holds(updated))
 
-    @pytest.fixture
-    def served_url(self, hub_on_port, test_logger, monkeypatch):
-        """The URL of the HTTP server ``llm-gent serve`` runs for the hub."""
-        monkeypatch.setattr(ServeTool, "lg", test_logger)
-        server, url = _start_server(hub_on_port[1])
-        yield url
-        server.stop()
-
-    def test_one_joins_with_no_more_than_the_servers_url(self, hub, served_url, test_logger):
-        with Runtime(test_logger) as rt:
-            services = Services.start(rt)
-            bus = ZMQWorkerBus.discover(test_logger, served_url)
-            services.spawn(bus)
-            services.spawn(AgentRunner(test_logger, MockHandler(), "a", bus)).wait_ready()
-
-            assert hub.ask("a", "hi", timeout=10.0).response == "test answer"
-
     def test_none_joins_a_hub_that_has_stopped(self, hub, program, program_services, test_logger):
         """It would run on for good: the hub has told those it knew that it stops."""
         hub.end()
@@ -211,10 +177,16 @@ def _agent_config(execution: str) -> DotDict:
 
 
 def _echo_config(name: str, execution: str) -> DotDict:
-    """The config of an :class:`_Echo` agent."""
-    return DotDict(
-        {"identity": {"name": name}, "execution": execution, "module": __name__, "echo": True}
-    )
+    """The config of an :class:`_Echo` agent, which answers over HTTP too."""
+    section = {"identity": {"name": name}, "execution": execution, "http": {}}
+    return DotDict(section | {"module": __name__, "echo": True})
+
+
+def _echo_note(call: HTTPCall) -> Any:
+    """An HTTP route: answers with what it is called with, and refuses a note "taken"."""
+    if call.body == "taken":
+        raise HTTPError(409, "there is one")
+    return {"args": call.args, "body": call.body}
 
 
 class _Echo(ChatAgent):
@@ -225,6 +197,10 @@ class _Echo(ChatAgent):
 
     release = threading.Event()
     questions: ClassVar[list[str]] = []
+
+    def define_routes(self, http: HTTPBinding) -> None:
+        super().define_routes(http)
+        http.route("PUT", "/notes/{day}", _echo_note)
 
     def ask(
         self, question: str, session: str | None = None, *, on_step: OnAskStep | None = None
@@ -606,7 +582,9 @@ def test_a_run_of_an_agent_the_hub_does_not_have_is_refused(hub):
     client = HandMailbox().client()
 
     with pytest.raises(RuntimeError, match="agent ghost is not one of the hub's"):
-        hub._runs.chan.call(lambda reply: RunStarted("ghost", client, Chan(None), reply), 10.0)
+        hub._runs.chan.call(
+            lambda reply: RunStarted("ghost", client, Chan(None), False, reply), 10.0
+        )
 
 
 class TestAKilledAgent:

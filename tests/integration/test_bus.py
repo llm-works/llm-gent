@@ -63,9 +63,10 @@ from llm_gent.bus.transport import (
     ZMQCoordinatorBus,
     ZMQWorkerBus,
 )
+from llm_gent.core.agent import Answer
 from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.mailbox.letter import Asked
-from llm_gent.runtime import AgentRunner, Answer
+from llm_gent.runtime import AgentRunner
 from tests.helpers import make_test_logger
 from tests.integration._agents import LIMIT, BusAgent, HandMailbox
 from tests.integration._ports import bind_on_a_free_port
@@ -368,6 +369,7 @@ class TestRequests:
         response = swarm.hub.client(HUB).submit("a", AskRequest(question="hi"), LIMIT)
 
         assert response.error == "agent a is not on the bus"
+        assert response.not_asked
         with pytest.raises(TimeoutError):
             agent.mailbox.recv(0)
 
@@ -388,7 +390,7 @@ class TestRequests:
         def refused() -> bool:
             with contextlib.suppress(TimeoutError):  # the hub's socket has not noticed yet
                 response = client.submit("a", AskRequest(question="hi"), 0.05)
-                return response.error == "agent a is not on the bus"
+                return response.error == "agent a is not on the bus" and response.not_asked
             return False
 
         send_until(lambda: None, holds(refused))
@@ -1143,10 +1145,11 @@ class TestAKilledProgram:
 
             process.kill()
 
-            error = asked.result(LIMIT).error
-        assert error == (
+            response = asked.result(LIMIT)
+        assert response.error == (
             "agent there did not answer: no word on it for 0.5 s: its program, or the hub, is gone"
         )
+        assert response.timed_out
 
     @pytest.mark.parametrize("asker", ["hub", "other program"])
     def test_an_ask_of_its_agent_fails(self, lost_after, swarm, start, asker):

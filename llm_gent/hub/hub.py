@@ -48,8 +48,7 @@ from ..bus.protocol import (
 )
 from ..bus.transport import HEARTBEAT, MEMBERSHIP, ZMQCoordinatorBus
 from ..core._platform import Platform
-from ..core.agent import RunnableAgent
-from ..runtime.asker import Asker
+from ..core.agent import Asker, RunnableAgent
 from ..runtime.service import (
     AgentService,
     BaseAgentService,
@@ -527,7 +526,7 @@ class Hub(Asker, Service):
             return self._client.stream(name, request, timeout)
         if (run := entry.run) is None:
             error = f"agent {name} is not running"
-            return iter([Response(id=request.id, success=False, error=error)])
+            return iter([Response(id=request.id, success=False, error=error, not_asked=True)])
         return run.stream(request, timeout)
 
     def feedback(self, name: str, message: str, timeout: float | None = None) -> None:
@@ -581,6 +580,7 @@ class Hub(Asker, Service):
                 AgentType.EXTERNAL,
                 capabilities=req.capabilities,
                 metadata=req.metadata,
+                http=req.http,
             )
         if entry is None:
             error = f"agent name {req.agent_id} is taken"

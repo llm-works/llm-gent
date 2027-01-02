@@ -15,7 +15,7 @@ from appinfra.runtime import Chan, StopSignal
 from ....bus.client import Client, Link, Membership
 from ....bus.protocol import RegisterRequest, Request, Response
 from ....mailbox import Client as MailboxClient
-from ....runtime.asker import Asker
+from ...agent.asker import Asker
 
 
 if TYPE_CHECKING:

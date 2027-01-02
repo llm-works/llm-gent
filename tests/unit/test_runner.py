@@ -22,6 +22,8 @@ from llm_gent.bus.protocol import (
     FeedbackResponse,
     HeartbeatRequest,
     HeartbeatResponse,
+    HTTPRequest,
+    HTTPResponse,
     RegisterRequest,
     Request,
     Response,
@@ -30,12 +32,13 @@ from llm_gent.bus.protocol import (
     ShutdownResponse,
 )
 from llm_gent.bus.transport import HEARTBEAT
-from llm_gent.core.agent import AskStep, ChatAnswer, OnAskStep, Session
+from llm_gent.core.agent import Answer, AskStep, ChatAnswer, OnAskStep, Session
+from llm_gent.core.traits import HTTPBinding
 from llm_gent.mailbox import Announcement, GoneError
 from llm_gent.mailbox import Client as MailboxClient
 from llm_gent.mailbox import Config as MailboxConfig
 from llm_gent.mailbox import Request as Letter
-from llm_gent.runtime import Answer, Handler
+from llm_gent.runtime import Handler
 from llm_gent.runtime.runner import AgentHandler, AgentRunner, ManagedAgentRunner
 
 
@@ -404,12 +407,23 @@ class TestHandleRequest:
         assert resp.success is True
         assert ext_runner._running is False
 
-    def test_unknown_request_returns_error(self, ext_runner):
-        """Unknown request type returns error response."""
-        resp = _handle(ext_runner, RegisterRequest(agent_id="x"))
+    @pytest.mark.parametrize(
+        "request_", [RegisterRequest(agent_id="x"), HTTPRequest(method="GET", path="/notes")]
+    )
+    def test_unknown_request_returns_error(self, ext_runner, request_):
+        """Also one for a route, of an agent that does not answer over HTTP."""
+        resp = _handle(ext_runner, request_)
 
         assert resp.success is False
         assert "unknown" in resp.error
+
+    def test_a_route_of_the_agents_own_answers(self, handler, bus):
+        http = HTTPBinding(MagicMock())
+        http.route("GET", "/notes/{day}", lambda call: call.args)
+        runner = AgentRunner(MagicMock(), handler, "ext-agent", bus, http=http)
+        request = HTTPRequest(method="GET", path="/notes/monday")
+
+        assert _handle(runner, request) == HTTPResponse(id=request.id, body={"day": "monday"})
 
 
 class TestHandleAsk:
@@ -1013,6 +1027,15 @@ class TestAgentRunnerService:
         assert isinstance(mailbox, MailboxClient)
         assert mailbox._config is limits
         assert notices is runner._notices
+
+    @pytest.mark.parametrize("http", [HTTPBinding(MagicMock()), None])
+    async def test_it_registers_whether_it_answers_over_http(self, bus, handler, task, http):
+        runner = AgentRunner(MagicMock(), handler, "ext-agent", bus, http=http)
+        runner.stopping = StopSignal()
+
+        await runner.setup()
+
+        assert runner._bus.join.call_args.args[0].http is (http is not None)
 
     async def test_a_refused_registration_fails_the_setup(self, ext_runner, task):
         error = RuntimeError("registration refused: not you")

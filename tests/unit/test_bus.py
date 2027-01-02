@@ -36,7 +36,7 @@ from llm_gent.bus.registry import (
     AgentType,
 )
 from llm_gent.bus.transport import CoordinatorBusConfig, WorkerBusConfig, ZMQWorkerBus
-from llm_gent.runtime.server.management import create_bus_routes
+from llm_gent.server.management import create_bus_routes
 
 
 pytestmark = pytest.mark.unit
@@ -211,6 +211,8 @@ class TestMessages:
             "ask_response",
             "feedback_request",
             "feedback_response",
+            "http_request",
+            "http_response",
             "shutdown_request",
             "shutdown_response",
             "shutdown_notice",

@@ -145,9 +145,9 @@ class TestRegistryClaim:
         reg = Registry()
         reg.claim("bot", AgentType.EXTERNAL, capabilities=["v1"])
 
-        assert reg.claim("bot", AgentType.EXTERNAL, capabilities=["v2"]) is not None
+        assert reg.claim("bot", AgentType.EXTERNAL, capabilities=["v2"], http=True) is not None
 
-        assert reg.get("bot").capabilities == ["v2"]
+        assert (reg.get("bot").capabilities, reg.get("bot").http) == (["v2"], True)
 
 
 class _Task:
@@ -173,7 +173,7 @@ def _ended(error: BaseException | None = None, *, cancelled: bool = False) -> _T
 def _start_run(reg: Registry, ticks: int | None = None) -> Chan[Activity]:
     """A run of agent "a" that can be asked, after ``ticks`` cycles if given; its activity."""
     activity: Chan[Activity] = Chan(None)
-    assert reg.run_started("a", MagicMock(), activity)
+    assert reg.run_started("a", MagicMock(), activity, http=False)
     if ticks is not None:
         activity.post(Activity(AgentStats(ticks=ticks), LAST_RUN))
     return activity
@@ -193,18 +193,27 @@ class TestRegistryRuns:
         entry, run, activity = reg.get("a"), MagicMock(), Chan(None)
         assert (entry.health, entry.run) == (AgentHealth.UNHEALTHY, None)
 
-        assert reg.run_started("a", run, activity) is True
+        assert reg.run_started("a", run, activity, http=False) is True
         assert (entry.health, entry.run) == (AgentHealth.HEALTHY, run)
 
         activity.close()
         assert (entry.health, entry.run) == (AgentHealth.UNHEALTHY, None)
+
+    def test_each_run_says_whether_it_answers_over_http(self, reg):
+        """A restart builds the agent anew."""
+        entry = reg.get("a")
+        assert entry.http is False
+
+        for http in (True, False):
+            assert reg.run_started("a", MagicMock(), Chan(None), http=http)
+            assert entry.http is http
 
     def test_a_run_whose_process_has_ended_meanwhile_is_not_up(self, reg):
         """The next run may still tell the hub: what ended is this one, not the hub's service."""
         activity = MagicMock()
         activity._feed.side_effect = ChanClosedError("link closed")
 
-        assert reg.run_started("a", MagicMock(), activity) is True
+        assert reg.run_started("a", MagicMock(), activity, http=False) is True
 
         assert reg.get("a").health is AgentHealth.UNHEALTHY
 
@@ -225,8 +234,10 @@ class TestRegistryRuns:
     def test_a_run_of_an_agent_that_is_not_injected_is_refused(self, reg):
         reg.register("ext", AgentType.EXTERNAL)
 
-        assert reg.run_started("ext", MagicMock(), Chan(None)) is False
-        assert reg.run_started("ghost", MagicMock(), Chan(None)) is False
+        for name in ("ext", "ghost"):
+            assert reg.run_started(name, MagicMock(), Chan(None), http=True) is False
+
+        assert reg.get("ext").http is False
 
     def test_its_stats_outlast_it(self, reg):
         activity = _start_run(reg, ticks=2)

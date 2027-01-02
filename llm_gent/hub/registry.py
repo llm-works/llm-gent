@@ -36,6 +36,7 @@ class AgentEntry(AgentRecord):
     config: DotDict = field(default_factory=DotDict)
     capabilities: list[str] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
+    http: bool = False  # it can be asked over HTTP; for an injected agent, as its latest run said
 
     # Health tracking
     registered_at: datetime = field(default_factory=lambda: datetime.now(UTC))
@@ -79,9 +80,10 @@ class AgentEntry(AgentRecord):
             return "the agent's run() has returned"
         return f"{type(done.error).__name__}: {done.error}"
 
-    def run_started(self, run: Run, activity: Chan[Activity]) -> None:
+    def run_started(self, run: Run, activity: Chan[Activity], http: bool) -> None:
         """An injected agent can be asked through ``run``, until ``activity`` closes."""
-        self._run = run  # first: the last run's activity is closed, and hides it
+        self.http = http  # first, as what follows has it asked
+        self._run = run  # then this: the last run's activity is closed, and hides it
         self.activity = Latest(Activity(last_run=self.last_run))  # its stats count anew
         try:
             self.activity.follow(activity)
@@ -129,6 +131,7 @@ class Registry(HeartbeatRegistry[AgentEntry]):
         config: DotDict | None = None,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        http: bool = False,
     ) -> AgentEntry:
         """Register an agent. Re-registering updates entry (preserves restart_count)."""
         now = datetime.now(UTC)
@@ -140,6 +143,7 @@ class Registry(HeartbeatRegistry[AgentEntry]):
                 config=config or DotDict(),
                 capabilities=capabilities or [],
                 metadata=metadata or {},
+                http=http,
                 registered_at=now,
                 last_heartbeat=now,
                 activity=Latest(existing.activity.get() if existing else Activity()),
@@ -156,6 +160,7 @@ class Registry(HeartbeatRegistry[AgentEntry]):
         config: DotDict | None = None,
         capabilities: list[str] | None = None,
         metadata: dict[str, Any] | None = None,
+        http: bool = False,
     ) -> AgentEntry | None:
         """:meth:`register` an agent unless its name is taken; None if it is.
 
@@ -165,7 +170,7 @@ class Registry(HeartbeatRegistry[AgentEntry]):
             holder = self._agents.get(agent_id)
             if holder is not None and AgentType.INJECTED in (holder.agent_type, agent_type):
                 return None
-            return self.register(agent_id, agent_type, config, capabilities, metadata)
+            return self.register(agent_id, agent_type, config, capabilities, metadata, http)
 
     def run_spawned(self, agent_id: str, task: Task) -> None:
         """``task`` is a run of an injected agent, its first or a restart; ignored for any other."""
@@ -174,13 +179,13 @@ class Registry(HeartbeatRegistry[AgentEntry]):
             if entry is not None and entry.agent_type is AgentType.INJECTED:
                 entry.task = task
 
-    def run_started(self, agent_id: str, run: Run, activity: Chan[Activity]) -> bool:
+    def run_started(self, agent_id: str, run: Run, activity: Chan[Activity], http: bool) -> bool:
         """As :meth:`AgentEntry.run_started`; False if no injected agent of that name is there."""
         with self._lock:
             entry = self._agents.get(agent_id)
             if entry is None or entry.agent_type is not AgentType.INJECTED:
                 return False
-            entry.run_started(run, activity)
+            entry.run_started(run, activity, http)
             return True
 
     def get(self, agent_id: str) -> AgentEntry | None:

@@ -13,8 +13,15 @@ from typing import Any, ClassVar
 
 from pydantic import Field
 
-from ....bus.protocol import AskRequest
+from ...bus import protocol as bus
 from .base import Message, Request, Response
+
+
+SPARE_PLACES = 16
+"""Requests under way at once beyond the configured limit, which those to an agent leave free.
+
+An agent may take long to answer: ``/health``, the listing and a stop still get through.
+"""
 
 
 # =============================================================================
@@ -148,76 +155,37 @@ class StopAgentResponse(Response):
 
 
 # =============================================================================
-# Ask Agent
+# What an agent answers itself
 # =============================================================================
 
 
-class AskAgentRequest(Message):
-    """An ask of agent ``agent_name``: the bus request, forwarded to it unchanged.
+class ForwardRequest(Message):
+    """A request for agent ``agent_name``, forwarded to it unchanged, as the bus carries it.
 
-    The reply is the agent's own: its ``AskProgress`` chunks when the ask
-    streams, then its ``AskResponse``.
+    The reply is the agent's own: to a streamed ask its ``AskProgress`` chunks,
+    then its ``AskResponse``; to any other request the one response.
     """
 
-    message_type: ClassVar[str] = "ask_agent_request"
+    message_type: ClassVar[str] = "forward_request"
 
     agent_name: str = Field(description="Name of the agent")
-    ask: AskRequest = Field(description="The ask, as the bus carries it")
+    request: bus.Request = Field(description="An ask, feedback, or one for a route of its own")
 
     @property
     def id(self) -> str:
-        """The ask's id, which every chunk of its reply carries."""
-        return self.ask.id
+        """The request's id, which every chunk of its reply carries."""
+        return self.request.id
 
 
 # =============================================================================
-# Feedback
+# Failures
 # =============================================================================
 
 
-class FeedbackAgentRequest(Request):
-    """Send feedback to agent request."""
+class FailedResponse(Response):
+    """A request that has failed here, in no agent, and the HTTP status that says how."""
 
-    message_type: ClassVar[str] = "feedback_agent_request"
+    message_type: ClassVar[str] = "failed_response"
 
-    agent_name: str = Field(description="Name of the agent")
-    message: str = Field(description="Feedback message")
-
-
-class FeedbackAgentResponse(Response):
-    """Feedback response."""
-
-    message_type: ClassVar[str] = "feedback_agent_response"
-
-
-# =============================================================================
-# Get Insights
-# =============================================================================
-
-
-class GetInsightsRequest(Request):
-    """Get agent insights request."""
-
-    message_type: ClassVar[str] = "get_insights_request"
-
-    agent_name: str = Field(description="Name of the agent")
-    limit: int = Field(default=10, description="Maximum number of insights")
-
-
-class InsightData(Response):
-    """Single insight data."""
-
-    message_type: ClassVar[str] = "insight_data"
-
-    success: bool = True
-    content: str = ""
-    parsed: dict[str, Any] | None = None
-    iterations: int = 0
-
-
-class GetInsightsResponse(Response):
-    """Get insights response."""
-
-    message_type: ClassVar[str] = "get_insights_response"
-
-    insights: list[dict[str, Any]] = Field(default_factory=list)
+    success: bool = False
+    status: int = Field(description="HTTP status")
