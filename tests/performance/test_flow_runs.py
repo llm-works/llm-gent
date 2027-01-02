@@ -375,8 +375,10 @@ async def test_throughput(variant: str) -> None:
 
 @contextlib.contextmanager
 def coverage_off() -> Iterator[None]:
-    """Keep coverage from tracing this thread; what it allocates would count as the runs'."""
-    # Not the no_cover marker: in a pytest-xdist worker, pytest-cov goes on tracing with it
+    """Take coverage's trace function off; what it allocates would count as the runs'."""
+    # Not the no_cover marker: in a pytest-xdist worker, pytest-cov goes on tracing with it.
+    # Coverage's sys.monitoring core has no trace function: it goes on, and allocates as a line
+    # runs for the first time.
     tracer = sys.gettrace()
     sys.settrace(None)
     try:
@@ -406,6 +408,7 @@ async def traced_peak(variant: str, runs: int) -> int:
 @pytest.mark.parametrize("variant", VARIANTS)
 async def test_memory_per_run(variant: str) -> None:
     low, high = SCALE.memory_runs
+    await traced_peak(variant, low)  # has what is allocated only once in place before it counts
     per_run = (await traced_peak(variant, high) - await traced_peak(variant, low)) / (high - low)
     figures = {"test": "memory", "variant": variant, "runs": [low, high]}
     print(json.dumps(figures | {"bytes_per_run": round(per_run)}))
